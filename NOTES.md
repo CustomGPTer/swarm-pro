@@ -1,12 +1,22 @@
-Swarm Pro 1.0: everything in Swarm 1.5.2, plus:
+Swarm Pro 1.1
 
-- **Your own source list on GitHub.** Search sources come from a plain text file you keep on GitHub, one source per line (Name | address). Refresh sources fetches it at once; Swarm Pro also refreshes when it opens and once a day. Edit list opens the file on GitHub, and the copy button next to any source you added in the app copies it as a line ready to paste.
-- **Health check for every listed source.** Green (working), amber (slow or unreadable) or red (no answer). Red sources are left out of searches until they work again.
-- **Bad edits can't break it.** A line Swarm Pro can't read is skipped and shown under Lines to fix with its line number, and the last version that worked is kept.
-- **Polite VPN notice** when no VPN is detected, with Hide and Don't show again.
-- **Pause if the VPN drops.** Every download and seed pauses the moment your VPN disconnects, with a notification, and carries on by itself when the VPN is back.
-- **Strict mode** (optional): nothing connects at all without a VPN.
-- **Encryption** settings explained in plain words, with Require as an option.
-- Black-and-gold Pro icon. Installs alongside Swarm, with its own folders, and can import a Swarm backup file.
+New, all optional and in Settings unless it says otherwise:
+- **App lock** with a PIN and fingerprint. Swarm Pro is also kept out of the recent-apps preview while it's on.
+- **Lock traffic to the VPN**: torrent traffic only goes through your VPN's own connection.
+- **Check what others see**: shows the internet address other people see, so you can tell your VPN is working.
+- **SOCKS5 proxy**, for VPN services that give you a proxy rather than an app.
+- **Disguise the icon**: shows Swarm Pro on your home screen as "Files".
+- **Health dots for search sources**: green, amber or red for the built-in sources and the ones you add. Dead ones are left out of searches.
+- **Second speed limits**, at set hours or with the speed button on the Torrents tab.
+- **Storage guard** (on, 1 GB): pauses downloads before the phone fills up.
+- **Duplicate warning** when you add something you've downloaded before.
+- **Watch folder**: .torrent files saved there are added by themselves.
+- **Drag to reorder** the download queue on the Downloading tab.
+- **Remove when finished seeding** (files are kept).
+- **Cast to TV**: send a video to a Chromecast or Cast-enabled TV from the Video tab.
+- **Album covers** in the Music tab.
+- **Stats**: totals, ratio and a 12-month chart, in the side menu.
 
-Android 10 or later, 64-bit phones.
+Removed: the search-source list on GitHub.
+
+Installs over 1.0 and keeps everything. Android 10 or later, 64-bit phones.
