@@ -21,6 +21,7 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import sh.calvin.reorderable.ReorderableItem
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -39,6 +40,7 @@ import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.launch
 import uk.jj.swarm.Actions
 import uk.jj.swarm.Fmt
+import uk.jj.swarm.Prefs
 import uk.jj.swarm.Ui
 import uk.jj.swarm.askAllFiles
 import uk.jj.swarm.engine.Engine
@@ -54,7 +56,10 @@ fun TorrentsScreen(nav: NavHostController, openMenu: () -> Unit) {
     val blocked by Engine.blocked.collectAsState()
     val vpnWarn by Engine.vpnWarn.collectAsState()
     val ready by Engine.ready.collectAsState()
-    var vpnHidden by rememberSaveable { mutableStateOf(false) }   // "Hide" for this visit only
+    var vpnHidden by rememberSaveable { mutableStateOf(false) }
+    val altState by Engine.altState.collectAsState()
+    val prefTick by Prefs.tick.collectAsState()
+    val altOn = remember(prefTick) { Prefs.altOn }   // "Hide" for this visit only
     var sub by remember { mutableIntStateOf(0) }   // opens on All, so a torrent that finishes in seconds is still seen
     var filtering by remember { mutableStateOf(false) }
     var filter by remember { mutableStateOf("") }
@@ -81,6 +86,10 @@ fun TorrentsScreen(nav: NavHostController, openMenu: () -> Unit) {
             if (selecting) {
                 TextButton(onClick = { if (selected.size == shown.size) selected.clear() else { selected.clear(); selected.addAll(shown.map { it.hash }) } }) { Text(if (selected.size == shown.size && shown.isNotEmpty()) "Cancel All" else "Select All") }
             } else {
+                // Swarm Pro: one tap between the normal and the second speed limits
+                if (altOn) IconButton(onClick = { Prefs.setB("altNow", !Prefs.altNow); Ui.say(if (Prefs.altNow) "Using the second speed limits" else if (Engine.altActive()) "Second limits stay on: it's inside their hours" else "Back to the normal speed limits") }) {
+                    Icon(Icons.Filled.Speed, if (altState) "Second speed limits are on" else "Switch to the second speed limits", tint = if (altState) MaterialTheme.colorScheme.tertiary else LocalContentColor.current)
+                }
                 IconButton(onClick = { filtering = true }) { Icon(Icons.Filled.Search, "Filter torrents") }
                 IconButton(onClick = { addOpen = true }) { Icon(Icons.Filled.AddLink, "Add torrent") }
                 IconButton(onClick = { selecting = true }) { Icon(Icons.Filled.Checklist, "Select") }
@@ -106,6 +115,9 @@ fun TorrentsScreen(nav: NavHostController, openMenu: () -> Unit) {
         if (shown.isEmpty()) {
             if (!ready) Box(Modifier.fillMaxWidth().padding(top = 80.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
             else EmptyState("Hi there,", if (filter.isNotBlank()) "Nothing matches that filter." else "Looks like you need to download some content.", if (filter.isBlank()) "Start Downloading" else null) { Ui.tab.value = 1 }
+        } else if (sub == 1 && !selecting && filter.isBlank() && shown.size > 1) {
+            // Swarm Pro: the Downloading list follows the queue, and the handle on the left drags a torrent up or down it.
+            QueueList(shown, nav, Modifier.weight(1f)) { t -> if (t.state == TState.PAUSED) Engine.resume(t.hash) else Engine.pause(t.hash) }
         } else LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 16.dp)) {
             items(shown, key = { it.hash }) { t ->
                 TorrentRow(t, selecting, t.hash in selected,
@@ -228,6 +240,34 @@ private fun VpnNotice(onHide: () -> Unit, onNever: () -> Unit) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 TextButton(onClick = onNever) { Text("Don't show again", fontSize = 13.sp) }
                 TextButton(onClick = onHide) { Text("Hide", fontSize = 13.sp) }
+            }
+        }
+    }
+}
+
+/** Swarm Pro: the Downloading list in queue order, with a drag handle on each row. */
+@Composable
+private fun QueueList(items: List<TItem>, nav: NavHostController, modifier: Modifier, onToggle: (TItem) -> Unit) {
+    val byHash = items.associateBy { it.hash }
+    var order by remember { mutableStateOf(Engine.queueOrder(items.map { it.hash })) }
+    // keep up with torrents arriving or finishing, without undoing a drag in progress
+    LaunchedEffect(items.map { it.hash }.toSet()) { order = Engine.queueOrder(items.map { it.hash }) }
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val reorder = sh.calvin.reorderable.rememberReorderableLazyListState(listState) { from, to ->
+        order = order.toMutableList().apply { add(to.index, removeAt(from.index)) }
+    }
+    LazyColumn(modifier, state = listState, contentPadding = PaddingValues(bottom = 16.dp)) {
+        items(order.filter { it in byHash }, key = { it }) { hash ->
+            val t = byHash[hash] ?: return@items
+            ReorderableItem(reorder, key = hash) { dragging ->
+                Row(Modifier.background(if (dragging) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = {}, modifier = Modifier.draggableHandle(onDragStopped = { Engine.queueApply(order) })) {
+                        Icon(Icons.Filled.DragHandle, "Drag to move in the queue", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Box(Modifier.weight(1f)) {
+                        TorrentRow(t, false, false, onClick = { nav.navigate("detail/${t.hash}") }, onLong = {}, onToggle = { onToggle(t) })
+                    }
+                }
             }
         }
     }

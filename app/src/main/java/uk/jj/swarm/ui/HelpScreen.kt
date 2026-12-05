@@ -1,7 +1,5 @@
 package uk.jj.swarm.ui
 
-import androidx.compose.material.icons.filled.Checklist
-
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -25,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.AddLink
+import androidx.compose.material.icons.filled.WorkspacePremium
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CloudDownload
@@ -236,7 +235,7 @@ object Help {
             go("Open Settings", "settings"),
         )),
 
-        HelpTopic("sources", Icons.Filled.Dns, "Search sources: where Search looks", "The built-in sources, your GitHub list, and what a source is", listOf(
+        HelpTopic("sources", Icons.Filled.Dns, "Search sources: where Search looks", "The built-in sources, what a source is, and the health dots", listOf(
             p("Swarm Pro does not hold a list of torrents itself. When you search, it asks each of your sources and puts the answers together. A source is simply a website or service that lists torrents."),
             h("Built in"),
             points(
@@ -244,8 +243,14 @@ object Help {
                 "Linux Tracker" to "Linux and other free, open-source system downloads.",
             ),
             p("Each has a switch, so you can turn it off."),
-            h("Your GitHub list"),
-            p("Sources you keep in a plain text file on GitHub. See Your GitHub source list below."),
+            h("The health dots"),
+            p("Swarm Pro tries every source with the word ubuntu once a day, and whenever you tap Check sources in Search sources. Each one gets a dot:"),
+            points(
+                "Green" to "Working: results came back.",
+                "Amber" to "It answers but is slow, or gave nothing Swarm Pro could read. It is still searched.",
+                "Red" to "No answer. It is left out of searches until a later check finds it working, so a dead site never slows your searches down.",
+            ),
+            p("A source you add is checked straight away, so you can see at once whether it works."),
             h("Adding your own"),
             p("There are two kinds you can add, and each has its own topic below:"),
             points(
@@ -253,36 +258,6 @@ object Help {
                 "A Torznab or Jackett address" to "For people who run a program called Jackett or Prowlarr on a computer. More setting up, but it can search many sites at once.",
             ),
             tip("Any source you add is your choice. Many sites list things that are not free to share. Only download what you have the right to."),
-            go("Open Search sources", "sources"),
-        )),
-
-        HelpTopic("githublist", Icons.Filled.Checklist, "Your GitHub source list", "The list of sources you keep on GitHub, and how to add to it", listOf(
-            p("Swarm Pro can take its search sources from a plain text file you keep on GitHub. When a site stops working, you change the file once and every copy of Swarm Pro picks it up. You don't need to change anything in the app."),
-            h("Adding a source to the list"),
-            steps(
-                "In Search sources, tap Edit list. The file opens on GitHub (sign in if it asks).",
-                "Search the website you want in your browser for the word test, and copy the address of the results page.",
-                "On a new line in the file, type a name, then a | (the straight line), then paste the address. For example:  Linux Tracker | https://linuxtracker.org/torrents/?q=test",
-                "Tap Commit changes.",
-                "Back in Swarm Pro, tap Refresh sources. The new source appears with a dot that shows whether it works.",
-            ),
-            tip("Already added a source in the app? Tap the copy button next to it under Your sources. That copies the line ready to paste into the file."),
-            h("The rules for each line"),
-            points(
-                "Name | address" to "A website. The address is its results page for the word test (or with {query} where the word goes).",
-                "Name | address | key" to "A Torznab, Jackett or Prowlarr address with its API key.",
-                "Lines starting with #" to "Notes for yourself. Swarm Pro skips them, and empty lines too.",
-            ),
-            h("What the dots mean"),
-            points(
-                "Green" to "Working: results came back.",
-                "Amber" to "The site answers but is slow, or gave nothing Swarm Pro could read. It is still searched.",
-                "Red" to "No answer. It is left out of searches until a later check finds it working. Time to fix or remove that line.",
-            ),
-            h("If you make a mistake"),
-            p("Nothing breaks. A line Swarm Pro can't read is skipped and shown under Lines to fix, with its line number. If that source was working before, the last version that worked is kept. If GitHub can't be reached, the last list that worked stays in use."),
-            h("When it refreshes"),
-            p("Each time Swarm Pro opens (at most every 10 minutes) and once a day in the background. Refresh sources does it straight away. Turn off Refresh by itself if you only want it when you tap the button. Each source in the list also has its own switch, so you can turn one off on this phone without touching the file."),
             go("Open Search sources", "sources"),
         )),
 
@@ -515,6 +490,34 @@ object Help {
                 "Check for a new version" to "Looks for a newer Swarm Pro. Swarm Pro also tells you on the Torrents tab.",
                 "Last crash report" to "If Swarm Pro ever closes by itself, the reason is kept here to copy and send.",
             ),
+        )),
+
+        HelpTopic("pro", Icons.Filled.WorkspacePremium, "Swarm Pro extras", "App lock, VPN lock, casting, stats and the rest", listOf(
+            p("Everything below is in Settings and starts switched off, apart from the storage guard. Turn on only what you want."),
+            h("Privacy (Settings, Privacy and safety)"),
+            points(
+                "App lock" to "Asks for your PIN, or your fingerprint, to open Swarm Pro after it has been out of sight for a few seconds. It also keeps Swarm Pro out of the recent-apps preview. Downloads carry on while it's locked. If you forget the PIN, the only way back in is Android Settings, Apps, Swarm Pro, Storage, Clear data, which removes your torrent list and settings too.",
+                "Lock traffic to the VPN" to "Torrent traffic only goes through your VPN's own connection, so nothing can slip out on your normal one. With no VPN connected, nothing connects at all.",
+                "Check what others see" to "Shows the internet address other people would see right now. If it's your VPN's address, you're covered. It asks ipinfo.io once, only when you tap.",
+                "SOCKS5 proxy" to "For VPN services that give you a proxy address, port, username and password rather than an app.",
+                "Disguise the icon" to "Shows Swarm Pro on your home screen as Files with a plain folder icon. Your phone may take a few seconds to change it, and you may need to put the icon back on your home screen.",
+            ),
+            h("Downloading"),
+            points(
+                "Second speed limits" to "Settings, Bandwidth. A second, slower set of limits, used between set hours or when you tap the speed button at the top of the Torrents tab.",
+                "Storage guard" to "Settings, Bandwidth. Pauses downloads when the phone is nearly full (1 GB to start with), and carries on when space is freed.",
+                "Duplicate warning" to "If you add a torrent you've downloaded before, Swarm Pro tells you when, and if it's already in your list it says so instead of adding it twice.",
+                "Watch folder" to "Settings, Downloads. Save a .torrent file into the folder (Download/Torrents to start with) and Swarm Pro adds it within half a minute, then renames the file to end in .added.",
+                "Reorder the queue" to "On the Downloading tab, drag the handle on the left of a torrent up or down. The one at the top downloads first.",
+                "Remove when finished seeding" to "Settings, Seeding. Takes finished torrents off your list once they've done seeding. The files stay.",
+            ),
+            h("Watching and listening"),
+            points(
+                "Cast to TV" to "On the Video tab, tap the three dots on a video, then Cast to TV, and pick your TV or Chromecast. The phone and TV need to be on the same Wi-Fi, and the video plays from the phone, so keep it nearby. MP4 videos work best.",
+                "Album covers" to "The Music tab shows the picture inside each song, or a cover.jpg or folder.jpg in its folder.",
+                "Stats" to "In the side menu. How much you've downloaded and uploaded, your ratio, and a chart of the last 12 months. Counted on the phone only.",
+            ),
+            go("Open Settings", "settings"),
         )),
 
         HelpTopic("fix", Icons.Filled.Build, "When something is not working", "The usual causes, and what to do", listOf(

@@ -40,6 +40,7 @@ class App : Application() {
         super.onCreate()
         Prefs.init(this)
         Notify.channels(this)
+        AppLock.init()
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
             try {
@@ -49,8 +50,8 @@ class App : Application() {
             prev?.uncaughtException(t, e)
         }
         Workers.schedule(this)
-        uk.jj.swarm.search.SourceList.init(this)
-        uk.jj.swarm.search.SourceList.schedule(this)
+        // 1.0 had a daily GitHub source-list refresh; that list is gone, so make sure its job is too.
+        try { androidx.work.WorkManager.getInstance(this).cancelUniqueWork("sourcelist") } catch (e: Exception) { }
         // Labels the DHT index with types for the filters (and translates it, when switched on), in the background.
         Translator.kickIndex(this)
     }
@@ -80,16 +81,16 @@ object Actions {
         waitReady()
         val magnet = Regex("magnet:\\?[^\\s\"'<>]+", RegexOption.IGNORE_CASE).find(text)?.value
         when {
-            magnet != null -> if (Engine.addMagnet(magnet, source) != null) "Added to Torrents" else "That magnet link is not valid"
-            Magnet.isHash(text) -> if (Engine.addMagnet(Magnet.build(text.lowercase(), null), source) != null) "Added to Torrents" else "That hash is not valid"
+            magnet != null -> if (Engine.addMagnet(magnet, source) != null) Engine.addedNote() else "That magnet link is not valid"
+            Magnet.isHash(text) -> if (Engine.addMagnet(Magnet.build(text.lowercase(), null), source) != null) Engine.addedNote() else "That hash is not valid"
             text.startsWith("http://", true) || text.startsWith("https://", true) -> {
                 val (m, bytes) = Http.resolve(text)
                 when {
-                    m != null -> if (Engine.addMagnet(m, source) != null) "Added to Torrents" else "That magnet link is not valid"
-                    bytes != null -> if (Engine.addTorrentBytes(bytes, source) != null) "Added to Torrents" else "That is not a valid .torrent file"
+                    m != null -> if (Engine.addMagnet(m, source) != null) Engine.addedNote() else "That magnet link is not valid"
+                    bytes != null -> if (Engine.addTorrentBytes(bytes, source) != null) Engine.addedNote() else "That is not a valid .torrent file"
                     // The .torrent file couldn't be fetched (mirrors like itorrents.org are often blocked), but its address holds the info-hash.
                     else -> uk.jj.swarm.search.SiteReader.hashInUrl(text)?.let { hash ->
-                        if (Engine.addMagnet(Magnet.build(hash, null), source) != null) "Added to Torrents" else null
+                        if (Engine.addMagnet(Magnet.build(hash, null), source) != null) Engine.addedNote() else null
                     } ?: "No torrent found at that address"
                 }
             }
@@ -101,7 +102,7 @@ object Actions {
         Engine.start(ctx); waitReady()
         try {
             val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@withContext "Could not read that file"
-            if (Engine.addTorrentBytes(bytes, "File") != null) "Added to Torrents" else "That is not a valid .torrent file"
+            if (Engine.addTorrentBytes(bytes, "File") != null) Engine.addedNote() else "That is not a valid .torrent file"
         } catch (e: Exception) { "Could not read that file" }
     }
 
@@ -124,7 +125,7 @@ object Actions {
         // With the info-hash known, a magnet link starts straight away: no waiting on a site that may be slow or blocked.
         if (hash != null) {
             val mg = h.magnet ?: Magnet.build(hash, h.title)
-            if (Engine.addMagnet(mg, h.source, only) != null) { lastAdded = hash; return@withContext "Added to Torrents" }
+            if (Engine.addMagnet(mg, h.source, only) != null) { lastAdded = hash; return@withContext Engine.addedNote() }
         }
         if (h.pageOnly) {
             // The listing gave no download link, so look on the result's own page. If the page only shows its
@@ -139,8 +140,8 @@ object Actions {
         if (h.torrentUrl != null) {
             Ui.say("Getting the download link from ${h.source}…")
             val (m, bytes) = Http.resolve(h.torrentUrl)
-            if (bytes != null) Engine.addTorrentBytes(bytes, h.source, only = only)?.let { lastAdded = it; return@withContext "Added to Torrents" }
-            if (m != null) Engine.addMagnet(m, h.source, only)?.let { lastAdded = it; return@withContext "Added to Torrents" }
+            if (bytes != null) Engine.addTorrentBytes(bytes, h.source, only = only)?.let { lastAdded = it; return@withContext Engine.addedNote() }
+            if (m != null) Engine.addMagnet(m, h.source, only)?.let { lastAdded = it; return@withContext Engine.addedNote() }
             // The .torrent link didn't work (sites like this are often blocked): try the result's own page for a magnet link.
             if (h.page != null) {
                 val full = try { uk.jj.swarm.search.SiteProvider.resolve(ctx, h.copy(magnet = null, torrentUrl = null, hash = null)) } catch (e: Exception) { null }

@@ -49,7 +49,7 @@ class EngineTest {
         val tmp = Files.createTempDirectory("swarmtest").toFile()
         val base = File(tmp, "Download/Swarm")
         Prefs.init(ctx)
-        Prefs.setS("baseDir", base.absolutePath); Prefs.setB("privateDownloads", false); Prefs.setB("wifiOnly", false); Prefs.setI("vpnMode", 0); Prefs.setB("addTrackers", false); Prefs.setI("seedMode", 0)
+        Prefs.setS("baseDir", base.absolutePath); Prefs.setB("privateDownloads", false); Prefs.setB("wifiOnly", false); Prefs.setI("vpnMode", 0); Prefs.setI("minFreeMb", 0); Prefs.setB("addTrackers", false); Prefs.setI("seedMode", 0)
 
         // --- the other side: a torrent made from a folder, being seeded
         val folder = File(tmp, "seed/My.Film.2020.1080p.WEB-DL").apply { mkdirs() }
