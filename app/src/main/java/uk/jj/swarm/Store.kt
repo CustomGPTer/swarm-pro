@@ -1,0 +1,109 @@
+package uk.jj.swarm
+
+import android.content.Context
+import android.media.MediaScannerConnection
+import android.os.Environment
+import android.provider.MediaStore
+import java.io.File
+
+/**
+ * Where downloads live, and how they move between Swarm's private storage and the phone's gallery.
+ *
+ * Private: inside Swarm's own folder on the phone (Android/data/uk.jj.swarm/files/Downloads). The gallery,
+ * music apps and other apps can't see it. Android deletes it if Swarm is uninstalled.
+ * Gallery: Movies/Swarm, Music/Swarm or Pictures/Swarm, where the phone's own apps show it.
+ * Older downloads kept in Download/Swarm count as in the gallery too.
+ */
+object Store {
+    fun privateRoot(c: Context): File {
+        val f = File(c.getExternalFilesDir(null) ?: c.filesDir, "Downloads")
+        f.mkdirs()
+        // Belt and braces: the media scanner already ignores app folders, and this marks it as not for galleries.
+        try { File(f, ".nomedia").let { if (!it.exists()) it.createNewFile() } } catch (_: Exception) { }
+        return f
+    }
+
+    fun isPrivate(c: Context, f: File): Boolean {
+        val p = f.absolutePath
+        val ext = c.getExternalFilesDir(null)?.absolutePath
+        return (ext != null && p.startsWith(ext)) || p.startsWith(c.filesDir.absolutePath)
+    }
+
+    private fun pub(type: String) = Environment.getExternalStoragePublicDirectory(type)
+
+    /** The gallery folder a file goes to when it is added to the gallery. */
+    fun galleryDir(name: String): File = File(pub(when {
+        Kind.isVideo(name) -> Environment.DIRECTORY_MOVIES
+        Kind.isAudio(name) -> Environment.DIRECTORY_MUSIC
+        Kind.ext(name) in Kind.IMAGE -> Environment.DIRECTORY_PICTURES
+        else -> Environment.DIRECTORY_DOWNLOADS
+    }), "Swarm Pro")
+
+    /** The folders Swarm puts things in, public and private, for listing and for tidying up empty folders. */
+    fun roots(c: Context): List<File> = listOf(privateRoot(c), File(Prefs.defaultBase), File(Prefs.baseDir),
+        File(pub(Environment.DIRECTORY_MOVIES), "Swarm Pro"), File(pub(Environment.DIRECTORY_MUSIC), "Swarm Pro"), File(pub(Environment.DIRECTORY_PICTURES), "Swarm Pro")).distinctBy { it.absolutePath }
+
+    /** A name that isn't taken in [dir]: "Film.mkv", then "Film (2).mkv" and so on. */
+    fun freeName(dir: File, name: String): File {
+        var f = File(dir, name); var n = 2
+        val stem = name.substringBeforeLast('.', name); val ext = name.substringAfterLast('.', "").let { if (it.isEmpty() || it == name) "" else ".$it" }
+        while (f.exists()) f = File(dir, "$stem ($n)$ext").also { n++ }
+        return f
+    }
+
+    /** Tells the phone's media list about files (new ones appear in the gallery; ones that are gone disappear). */
+    fun scan(c: Context, paths: Collection<String>) {
+        if (paths.isNotEmpty()) try { MediaScannerConnection.scanFile(c, paths.toTypedArray(), null, null) } catch (_: Exception) { }
+    }
+
+    /** Removes files from the phone's media list, so the gallery and its thumbnails forget them. */
+    fun unindex(c: Context, paths: Collection<String>) {
+        if (paths.isEmpty()) return
+        val uri = MediaStore.Files.getContentUri("external")
+        for (chunk in paths.chunked(200)) {
+            try { c.contentResolver.delete(uri, "_data IN (${chunk.joinToString(",") { "?" }})", chunk.toTypedArray()) } catch (_: Exception) { }
+        }
+        // Scanning a path whose file is gone also drops its entry, in case the delete above was refused.
+        scan(c, paths.filter { !File(it).exists() })
+    }
+
+    /** Deletes empty folders from [start] upwards, stopping at Swarm's own folders. */
+    fun pruneEmpty(c: Context, start: File?) {
+        // Stops at Swarm's private folder and the phone's own Movies, Music, Pictures and Download folders; an empty
+        // Swarm folder inside those goes too, so nothing is left to show Swarm was used.
+        val stops = setOf(privateRoot(c).absolutePath) + setOf(pub(Environment.DIRECTORY_MOVIES).absolutePath, pub(Environment.DIRECTORY_MUSIC).absolutePath,
+            pub(Environment.DIRECTORY_PICTURES).absolutePath, pub(Environment.DIRECTORY_DOWNLOADS).absolutePath)
+        var d = start
+        while (d != null && d.isDirectory && d.absolutePath !in stops) {
+            val left = d.listFiles()?.filter { it.name != ".nomedia" } ?: break
+            if (left.isNotEmpty()) break
+            d.listFiles()?.forEach { it.delete() }
+            if (!d.delete()) break
+            d = d.parentFile
+        }
+    }
+
+    /**
+     * Deletes files so nothing is left behind: the files themselves, their entries in the phone's media list
+     * (with their gallery thumbnails), Swarm's play positions for them, and any folders left empty.
+     */
+    fun wipe(c: Context, files: Collection<File>) {
+        val paths = files.map { it.absolutePath }.distinct()
+        Db.get(c).forgetPaths(paths)
+        for (f in files) if (f.exists()) { if (f.isDirectory) f.deleteRecursively() else f.delete() }
+        unindex(c, paths)
+        for (dir in files.mapNotNull { it.parentFile }.distinctBy { it.absolutePath }) pruneEmpty(c, dir)
+    }
+
+    /** Moves a file that isn't part of any torrent (for example from one that was removed but kept its files). */
+    fun moveLoose(c: Context, from: File, to: File): Boolean {
+        to.parentFile?.mkdirs()
+        if (!from.renameTo(to)) {
+            try { from.inputStream().use { i -> to.outputStream().use { o -> i.copyTo(o, 1 shl 20) } } } catch (e: Exception) { to.delete(); return false }
+            if (to.length() != from.length()) { to.delete(); return false }
+            from.delete()
+        }
+        Db.get(c).movePath(from.absolutePath, to.absolutePath)
+        return true
+    }
+}
