@@ -251,6 +251,7 @@ object Help {
                 "Red" to "No answer. It is left out of searches until a later check finds it working, so a dead site never slows your searches down.",
             ),
             p("A source you add is checked straight away, so you can see at once whether it works."),
+            p("Eight sources are checked at a time and each gets at most 40 seconds, so even a long list is done in a few minutes. The rest show Waiting until their turn. The check carries on if you leave the screen."),
             h("Adding your own"),
             p("There are two kinds you can add, and each has its own topic below:"),
             points(

@@ -116,6 +116,7 @@ private fun SourceHealth.Check?.line(otherwise: String): String = when (this?.he
     H.SLOW -> "Slow or unreadable · $note"
     H.DEAD -> "Not working · $note. Left out of searches until it works again"
     H.CHECKING -> "Checking…"
+    H.WAITING -> "Waiting to be checked"
     else -> otherwise
 }
 
@@ -128,11 +129,12 @@ private fun HealthCard() {
     val checks by SourceHealth.checks.collectAsState()
     val at = remember(running) { Prefs.getL("healthAt", 0) }
     val dead = checks.values.count { it.health == H.DEAD }
+    val progress by SourceHealth.progress.collectAsState()
     Surface(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp), shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-            Text(when { running -> "Checking your sources…"; at == 0L -> "Not checked yet"; else -> "Checked ${Fmt.age(at)}" + if (dead > 0) " · $dead not working" else "" }, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-            Text("Green: working. Amber: slow, or nothing readable came back. Red: no answer, so it's left out of searches until it works again. Swarm Pro checks once a day by itself.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
-            if (running) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
+            Text(when { running -> "Checking sources: ${progress.first} of ${progress.second} done"; at == 0L -> "Not checked yet"; else -> "Checked ${Fmt.age(at)}" + if (dead > 0) " · $dead not working" else "" }, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Text("Green: working. Amber: slow, or nothing readable came back. Red: no answer, so it's left out of searches until it works again. Swarm Pro checks once a day by itself, eight sources at a time, and carries on if you leave this screen.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+            if (running) LinearProgressIndicator({ if (progress.second == 0) 0f else progress.first.toFloat() / progress.second }, Modifier.fillMaxWidth().padding(top = 8.dp))
             Button(enabled = !running, onClick = { scope.launch { Ui.say(SourceHealth.checkAll(ctx.applicationContext, force = true)) } }, shape = RoundedCornerShape(24.dp), modifier = Modifier.padding(top = 8.dp)) { Icon(Icons.Filled.Refresh, null); Spacer(Modifier.width(6.dp)); Text("Check sources") }
         }
     }
@@ -172,7 +174,7 @@ private fun AddSourceDialog(onClose: () -> Unit, onSaved: () -> Unit) {
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
         }
     }, confirmButton = {
-        TextButton(enabled = !busy, onClick = { val r = row() ?: return@TextButton; scope.launch(Dispatchers.IO) { Db.get(ctx).addSource(r.type, r.name, r.url, r.apikey); withContext(Dispatchers.Main) { onSaved() }; try { SourceHealth.checkRow(ctx.applicationContext, r) } catch (e: Exception) { } } }) { Text("Save") }
+        TextButton(enabled = !busy, onClick = { val r = row() ?: return@TextButton; scope.launch(Dispatchers.IO) { Db.get(ctx).addSource(r.type, r.name, r.url, r.apikey); try { SourceHealth.checkRow(ctx.applicationContext, r) } catch (e: Exception) { }; withContext(Dispatchers.Main) { onSaved() } } }) { Text("Save") }
     }, dismissButton = {
         Row {
             TextButton(enabled = !busy, onClick = {
