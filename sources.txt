@@ -1,5 +1,8 @@
 # Swarm Pro search sources
 #
+# These sources are for legal, authorised or public-domain distribution only.
+# Only download and share what you have the right to.
+#
 # Swarm Pro reads this file when it opens (at most every 10 minutes), once a day,
 # and whenever you tap Refresh sources.
 #
