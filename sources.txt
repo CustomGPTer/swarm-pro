@@ -19,3 +19,25 @@ Academic Torrents | https://academictorrents.com/browse.php?search=test
 Etree | https://bt.etree.org/?searchzzzz=test&cat=0
 # Free films, music and games released by their makers
 Legit Torrents | http://www.legittorrents.info/index.php?page=torrents&search=test&category=0&active=0
+
+# ---- Templates: replace the name and address with a real site, then delete the # at the start ----
+# Example 1 | https://example1.com/search?q=test
+# Example 2 | https://example2.com/search?q=test
+# Example 3 | https://example3.com/search?q=test
+# Example 4 | https://example4.com/search?q=test
+# Example 5 | https://example5.com/search?q=test
+# Example 6 | https://example6.com/search?q=test
+# Example 7 | https://example7.com/search?q=test
+# Example 8 | https://example8.com/search?q=test
+# Example 9 | https://example9.com/search?q=test
+# Example 10 | https://example10.com/search?q=test
+# Example 11 | https://example11.com/search?q=test
+# Example 12 | https://example12.com/search?q=test
+# Example 13 | https://example13.com/search?q=test
+# Example 14 | https://example14.com/search?q=test
+# Example 15 | https://example15.com/search?q=test
+# Example 16 | https://example16.com/search?q=test
+# Example 17 | https://example17.com/search?q=test
+# Example 18 | https://example18.com/search?q=test
+# Example 19 | https://example19.com/search?q=test
+# Example 20 | https://example20.com/search?q=test
