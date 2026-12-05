@@ -1,8 +1,5 @@
 # Swarm Pro search sources
 #
-# These sources are for legal, authorised or public-domain distribution only.
-# Only download and share what you have the right to.
-#
 # Swarm Pro reads this file when it opens (at most every 10 minutes), once a day,
 # and whenever you tap Refresh sources.
 #
@@ -19,19 +16,19 @@
 # Research data, courses and public datasets
 Academic Torrents | https://academictorrents.com/browse.php?search=test
 # Live concert recordings, shared with the bands' permission
-Etree | https://bt.etree.org/?searchzzzz=test&cat=0
+Etree | https://bt.etree.org/?search=test&cat=0
 # Free films, music and games released by their makers
 Legit Torrents | http://www.legittorrents.info/index.php?page=torrents&search=test&category=0&active=0
 
 # ---- Templates: replace the name and address with a real site, then delete the # at the start ----
-The Pirate Bay | https://thepiratebay.org/search.php?q=Test&all=on&search=Pirate+Search&page=0&orderby=
-Ext.to | https://ext.to/browse/?q=Test
-YTS.to | https://yts.pw/browse-movies/Test/all/all/0/latest/0/all
-EZTVX | https://eztvx.to/search/?q1=Test&search=Search
-TorrentDownloads | https://www.torrentdownloads.pro/search/?search=Test
-Lime Torrents | https://www.limetorrents.fun/post/search.php
-Solid Torrents | https://solidtorrents.eu/search?q=Test
-1377x | https://1337x.la/search/Test/1/
+# The Pirate Bay | https://thepiratebay.org/search.php?q=Test&all=on&search=Pirate+Search&page=0&orderby=
+# Ext.to | https://ext.to/browse/?q=Test
+# YTS.to | https://yts.pw/browse-movies/Test/all/all/0/latest/0/all
+# EZTVX | https://eztvx.to/search/?q1=Test&search=Search
+# TorrentDownloads | https://www.torrentdownloads.pro/search/?search=Test
+# Lime Torrents | https://www.limetorrents.fun/post/search.php
+# Solid Torrents | https://solidtorrents.eu/search?q=Test
+# 1377x | https://1337x.la/search/Test/1/
 # Example 9 | https://example9.com/search?q=test
 # Example 10 | https://example10.com/search?q=test
 # Example 11 | https://example11.com/search?q=test
