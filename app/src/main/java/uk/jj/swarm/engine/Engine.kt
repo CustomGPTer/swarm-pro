@@ -188,12 +188,15 @@ object VpnGuard {
         if (!active) { if (holding.value) set(false); return }
         if (prev == true && !v && !holding.value) {
             set(true)
-            Notify.alert(ctx, ID, "VPN disconnected: Swarm Pro has paused", "Every download and seed is paused so your IP address isn't shown to other peers. They carry on by themselves when your VPN is back.")
+            Notify.alert(ctx, ID, "VPN disconnected: Swarm Pro has paused", "Every download and seed is paused so your IP address isn't shown to other peers. They carry on by themselves when your VPN is back.", Notify.CH_VPN)
         } else if (v && holding.value) {
             set(false)
-            Notify.alert(ctx, ID, "VPN back: Swarm Pro has carried on", "Your VPN is connected again, so downloads and seeding have started again.")
+            Notify.alert(ctx, ID, "VPN back: Swarm Pro has carried on", "Your VPN is connected again, so downloads and seeding have started again.", Notify.CH_VPN)
         }
     }
+
+    /** True when the VPN settings say nothing should go out right now (Strict mode, Lock to the VPN, or a drop). */
+    fun blocking(): Boolean = (Prefs.vpnMode == 2 && !Net.vpn) || (Prefs.vpnBind && Net.vpnIface == null) || holding.value
 
     /** Lifts the hold without a VPN, until the next time a VPN drops. */
     fun carryOn() { set(false) }
@@ -317,6 +320,10 @@ object Engine {
             // Swarm Pro: torrent traffic only through the VPN's own connection, so nothing can leave on the normal one.
             sp.listenInterfaces("$iface:$p")
             sp.setString(settings_pack.string_types.outgoing_interfaces.swigValue(), iface)
+        } else if (Prefs.vpnBind) {
+            // Locked to the VPN but none is connected: tie the engine to the phone's own loopback, which can't reach the internet.
+            sp.listenInterfaces("127.0.0.1:$p")
+            sp.setString(settings_pack.string_types.outgoing_interfaces.swigValue(), "lo")
         } else {
             sp.listenInterfaces("0.0.0.0:$p,[::]:$p")
             sp.setString(settings_pack.string_types.outgoing_interfaces.swigValue(), "")
@@ -423,6 +430,7 @@ object Engine {
         return try {
             val p = AddTorrentParams.parseMagnetUri(uri.trim())
             val hash = p.infoHashes.best.toHex()
+            addNote = null
             if (duplicateNote(hash)) return hash
             sm.find(p.infoHashes.best)?.let { tmp -> if (tmp.isValid) { sm.remove(tmp, SessionHandle.DELETE_FILES); Thread.sleep(400) } }
             p.savePath = baseDir().absolutePath
@@ -443,6 +451,7 @@ object Engine {
         return try {
             val ti = TorrentInfo.bdecode(bytes)
             val hash = ti.infoHash().toHex()
+            addNote = null
             if (duplicateNote(hash)) return hash
             val p = AddTorrentParams()
             p.torrentInfo = ti
@@ -936,7 +945,7 @@ object Engine {
 
     /** Stops everything that talks to the torrent session, saves progress, then closes the session. */
     fun stopSession(closeNative: Boolean = true) {
-        try { uk.jj.swarm.Stats.save() } catch (t: Throwable) { }
+        try { uk.jj.swarm.Stats.save() } catch (t: Throwable) { }   // also runs on Exit, which calls this before ending the process
         if (stopping) return
         stopping = true
         try {

@@ -118,7 +118,7 @@ fun LockScreen() {
             Text(when { waiting -> "Too many tries. Wait ${((waitUntil - now) / 1000) + 1} seconds."; wrong > 0 -> "That PIN isn't right. Try again."; else -> "Enter your PIN" },
                 fontSize = 14.sp, color = if (wrong > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
             Row(Modifier.padding(vertical = 24.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                repeat(maxOf(4, pin.length)) { i -> Box(Modifier.size(14.dp).clip(CircleShape).background(if (i < pin.length) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant)) }
+                repeat(maxOf(Prefs.getI("lockLen", 4), pin.length)) { i -> Box(Modifier.size(14.dp).clip(CircleShape).background(if (i < pin.length) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant)) }
             }
             val keys = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "bio", "0", "del")
             keys.chunked(3).forEach { row ->

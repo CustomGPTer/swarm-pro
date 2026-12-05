@@ -92,4 +92,54 @@ class ProTest {
         Net.vpn = false; VpnGuard.update(ctx); assertFalse(VpnGuard.holding.value)
         Prefs.setB("vpnPauseOnDrop", true)
     }
+
+    @Test fun historySurvivesRestart() {
+        val dir = java.io.File(ctx.filesDir, "hist-file").apply { deleteRecursively(); mkdirs() }
+        java.io.File(dir, "downloaded.txt").writeText("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\t1700000000000\tSintel (2010) 4K\n")
+        // a fresh History reading the same file, as after Swarm Pro is reopened
+        val cls = Class.forName("uk.jj.swarm.engine.Engine\$History")
+        val h = cls.getDeclaredField("INSTANCE").get(null)
+        cls.getDeclaredField("file").apply { isAccessible = true }.set(h, null)
+        Engine.History.init(dir)
+        assertEquals("Sintel (2010) 4K", Engine.History.get("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")!!.first)
+        assertEquals(1700000000000L, Engine.History.get("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")!!.second)
+    }
+
+    @Test fun vpnBlockingRules() {
+        Prefs.init(ctx)
+        Prefs.setI("vpnMode", 1); Prefs.setB("vpnBind", false); VpnGuard.carryOn()
+        Net.vpn = false; Net.vpnIface = null
+        assertFalse("a polite notice never blocks", VpnGuard.blocking())
+        Prefs.setI("vpnMode", 2); assertTrue("strict mode with no VPN", VpnGuard.blocking())
+        Net.vpn = true; assertFalse(VpnGuard.blocking())
+        Prefs.setI("vpnMode", 1); Prefs.setB("vpnBind", true); Net.vpnIface = null
+        assertTrue("locked to a VPN that has no interface yet", VpnGuard.blocking())
+        Net.vpnIface = "tun0"; assertFalse(VpnGuard.blocking())
+        Prefs.setB("vpnBind", false); Net.vpn = false; Net.vpnIface = null
+        // tracker look-ups follow the same rules
+        Prefs.setI("vpnMode", 2)
+        assertTrue(uk.jj.swarm.engine.Scrape.scrape(listOf("a".repeat(40)), listOf("udp://127.0.0.1:1/announce")).isEmpty())
+        Prefs.setI("vpnMode", 1)
+    }
+
+    @Test fun castServerServesOnlyItsFileWithRanges() {
+        val f = java.io.File(ctx.cacheDir, "clip.mp4").apply { writeBytes(ByteArray(1000) { (it % 256).toByte() }) }
+        val url = Cast.Server.serve(f, "127.0.0.1")!!
+        fun get(u: String, range: String? = null): Pair<Int, ByteArray> {
+            val c = java.net.URL(u).openConnection(java.net.Proxy.NO_PROXY) as java.net.HttpURLConnection
+            if (range != null) c.setRequestProperty("Range", range)
+            val code = c.responseCode
+            val body = try { (if (code < 400) c.inputStream else c.errorStream)?.readBytes() ?: ByteArray(0) } catch (e: Exception) { ByteArray(0) }
+            c.disconnect(); return code to body
+        }
+        try {
+            val (c1, b1) = get(url); assertEquals(200, c1); assertEquals(1000, b1.size)
+            val (c2, b2) = get(url, "bytes=10-19"); assertEquals(206, c2); assertEquals(10, b2.size); assertEquals(10.toByte(), b2[0])
+            val (c3, b3) = get(url, "bytes=-5"); assertEquals(206, c3); assertEquals(5, b3.size); assertEquals((995 % 256).toByte(), b3[0])
+            val (c4, b4) = get(url, "bytes=900-"); assertEquals(206, c4); assertEquals(100, b4.size)
+            assertEquals(416, get(url, "bytes=5000-").first)
+            val other = url.substringBeforeLast('/').substringBeforeLast('/') + "/wrongtoken/clip.mp4"
+            assertEquals(404, get(other).first)
+        } finally { Cast.Server.stop() }
+    }
 }
