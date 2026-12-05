@@ -58,7 +58,8 @@ import uk.jj.swarm.search.SiteProvider
 import uk.jj.swarm.search.SiteReader
 import uk.jj.swarm.search.TorznabProvider
 import java.io.File
-import uk.jj.swarm.search.SourceList.Health as H
+import uk.jj.swarm.search.SourceHealth
+import uk.jj.swarm.search.SourceHealth.Health as H
 
 // ------------------------------------------------------------------------------------------- sources
 
@@ -70,25 +71,27 @@ fun SourcesScreen(nav: NavHostController) {
     var reload by remember { mutableIntStateOf(0) }
     var add by remember { mutableStateOf(false) }
     LaunchedEffect(reload) { rows = withContext(Dispatchers.IO) { Db.get(ctx).sources() } }
+    val checks by SourceHealth.checks.collectAsState()
+    LaunchedEffect(Unit) { withContext(Dispatchers.IO) { SourceHealth.init(ctx) } }
 
     BackPage("Search sources", { nav.popBackStack() }, actions = { IconButton(onClick = { add = true }) { Icon(Icons.Filled.Add, "Add a source") } }) {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
-            Banner("Swarm Pro comes with open catalogues built in. The sources in your GitHub list, and any you add here, are your choice. Many sites list material that is not free to share, so only download what you have the right to.", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer)
+            Banner("Swarm Pro comes with open catalogues only. Any source you add is your choice. Many sites list material that is not free to share, so only download what you have the right to.", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer)
             HelpLink(nav, "How to add a source", "Step by step: a website, or a Torznab / Jackett address", "website")
             SectionTitle(null, "Built in")
-            Search.BUILT_IN.forEach { (name, desc) -> SwitchRow(name, "src_$name", true, desc) }
-            GitHubListSection(nav)
+            HealthCard()
+            Search.BUILT_IN.forEach { (name, desc) -> Row(verticalAlignment = Alignment.CenterVertically) { HealthDot(checks[SourceHealth.keyOfBuiltIn(name)], Modifier.padding(start = 22.dp)); Box(Modifier.weight(1f)) { SwitchRow(name, "src_$name", true, checks[SourceHealth.keyOfBuiltIn(name)].line(desc)) } } }
             SectionTitle(null, "Your sources")
             if (rows.isEmpty()) Text("None yet. Tap + to add a Jackett or Torznab address, or an ordinary website address.", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 22.dp, vertical = 6.dp))
             rows.forEach { r ->
                 Row(Modifier.fillMaxWidth().padding(start = 22.dp, end = 8.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    HealthDot(checks[SourceHealth.keyOf(r)], Modifier.padding(end = 12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(r.name, fontSize = 16.sp)
-                        Text((if (r.type == "torznab") "Torznab / Jackett · " else "Website · ") + r.url, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(checks[SourceHealth.keyOf(r)].line((if (r.type == "torznab") "Torznab / Jackett · " else "Website · ") + r.url), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
-                    IconButton(onClick = { Actions.copy(ctx, uk.jj.swarm.search.SourceList.lineFor(r), "Copied as a line for your GitHub list. Paste it on a new line there.") }) { Icon(Icons.Filled.ContentCopy, "Copy as a line for your GitHub list") }
                     Switch(r.enabled, { on -> scope.launch(Dispatchers.IO) { Db.get(ctx).setSourceEnabled(r.id, on); reload++ } })
-                    IconButton(onClick = { scope.launch(Dispatchers.IO) { Db.get(ctx).deleteSource(r.id); reload++ } }) { Icon(Icons.Filled.Delete, "Remove") }
+                    IconButton(onClick = { scope.launch(Dispatchers.IO) { Db.get(ctx).deleteSource(r.id); SourceHealth.forget(r); reload++ } }) { Icon(Icons.Filled.Delete, "Remove") }
                 }
             }
             Button(onClick = { add = true }, modifier = Modifier.padding(horizontal = 22.dp, vertical = 14.dp), shape = RoundedCornerShape(24.dp)) { Icon(Icons.Filled.Add, null); Spacer(Modifier.width(6.dp)); Text("Add a source") }
@@ -97,69 +100,42 @@ fun SourcesScreen(nav: NavHostController) {
     if (add) AddSourceDialog({ add = false }) { add = false; reload++ }
 }
 
-/** Swarm Pro: the search sources kept in a plain text file on GitHub, with a health dot for each. */
+
+/** Swarm Pro: green, amber or red dot for a source's last health check. */
 @Composable
-private fun GitHubListSection(nav: NavHostController) {
+private fun HealthDot(c: SourceHealth.Check?, modifier: Modifier = Modifier) {
+    val col = when (c?.health) { H.GOOD -> androidx.compose.ui.graphics.Color(0xFF2E9E5B); H.SLOW -> androidx.compose.ui.graphics.Color(0xFFF59E0B); H.DEAD -> androidx.compose.ui.graphics.Color(0xFFD32F2F); else -> MaterialTheme.colorScheme.outline }
+    Box(modifier.size(10.dp), contentAlignment = Alignment.Center) {
+        if (c?.health == H.CHECKING) CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 2.dp)
+        else Box(Modifier.size(10.dp).clip(CircleShape).background(col))
+    }
+}
+
+private fun SourceHealth.Check?.line(otherwise: String): String = when (this?.health) {
+    H.GOOD -> "Working · $note"
+    H.SLOW -> "Slow or unreadable · $note"
+    H.DEAD -> "Not working · $note. Left out of searches until it works again"
+    H.CHECKING -> "Checking…"
+    else -> otherwise
+}
+
+/** Swarm Pro: when the sources were last checked, and the Check sources button. */
+@Composable
+private fun HealthCard() {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    val st by uk.jj.swarm.search.SourceList.state.collectAsState()
-    var tick by remember { mutableIntStateOf(0) }
-    LaunchedEffect(Unit) { withContext(Dispatchers.IO) { uk.jj.swarm.search.SourceList.init(ctx); uk.jj.swarm.search.SourceList.ensureLoaded() } }
-    val SL = uk.jj.swarm.search.SourceList
-    SectionTitle(null, "From your GitHub list")
+    val running by SourceHealth.running.collectAsState()
+    val checks by SourceHealth.checks.collectAsState()
+    val at = remember(running) { Prefs.getL("healthAt", 0) }
+    val dead = checks.values.count { it.health == H.DEAD }
     Surface(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp), shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-            val dead = st.checks.values.count { it.health == uk.jj.swarm.search.SourceList.Health.DEAD }
-            Text(when {
-                st.refreshing -> "Refreshing…"
-                st.fetchedAt == 0L && st.error == null -> "Not fetched yet. Tap Refresh sources."
-                st.fetchedAt == 0L -> st.error!!
-                else -> "Updated ${Fmt.age(st.fetchedAt)} · ${st.entries.size} source${if (st.entries.size == 1) "" else "s"}" + (if (dead > 0) " · $dead not working" else "")
-            }, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-            if (st.error != null && st.fetchedAt > 0L) Text(st.error!! + ". Still using the last list that worked.", fontSize = 13.sp, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 4.dp))
-            if (st.refreshing || st.checks.values.any { it.health == uk.jj.swarm.search.SourceList.Health.CHECKING }) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
-            Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(enabled = !st.refreshing, onClick = { scope.launch { Ui.say(SL.refresh(ctx, force = true)) } }, shape = RoundedCornerShape(24.dp)) { Icon(Icons.Filled.Refresh, null); Spacer(Modifier.width(6.dp)); Text("Refresh sources") }
-                OutlinedButton(onClick = { openLink(ctx, if (SL.url == SL.DEFAULT_URL) SL.EDIT_URL else SL.url) }, shape = RoundedCornerShape(24.dp)) { Icon(Icons.Filled.Edit, null); Spacer(Modifier.width(6.dp)); Text("Edit list") }
-            }
-            Text("Edit list opens the file on GitHub. Add one source per line as  Name | address , then Commit changes. Swarm Pro picks it up the next time it refreshes.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
+            Text(when { running -> "Checking your sources…"; at == 0L -> "Not checked yet"; else -> "Checked ${Fmt.age(at)}" + if (dead > 0) " · $dead not working" else "" }, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Text("Green: working. Amber: slow, or nothing readable came back. Red: no answer, so it's left out of searches until it works again. Swarm Pro checks once a day by itself.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+            if (running) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
+            Button(enabled = !running, onClick = { scope.launch { Ui.say(SourceHealth.checkAll(ctx.applicationContext, force = true)) } }, shape = RoundedCornerShape(24.dp), modifier = Modifier.padding(top = 8.dp)) { Icon(Icons.Filled.Refresh, null); Spacer(Modifier.width(6.dp)); Text("Check sources") }
         }
     }
-    if (st.problems.isNotEmpty()) {
-        Surface(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp), shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.tertiaryContainer) {
-            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                Text("Lines to fix in your list", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onTertiaryContainer)
-                st.problems.take(12).forEach { p -> Text("Line ${p.line}: ${p.text}", fontSize = 13.sp, color = MaterialTheme.colorScheme.onTertiaryContainer, modifier = Modifier.padding(top = 3.dp)) }
-                if (st.problems.size > 12) Text("…and ${st.problems.size - 12} more", fontSize = 13.sp, color = MaterialTheme.colorScheme.onTertiaryContainer, modifier = Modifier.padding(top = 3.dp))
-            }
-        }
-    }
-    key(tick) {
-        st.entries.forEach { e ->
-            val c = st.checks[e.name]
-            var on by remember(e.name) { mutableStateOf(SL.isOn(e.name)) }
-            Row(Modifier.fillMaxWidth().padding(start = 22.dp, end = 8.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                val dot = when (c?.health) { H.GOOD -> androidx.compose.ui.graphics.Color(0xFF2E9E5B); H.SLOW -> androidx.compose.ui.graphics.Color(0xFFF59E0B); H.DEAD -> androidx.compose.ui.graphics.Color(0xFFD32F2F); else -> MaterialTheme.colorScheme.outline }
-                if (c?.health == H.CHECKING) CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 2.dp)
-                else Box(Modifier.size(10.dp).clip(CircleShape).background(dot))
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(e.name, fontSize = 16.sp)
-                    Text(when (c?.health) {
-                        H.GOOD -> "Working · " + c.note
-                        H.SLOW -> "Slow or unreadable · " + c.note
-                        H.DEAD -> "Not working · ${c.note}. Left out of searches until it works again"
-                        H.CHECKING -> "Checking…"
-                        else -> (if (e.type == "torznab") "Torznab / Jackett · " else "Website · ") + e.url
-                    }, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                }
-                Switch(on, { v -> on = v; SL.setOn(e.name, v) })
-            }
-        }
-    }
-    if (st.entries.isEmpty() && st.fetchedAt > 0L) Text("Your list has no sources yet. Tap Edit list to add some.", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 22.dp, vertical = 6.dp))
-    SwitchRow("Refresh by itself", "srcListAuto", true, "When Swarm Pro opens, and once a day in the background") { SL.schedule(ctx) }
-    TextRow("List address", "srcListUrl", SL.DEFAULT_URL, "The web address of your plain text list. Use the raw address (raw.githubusercontent.com) so Swarm Pro gets the text, not the GitHub page.", display = { if (it.isBlank() || it == SL.DEFAULT_URL) "Your GitHub list" else it.substringAfter("://") }) { scope.launch { Ui.say(SL.refresh(ctx, force = true)) } }
 }
 
 @Composable
@@ -196,7 +172,7 @@ private fun AddSourceDialog(onClose: () -> Unit, onSaved: () -> Unit) {
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
         }
     }, confirmButton = {
-        TextButton(enabled = !busy, onClick = { val r = row() ?: return@TextButton; scope.launch(Dispatchers.IO) { Db.get(ctx).addSource(r.type, r.name, r.url, r.apikey); withContext(Dispatchers.Main) { onSaved() } } }) { Text("Save") }
+        TextButton(enabled = !busy, onClick = { val r = row() ?: return@TextButton; scope.launch(Dispatchers.IO) { Db.get(ctx).addSource(r.type, r.name, r.url, r.apikey); withContext(Dispatchers.Main) { onSaved() }; try { SourceHealth.checkRow(ctx.applicationContext, r) } catch (e: Exception) { } } }) { Text("Save") }
     }, dismissButton = {
         Row {
             TextButton(enabled = !busy, onClick = {

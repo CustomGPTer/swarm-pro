@@ -110,6 +110,7 @@ class ArchiveProvider : Provider {
 /** Any source that speaks Torznab: Jackett, Prowlarr, or a site's own Torznab address. */
 class TorznabProvider(private val row: SourceRow) : Provider {
     override val name = row.name
+    val url: String get() = row.url
     override fun search(q: String): List<Hit> {
         val body = Http.text(url(row.url, row.apikey, q)) ?: return emptyList()
         return parse(body, row.name)
@@ -159,6 +160,7 @@ class TorznabProvider(private val row: SourceRow) : Provider {
 /** An ordinary website address the user added. Read with the generic [SiteReader]. */
 class SiteProvider(private val row: SourceRow, private val ctx: Context?) : Provider {
     override val name = row.name
+    val url: String get() = row.url
     override fun search(q: String): List<Hit> {
         val url = row.url.replace("{query}", URLEncoder.encode(q.trim(), "UTF-8"))
         fun read(html: String): List<Hit> = SiteReader.parse(html, url, row.name).ifEmpty { SiteReader.listing(html, url, row.name) }
@@ -194,20 +196,20 @@ object Search {
         "Internet Archive" to "Public-domain and freely licensed films, music, books and software",
         "Linux Tracker" to "Linux and other open-source system downloads",
     )
-    private val LINUX_TRACKER = SourceRow(-2, "site", "Linux Tracker", "https://linuxtracker.org/torrents/?q={query}", "", true)
+    const val LINUX_TRACKER_URL = "https://linuxtracker.org/torrents/?q={query}"
+    private val LINUX_TRACKER = SourceRow(-2, "site", "Linux Tracker", LINUX_TRACKER_URL, "", true)
 
     fun builtInEnabled(name: String) = Prefs.getB("src_" + name, true)
 
-    fun providers(ctx: Context): List<Provider> {
+    /** Every switched-on source. Swarm Pro leaves out any the last health check found dead, unless [includeDead]. */
+    fun providers(ctx: Context, includeDead: Boolean = false): List<Provider> {
         val out = ArrayList<Provider>()
         if (builtInEnabled("Internet Archive")) out += ArchiveProvider()
         if (builtInEnabled("Linux Tracker")) out += SiteProvider(LINUX_TRACKER, ctx)
-        val own = Db.get(ctx).sources()
-        for (s in own) if (s.enabled) out += if (s.type == "torznab") TorznabProvider(s) else SiteProvider(s, ctx)
-        // Swarm Pro: the sources from the GitHub list (switched on, and not found dead by the last check)
-        SourceList.init(ctx)
-        for (s in SourceList.searchRows(own)) out += if (s.type == "torznab") TorznabProvider(s) else SiteProvider(s, ctx)
-        return out
+        for (s in Db.get(ctx).sources()) if (s.enabled) out += if (s.type == "torznab") TorznabProvider(s) else SiteProvider(s, ctx)
+        if (includeDead) return out
+        SourceHealth.init(ctx)
+        return out.filter { !SourceHealth.isDead(it) }.ifEmpty { out }   // never leave a search with nothing to ask
     }
 
     /** Runs every enabled source at once. [onPartial] is called with the merged list each time one finishes. */

@@ -15,6 +15,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavHostController
@@ -183,6 +184,19 @@ fun SettingsScreen(nav: NavHostController) {
             }
             SpeedSlider("Download speed", "dlLimitKb", "The fastest Swarm Pro may download, for all torrents together. Slide right to the end for no limit.")
             SpeedSlider("Upload speed", "ulLimitKb", "The fastest Swarm Pro may upload, for all torrents together. Slide right to the end for no limit.")
+            // Swarm Pro: a second set of limits
+            var alt by remember { mutableStateOf(Prefs.altOn) }
+            SwitchRow("Second speed limits", "altOn", false, "Optional. A second, slower set of limits, used at set hours or when you tap the speed button on the Torrents tab. For example, slow in the day and full speed overnight.") { alt = it }
+            if (alt) {
+                SpeedSlider("Second download speed", "altDlKb", "The download limit while the second limits are in use.")
+                SpeedSlider("Second upload speed", "altUlKb", "The upload limit while the second limits are in use.")
+                var altSched by remember { mutableStateOf(Prefs.altSched) }
+                SwitchRow("Use them at set hours", "altSched", false, "Switch to the second limits between the two times below, by themselves") { altSched = it }
+                if (altSched) {
+                    NumberRow("Second limits start", "altStart", 7, ":00", "0 :00", "Hour of the day the second limits start (0 to 23).", 23)
+                    NumberRow("Second limits end", "altEnd", 23, ":00", "0 :00", "Hour of the day they end and the normal limits come back (0 to 23).", 23)
+                }
+            }
             NumberRow("Active Torrent Limit", "activeLimit", 0, "", "Off", "How many torrents download at once. The rest wait in a queue. Leave empty for no limit.", 50)
             NumberRow("Connection limit", "maxConnections", 200, "", "200", "The most peers Swarm Pro connects to in total. Lower it if your Wi-Fi struggles.", 2000)
 
@@ -212,7 +226,17 @@ fun SettingsScreen(nav: NavHostController) {
             NumberRow("Schedule starts", "schedStart", 1, ":00", "0 :00", "Hour of the day downloads may start (0 to 23).", 23)
             NumberRow("Schedule ends", "schedEnd", 7, ":00", "0 :00", "Hour of the day downloads stop (0 to 23).", 23)
 
+            ChoiceRow("Storage guard", "minFreeMb", 1024, listOf(
+                Triple(0, "Off", "Never pause for storage."),
+                Triple(500, "500 MB", "Pause downloads when less than 500 MB is free."),
+                Triple(1024, "1 GB", "Pause downloads when less than 1 GB is free."),
+                Triple(2048, "2 GB", "Pause downloads when less than 2 GB is free."),
+                Triple(5120, "5 GB", "Pause downloads when less than 5 GB is free.")), "Stops the phone filling up. Downloads carry on when space is freed.")
+
             SectionTitle(Icons.Filled.Download, "Downloads")
+            var watch by remember { mutableStateOf(Prefs.watchOn) }
+            SwitchRow("Watch folder", "watchOn", false, "Optional. Any .torrent file saved into the folder below is added by itself, then renamed to end in .added. Needs file access.") { on -> watch = on; if (on) java.io.File(Prefs.watchDir).mkdirs() }
+            if (watch) TextRow("Watch folder location", "watchDir", Prefs.watchDir, "The folder to watch, for example /storage/emulated/0/Download/Torrents", display = { it.substringAfter("/storage/emulated/0/") }) { java.io.File(it).mkdirs() }
             SwitchRow("Download in order", "sequentialDefault", false, "New torrents download start to finish so video can play sooner. Slightly slower overall.")
             SwitchRow("Add public trackers", "addTrackers", true, "Adds well-known open trackers to each torrent so it finds peers faster")
             TextRow("Tracker list", "trackers", Prefs.DEFAULT_TRACKERS, "One tracker address per line. Also used to look up seeders and leechers.", lines = 5, display = { "${it.lines().count { l -> l.isNotBlank() }} trackers" })
@@ -230,6 +254,7 @@ fun SettingsScreen(nav: NavHostController) {
                 Triple(24, "1 day", "Stop after a day of seeding."), Triple(72, "3 days", "Stop after 3 days of seeding."), Triple(168, "1 week", "Stop after a week of seeding.")),
                 "A time limit as well as the ratio. Whichever comes first stops it. Doesn't apply when set to Stop.")
             SwitchRow("Upload on Wi-Fi only", "seedWifiOnly", true, "Finished torrents never seed on mobile data")
+            SwitchRow("Remove when finished seeding", "autoRemove", false, "Optional. Takes a torrent off the list once it has finished seeding. The downloaded files are kept.")
 
             SectionTitle(Icons.Filled.Security, "Privacy and safety")
             var vpnMode by remember { mutableIntStateOf(Prefs.vpnMode) }
@@ -248,6 +273,7 @@ fun SettingsScreen(nav: NavHostController) {
                 Triple(1, "Prefer (recommended)", "Uses encrypted connections whenever the other peer supports them, and plain ones when it doesn't. You get every peer."),
                 Triple(2, "Require (optional)", "Only connects to peers that use encryption. Your internet provider finds it harder to see what the traffic is, but there are fewer peers to download from, so some downloads may be slower. Entirely up to you.")),
                 "Scrambles torrent traffic so simple network filters don't recognise it. It doesn't hide your IP address; a VPN does that.")
+            ProPrivacySettings()
             SwitchRow("Safety checks", "safety", true, "Warn about likely fakes and refuse to open program files (.exe, .apk and similar)")
             TextRow("IP blocklist", "blocklistUrl", "", "Web address of a blocklist in P2P or DAT format (plain or .gz). Leave empty for none.", display = { if (it.isBlank()) "None" else "$rules ranges" }) { url ->
                 scope.launch(Dispatchers.IO) {
@@ -345,4 +371,65 @@ fun TranslationSection() {
         redo = false
         scope.launch(Dispatchers.IO) { Db.get(ctx).dhtClearEnglish(); Translator.kickIndex(ctx); Ui.say("Translating again in the background") }
     }) { Text("This can take a while for a big index. It pauses during Battery Saver unless the phone is charging.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp)) }
+}
+
+/** Swarm Pro's privacy settings: lock to the VPN, leak check, SOCKS5 proxy, app lock and the disguised icon. All optional. */
+@Composable
+private fun ProPrivacySettings() {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    SwitchRow("Lock traffic to the VPN", "vpnBind", false, "Optional. Torrent traffic only goes through your VPN's own connection, so nothing can slip out on your normal one, even for a moment. With no VPN connected, nothing connects.")
+    var checking by remember { mutableStateOf(false) }
+    var leak by remember { mutableStateOf<uk.jj.swarm.LeakCheck.Result?>(null) }
+    var leakFailed by remember { mutableStateOf(false) }
+    ValueRow("Check what others see", if (checking) "Checking…" else "", "Shows the internet address other people would see right now. Asks ipinfo.io once, only when you tap.") {
+        if (!checking) scope.launch { checking = true; leakFailed = false; leak = uk.jj.swarm.LeakCheck.run(); leakFailed = leak == null; checking = false }
+    }
+    leak?.let { r ->
+        AlertDialog(onDismissRequest = { leak = null }, title = { Text(if (r.vpn) "VPN is on" else "No VPN detected") }, text = {
+            Column {
+                Text(r.ip, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                if (r.place.isNotBlank()) Text(r.place, fontSize = 14.sp)
+                if (r.provider.isNotBlank()) Text(r.provider, fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(if (r.vpn) "This is the address other people in a swarm see. If it's your VPN's address and not your own, you're covered."
+                     else "This is your real internet address, and other people in a swarm can see it. Turn your VPN on to hide it.", fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
+            }
+        }, confirmButton = { TextButton(onClick = { leak = null }) { Text("OK") } })
+    }
+    if (leakFailed) { LaunchedEffect(Unit) { Ui.say("Couldn't check just now. Is the phone online?"); leakFailed = false } }
+
+    var proxy by remember { mutableStateOf(Prefs.proxyOn) }
+    SwitchRow("SOCKS5 proxy", "proxyOn", false, "Optional. Sends torrent traffic through a SOCKS5 proxy, for VPN services that give you a proxy address rather than an app.") { proxy = it }
+    if (proxy) {
+        TextRow("Proxy address", "proxyHost", "", "The proxy's address, for example proxy.example.com or 10.64.0.1", display = { it.ifBlank { "Not set" } })
+        TextRow("Proxy port", "proxyPort", "1080", "The proxy's port, usually 1080", display = { it })
+        TextRow("Proxy username", "proxyUser", "", "Leave empty if your proxy has no username", display = { it.ifBlank { "None" } })
+        TextRow("Proxy password", "proxyPass", "", "Leave empty if your proxy has no password", display = { if (it.isBlank()) "None" else "••••••" })
+    }
+
+    var lock by remember { mutableStateOf(Prefs.lockOn) }
+    var setPin by remember { mutableStateOf<Boolean?>(null) }   // true: turning on, false: changing
+    Row(Modifier.fillMaxWidth().clickable { if (lock) { uk.jj.swarm.AppLock.turnOff(); lock = false; Ui.say("App lock is off") } else setPin = true }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("App lock", fontSize = 16.sp)
+            Text("Optional. Asks for your PIN or fingerprint to open Swarm Pro, and hides it from the recent-apps preview. Downloads carry on while it's locked.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(lock, { on -> if (on) setPin = true else { uk.jj.swarm.AppLock.turnOff(); lock = false; Ui.say("App lock is off") } })
+    }
+    if (lock) {
+        if (uk.jj.swarm.AppLock.canUseBiometric(ctx)) SwitchRow("Unlock with fingerprint", "lockBio", true, "Use your fingerprint or face unlock as well as the PIN")
+        ValueRow("Change PIN", "", null) { setPin = false }
+    }
+    setPin?.let { turningOn ->
+        uk.jj.swarm.SetPinDialog({ p -> if (turningOn) { uk.jj.swarm.AppLock.turnOn(p); lock = true; Ui.say("App lock is on") } else { uk.jj.swarm.AppLock.setPin(p); Ui.say("PIN changed") }; setPin = null }, { setPin = null })
+    }
+
+    var disguise by remember { mutableStateOf(Prefs.disguise) }
+    Row(Modifier.fillMaxWidth().clickable { disguise = !disguise; uk.jj.swarm.Disguise.apply(ctx, disguise) }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Disguise the icon", fontSize = 16.sp)
+            Text("Optional. Shows Swarm Pro on your home screen as \"Files\" with a plain folder icon. Your phone may take a few seconds to update, and you may need to put the icon back on your home screen.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(disguise, { on -> disguise = on; uk.jj.swarm.Disguise.apply(ctx, on) })
+    }
 }

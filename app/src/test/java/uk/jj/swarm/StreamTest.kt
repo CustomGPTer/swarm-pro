@@ -54,7 +54,7 @@ class StreamTest {
         val ctx = RuntimeEnvironment.getApplication()
         val tmp = Files.createTempDirectory("swarmstream").toFile()
         Prefs.init(ctx)
-        Prefs.setS("baseDir", File(tmp, "Download/Swarm").absolutePath); Prefs.setB("wifiOnly", false); Prefs.setI("vpnMode", 0); Prefs.setB("addTrackers", false); Prefs.setI("seedMode", 0); Prefs.setI("crawlMode", 0)
+        Prefs.setS("baseDir", File(tmp, "Download/Swarm").absolutePath); Prefs.setB("wifiOnly", false); Prefs.setI("vpnMode", 0); Prefs.setI("minFreeMb", 0); Prefs.setB("addTrackers", false); Prefs.setI("seedMode", 0); Prefs.setI("crawlMode", 0)
         val folder = File(tmp, "seed/Big.Film.2021.1080p").apply { mkdirs() }
         val data = Random(11).nextBytes(120 * 1024 * 1024 + 4321)
         File(folder, "Big.Film.2021.1080p.mp4").writeBytes(data)

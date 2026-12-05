@@ -50,7 +50,7 @@ class QueuedPlayTest {
         val ctx = RuntimeEnvironment.getApplication()
         val tmp = Files.createTempDirectory("swarmqueue").toFile()
         Prefs.init(ctx)
-        Prefs.setS("baseDir", File(tmp, "Download/Swarm").absolutePath); Prefs.setB("wifiOnly", false); Prefs.setI("vpnMode", 0); Prefs.setB("addTrackers", false)
+        Prefs.setS("baseDir", File(tmp, "Download/Swarm").absolutePath); Prefs.setB("wifiOnly", false); Prefs.setI("vpnMode", 0); Prefs.setI("minFreeMb", 0); Prefs.setB("addTrackers", false)
         Prefs.setI("seedMode", 0); Prefs.setI("crawlMode", 0); Prefs.setB("autoSort", false)
         Prefs.setI("activeLimit", 1)            // one download at a time: the second torrent waits in the queue
         Prefs.setI("dlLimitKb", 2048)           // the new slider value: 2 MB/s for everything

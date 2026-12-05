@@ -33,10 +33,6 @@
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode">
             <intent-filter>
-                <action android:name="android.intent.action.MAIN"/>
-                <category android:name="android.intent.category.LAUNCHER"/>
-            </intent-filter>
-            <intent-filter>
                 <action android:name="android.intent.action.VIEW"/>
                 <category android:name="android.intent.category.DEFAULT"/>
                 <category android:name="android.intent.category.BROWSABLE"/>
@@ -66,6 +62,22 @@
             </intent-filter>
         </activity>
 
+        <!-- Swarm Pro: the home-screen icon. One of these two is switched on at a time (Settings, Disguise the icon). -->
+        <activity-alias android:name=".LauncherNormal" android:targetActivity=".MainActivity" android:exported="true" android:enabled="true"
+            android:label="@string/app_name" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".LauncherFiles" android:targetActivity=".MainActivity" android:exported="true" android:enabled="false"
+            android:label="Files" android:icon="@mipmap/ic_files" android:roundIcon="@mipmap/ic_files">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity-alias>
+
         <activity android:name=".play.PlayerActivity" android:exported="false" android:theme="@style/Theme.Swarm.Player" android:launchMode="singleTop"
             android:supportsPictureInPicture="true" android:resizeableActivity="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"/>
@@ -82,6 +94,9 @@
             <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE"/></intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_info"/>
         </receiver>
+
+        <!-- Swarm Pro: casting to a TV (only set up when Cast to TV is used) -->
+        <meta-data android:name="com.google.android.gms.cast.framework.OPTIONS_PROVIDER_CLASS_NAME" android:value="uk.jj.swarm.CastOptionsProvider"/>
 
         <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.files"
             android:exported="false" android:grantUriPermissions="true">

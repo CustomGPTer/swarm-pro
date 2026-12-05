@@ -124,13 +124,13 @@ class SiteShotsTest {
             Ui.go.value = "settings"; rule.waitForIdle(); see("Bandwidth"); rule.onNodeWithText("Light").performClick(); rule.waitForIdle()
             Ui.go.value = "back"; rule.waitForIdle()
             run {
-                val L = uk.jj.swarm.search.SourceList
+                val H = uk.jj.swarm.search.SourceHealth
                 val now = System.currentTimeMillis()
-                L.state.value = uk.jj.swarm.search.SourceList.State(listOf(uk.jj.swarm.search.SourceList.Entry("Academic Torrents", "site", "https://academictorrents.com/browse.php?search={query}", "", 16),
-                    uk.jj.swarm.search.SourceList.Entry("My Jackett", "torznab", "http://192.168.1.20:9117/api", "key", 17)), emptyList(), now - 4 * 60_000, now - 4 * 60_000, null, false,
-                    mapOf("Academic Torrents" to uk.jj.swarm.search.SourceList.Check(uk.jj.swarm.search.SourceList.Health.GOOD, 1800, 42, now, "42 results in 1.8 s"), "My Jackett" to uk.jj.swarm.search.SourceList.Check(uk.jj.swarm.search.SourceList.Health.GOOD, 2400, 100, now, "100 results in 2.4 s")))
+                Prefs.setLQuiet("healthAt", now - 4 * 60_000)
+                H.checks.value = mapOf("name:Internet Archive" to uk.jj.swarm.search.SourceHealth.Check(uk.jj.swarm.search.SourceHealth.Health.GOOD, 1500, 60, now, "60 results in 1.5 s"),
+                    H.keyOfBuiltIn("Linux Tracker") to uk.jj.swarm.search.SourceHealth.Check(uk.jj.swarm.search.SourceHealth.Health.GOOD, 2100, 38, now, "38 results in 2.1 s"))
             }
-            Ui.go.value = "sources"; rule.waitForIdle(); see("Built in"); see("From your GitHub list"); shot("sources"); Ui.go.value = "back"; rule.waitForIdle()
+            Ui.go.value = "sources"; rule.waitForIdle(); see("Built in"); see("Check sources"); shot("sources"); Ui.go.value = "back"; rule.waitForIdle()
             Ui.go.value = "about"; rule.waitForIdle(); see("Open source licences"); shot("about"); Ui.go.value = "back"; rule.waitForIdle()
             Ui.go.value = "help"; rule.waitForIdle(); see("The basics, in two minutes"); shot("help")
             rule.onNodeWithText("The DHT tab").performClick(); rule.waitForIdle(); see("What the DHT is"); shot("help-dht"); Ui.go.value = "back"; rule.waitForIdle()

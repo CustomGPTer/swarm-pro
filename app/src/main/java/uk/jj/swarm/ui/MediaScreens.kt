@@ -150,6 +150,7 @@ fun VideoScreen(openMenu: () -> Unit) {
     var tab by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf<SwVideo?>(null) }
+    var casting by remember { mutableStateOf<Pair<String, String>?>(null) }   // Swarm Pro: the video being sent to a TV
     val torrents by uk.jj.swarm.engine.Engine.torrents.collectAsState()
     val done = torrents.count { it.completed }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) PlayerActivity.startUri(ctx, uri) }
@@ -228,6 +229,7 @@ fun VideoScreen(openMenu: () -> Unit) {
                                     menu = false
                                     act(v, "Taken out of your gallery and kept privately in Swarm Pro") { if (v.hash != null) uk.jj.swarm.engine.Engine.toPrivate(v.hash, v.index) else File(v.path).let { f -> uk.jj.swarm.Store.freeName(uk.jj.swarm.Store.privateRoot(ctx), f.name).takeIf { uk.jj.swarm.Store.moveLoose(ctx, f, it) }?.also { uk.jj.swarm.Store.unindex(ctx, listOf(f.absolutePath)) } } }
                                 }, leadingIcon = { Icon(Icons.Filled.Lock, null) })
+                                DropdownMenuItem({ Text("Cast to TV") }, { menu = false; casting = v.path to v.name }, leadingIcon = { Icon(Icons.Filled.Cast, null) })
                                 DropdownMenuItem({ Text("Share") }, { menu = false; uk.jj.swarm.Actions.shareFile(ctx, File(v.path)) }, leadingIcon = { Icon(Icons.Filled.Share, null) })
                                 DropdownMenuItem({ Text("Delete") }, { menu = false; deleting = v }, leadingIcon = { Icon(Icons.Filled.Delete, null) })
                             }
@@ -237,6 +239,7 @@ fun VideoScreen(openMenu: () -> Unit) {
             }
         }
     }
+    casting?.let { (path, name) -> uk.jj.swarm.CastPicker(File(path), name) { casting = null } }
     deleting?.let { v ->
         val whole = v.hash != null && uk.jj.swarm.engine.Engine.files(v.hash).count { it.priority > 0 } <= 1
         ChoiceDialog("Delete this video?", "Cancel", "Delete", { deleting = null }, {
@@ -316,9 +319,9 @@ fun MusicScreen(openMenu: () -> Unit) {
             else -> {
                 val albums = base.groupBy { it.album to it.artist }.entries.toList()
                 LazyVerticalGrid(GridCells.Fixed(2), Modifier.weight(1f), contentPadding = PaddingValues(16.dp), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    items(albums) { (k, _) ->
+                    items(albums) { (k, list) ->
                         Column(Modifier.clickable { group = "album" to k.first }) {
-                            Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)), contentAlignment = Alignment.Center) { Icon(Icons.Filled.Album, null, tint = Color.White, modifier = Modifier.fillMaxSize(0.62f)) }
+                            BoxWithConstraints(Modifier.fillMaxWidth().aspectRatio(1f)) { uk.jj.swarm.Cover(list.firstOrNull()?.path, maxWidth, 14.dp) }
                             Text(k.first.ifBlank { "Unknown album" }, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 8.dp))
                             Text(k.second, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
@@ -334,7 +337,7 @@ private fun SongList(list: List<Track>, playingTitle: String, modifier: Modifier
     LazyColumn(modifier, contentPadding = PaddingValues(top = 6.dp, bottom = 16.dp)) {
         itemsIndexed(list) { i, t ->
             Row(Modifier.fillMaxWidth().clickable { onPlay(i) }.padding(horizontal = 22.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Disc(52)
+                uk.jj.swarm.Cover(t.path, 52.dp)
                 Column(Modifier.weight(1f).padding(start = 14.dp)) {
                     Text(t.title, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = if (t.title == playingTitle) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface, fontWeight = if (t.title == playingTitle) FontWeight.Bold else FontWeight.Normal)
                     Text(listOf(t.artist, t.album).filter { it.isNotBlank() }.joinToString(" · "), fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 3.dp))

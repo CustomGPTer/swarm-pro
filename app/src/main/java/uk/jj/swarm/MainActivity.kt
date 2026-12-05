@@ -49,7 +49,7 @@ import uk.jj.swarm.engine.Engine
 import uk.jj.swarm.play.Music
 import uk.jj.swarm.ui.*
 
-class MainActivity : ComponentActivity() {
+class MainActivity : androidx.fragment.app.FragmentActivity() {
     companion object { @JvmStatic var openingOff = false }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -57,20 +57,28 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         Prefs.init(this)
         Engine.start(this)
-        // Swarm Pro: fetch the GitHub source list when the app opens (at most every 10 minutes).
-        if (uk.jj.swarm.search.SourceList.auto) kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch { try { uk.jj.swarm.search.SourceList.refresh(applicationContext, force = false) } catch (e: Exception) { } }
+        // Swarm Pro: check the search sources when the app opens (at most once a day).
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch { try { uk.jj.swarm.search.SourceHealth.checkAll(applicationContext, force = false) } catch (e: Exception) { } }
         val firstStart = savedInstanceState == null && !openingOff && intent?.action == Intent.ACTION_MAIN
         handle(intent)
         setContent {
             SwarmTheme {
                 var opening by remember { mutableStateOf(firstStart) }
+                val locked by AppLock.locked.collectAsState()
                 Box(Modifier.fillMaxSize()) {
                     Root()
+                    if (locked) LockScreen()   // Swarm Pro: app lock, drawn over everything
                     if (opening) OpeningScreen("Swarm Pro", "Torrent search and downloads", MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.onSurface,
                         androidx.compose.ui.graphics.Color(0xFFD9A92E), androidx.compose.ui.graphics.Color(0xFF141416), onFinished = { opening = false })
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Swarm Pro: with the app lock on, keep Swarm Pro's screen out of the recent-apps preview and screenshots.
+        if (Prefs.lockOn) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
     }
 
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); handle(intent) }
@@ -132,6 +140,7 @@ fun Root() {
             composable("watch") { WatchScreen(nav) }
             composable("create") { CreateScreen(nav) }
             composable("about") { AboutScreen(nav) }
+            composable("stats") { uk.jj.swarm.ui.StatsScreen(nav) }
             composable("browser") { BrowserScreen(nav) }
             composable("help") { uk.jj.swarm.ui.HelpScreen(nav) }
         }
@@ -181,6 +190,7 @@ fun Home(nav: NavHostController) {
                 item(Icons.Filled.RssFeed, "RSS feeds", "rss")
                 item(Icons.Filled.NotificationsActive, "Watchlist", "watch")
                 item(Icons.Filled.AddBox, "Create a torrent", "create")
+                item(Icons.Filled.BarChart, "Stats", "stats")
                 item(Icons.Filled.Public, "Browser", "browser")
                 item(Icons.Filled.Info, "About and backup", "about")
                 item(Icons.AutoMirrored.Filled.HelpOutline, "Help", "help")

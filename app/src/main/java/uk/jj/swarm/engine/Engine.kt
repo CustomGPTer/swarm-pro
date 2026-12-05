@@ -47,6 +47,7 @@ import uk.jj.swarm.Prefs
 import uk.jj.swarm.TRow
 import java.io.File
 import java.util.Calendar
+import uk.jj.swarm.Fmt
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -133,6 +134,8 @@ object Net {
     @Volatile var connected = false
     @Volatile var metered = false
     @Volatile var vpn = false
+    /** Swarm Pro: the VPN's network interface (tun0 and the like), for Lock traffic to the VPN. */
+    @Volatile var vpnIface: String? = null
     private var cm: ConnectivityManager? = null
 
     fun init(ctx: Context) {
@@ -158,6 +161,8 @@ object Net {
             metered = connected && c.isActiveNetworkMetered
             val was = vpn
             vpn = caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            val name = if (vpn && n != null) try { c.getLinkProperties(n)?.interfaceName } catch (e: Exception) { null } else null
+            if (name != vpnIface) { vpnIface = name; if (Prefs.vpnBind) Prefs.tick.value++ }   // re-applies the engine settings
             // Swarm Pro: act on a dropped VPN at once, not on the next once-a-second check.
             if (was && !vpn) Engine.onVpnLost()
         } catch (e: Exception) { Log.w("Swarm Pro", "net refresh", e) }
@@ -194,6 +199,17 @@ object VpnGuard {
     fun carryOn() { set(false) }
 
     private fun set(on: Boolean) { holding.value = on; try { Prefs.setBQuiet("vpnHold", on) } catch (e: Exception) { } }
+}
+
+/** Swarm Pro: whether the second speed limits apply right now. Kept outside [Engine] so it can be checked without the torrent library. */
+object AltSpeed {
+    fun active(hour: Int = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)): Boolean {
+        if (!Prefs.altOn) return false
+        if (Prefs.altNow) return true
+        if (!Prefs.altSched) return false
+        val s = Prefs.altStart; val e = Prefs.altEnd
+        return if (s == e) true else if (s < e) hour in s until e else (hour >= s || hour < e)
+    }
 }
 
 object Power {
@@ -269,6 +285,7 @@ object Engine {
         Prefs.init(app)
         db = Db.get(app)
         resumeDir = File(app.filesDir, "resume").apply { mkdirs() }
+        History.init(app.filesDir)
         Net.init(app); Power.refresh(app)
         scope.launch(Dispatchers.IO) {
             try {
@@ -294,13 +311,38 @@ object Engine {
         val sp = SettingsPack()
         val port = Prefs.port
         sp.setString(settings_pack.string_types.user_agent.swigValue(), "Swarm/" + uk.jj.swarm.BuildConfig.VERSION_NAME)
-        sp.listenInterfaces(if (port in 1024..65535) "0.0.0.0:$port,[::]:$port" else "0.0.0.0:0,[::]:0")
+        val p = if (port in 1024..65535) port else 0
+        val iface = Net.vpnIface
+        if (Prefs.vpnBind && iface != null) {
+            // Swarm Pro: torrent traffic only through the VPN's own connection, so nothing can leave on the normal one.
+            sp.listenInterfaces("$iface:$p")
+            sp.setString(settings_pack.string_types.outgoing_interfaces.swigValue(), iface)
+        } else {
+            sp.listenInterfaces("0.0.0.0:$p,[::]:$p")
+            sp.setString(settings_pack.string_types.outgoing_interfaces.swigValue(), "")
+        }
+        // Swarm Pro: optional SOCKS5 proxy for peers, trackers and names.
+        if (Prefs.proxyOn && Prefs.proxyHost.isNotBlank() && Prefs.proxyPort in 1..65535) {
+            val pw = Prefs.proxyUser.isNotBlank()
+            sp.setInteger(settings_pack.int_types.proxy_type.swigValue(), (if (pw) settings_pack.proxy_type_t.socks5_pw else settings_pack.proxy_type_t.socks5).swigValue())
+            sp.setString(settings_pack.string_types.proxy_hostname.swigValue(), Prefs.proxyHost.trim())
+            sp.setInteger(settings_pack.int_types.proxy_port.swigValue(), Prefs.proxyPort)
+            sp.setString(settings_pack.string_types.proxy_username.swigValue(), Prefs.proxyUser.trim())
+            sp.setString(settings_pack.string_types.proxy_password.swigValue(), Prefs.proxyPass)
+            sp.setBoolean(settings_pack.bool_types.proxy_hostnames.swigValue(), true)
+            sp.setBoolean(settings_pack.bool_types.proxy_peer_connections.swigValue(), true)
+            sp.setBoolean(settings_pack.bool_types.proxy_tracker_connections.swigValue(), true)
+        } else {
+            sp.setInteger(settings_pack.int_types.proxy_type.swigValue(), settings_pack.proxy_type_t.none.swigValue())
+        }
         sp.setEnableDht(true)
         sp.setEnableLsd(true)
         sp.setBoolean(settings_pack.bool_types.enable_upnp.swigValue(), true)
         sp.setBoolean(settings_pack.bool_types.enable_natpmp.swigValue(), true)
-        sp.downloadRateLimit(Prefs.dlLimitKb * 1024)
-        sp.uploadRateLimit(Prefs.ulLimitKb * 1024)
+        val alt = altActive()
+        altApplied = alt
+        sp.downloadRateLimit((if (alt) Prefs.altDlKb else Prefs.dlLimitKb) * 1024)
+        sp.uploadRateLimit((if (alt) Prefs.altUlKb else Prefs.ulLimitKb) * 1024)
         val lim = Prefs.activeLimit
         sp.activeDownloads(if (lim <= 0) -1 else lim)
         sp.activeSeeds(-1)
@@ -381,7 +423,7 @@ object Engine {
         return try {
             val p = AddTorrentParams.parseMagnetUri(uri.trim())
             val hash = p.infoHashes.best.toHex()
-            if (reg.containsKey(hash)) return hash
+            if (duplicateNote(hash)) return hash
             sm.find(p.infoHashes.best)?.let { tmp -> if (tmp.isValid) { sm.remove(tmp, SessionHandle.DELETE_FILES); Thread.sleep(400) } }
             p.savePath = baseDir().absolutePath
             if (Prefs.addTrackers) p.trackers = (p.trackers + Prefs.trackerList()).distinct()
@@ -401,7 +443,7 @@ object Engine {
         return try {
             val ti = TorrentInfo.bdecode(bytes)
             val hash = ti.infoHash().toHex()
-            if (reg.containsKey(hash)) return hash
+            if (duplicateNote(hash)) return hash
             val p = AddTorrentParams()
             p.torrentInfo = ti
             var sorted = false
@@ -520,6 +562,59 @@ object Engine {
         }
     }
 
+    // ---------------------------------------------------------------- Swarm Pro extras
+
+    @Volatile private var altApplied = false
+    val altState = MutableStateFlow(false)
+
+    /** True when the second speed limits are in use: switched on by hand, or inside their hours. */
+    fun altActive(): Boolean = AltSpeed.active()
+
+    /** Free space where downloads go, in bytes. */
+    fun freeBytes(): Long = try { android.os.StatFs(baseDir().absolutePath).availableBytes.takeIf { it > 0 } ?: Long.MAX_VALUE } catch (t: Throwable) { Long.MAX_VALUE }   // 0 means the phone did not say
+
+    /** Torrents downloaded before (info-hash, name, date), so adding one again can say so. */
+    object History {
+        private var file: File? = null
+        private val map = HashMap<String, Pair<String, Long>>()
+        @Synchronized fun init(dir: File) {
+            if (file != null) return
+            file = File(dir, "downloaded.txt")
+            try { file!!.forEachLine { l -> val p = l.split('\t'); if (p.size >= 3) map[p[0]] = p[2] to (p[1].toLongOrNull() ?: 0) } } catch (e: Exception) { }
+        }
+        @Synchronized fun add(hash: String, name: String) {
+            if (map.containsKey(hash)) return
+            val t = System.currentTimeMillis(); map[hash] = name to t
+            try { file?.appendText("$hash\t$t\t${name.replace('\t', ' ').replace('\n', ' ')}\n") } catch (e: Exception) { }
+        }
+        @Synchronized fun get(hash: String): Pair<String, Long>? = map[hash]
+    }
+
+    /** Says so when a torrent being added is already in the list, or was downloaded before. */
+    private fun duplicateNote(hash: String): Boolean {
+        if (reg.containsKey(hash)) { addNote = "That torrent is already in your list"; return true }
+        History.get(hash)?.let { (name, t) -> addNote = "You downloaded \"$name\" before, on ${java.text.SimpleDateFormat("d MMM yyyy", java.util.Locale.UK).format(java.util.Date(t))}. Added again." }
+        return false
+    }
+    @Volatile private var addNote: String? = null
+    /** The message to show after adding a torrent: "Added to Torrents", or a note that it is a duplicate. */
+    fun addedNote(): String = addNote?.also { addNote = null } ?: "Added to Torrents"
+
+    /** Adds any .torrent file saved in the watch folder, then renames it so it is only added once. */
+    private fun scanWatchFolder() {
+        if (!Prefs.watchOn) return
+        val dir = File(Prefs.watchDir)
+        val files = try { dir.listFiles { f -> f.isFile && f.name.endsWith(".torrent", true) } } catch (t: Throwable) { null } ?: return
+        for (f in files.take(20)) {
+            try {
+                val bytes = f.readBytes()
+                val h = addTorrentBytes(bytes, "Watch folder")
+                f.renameTo(File(dir, f.name + (if (h != null) ".added" else ".invalid")))
+                if (h != null) uk.jj.swarm.Ui.say("Added from your watch folder: ${f.nameWithoutExtension}")
+            } catch (t: Throwable) { Log.w(TAG, "watch folder", t) }
+        }
+    }
+
     private fun inWindow(): Boolean {
         val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
         val s = Prefs.schedStart; val e = Prefs.schedEnd
@@ -531,6 +626,7 @@ object Engine {
         val netBlock: Boolean
         VpnGuard.update(app)
         if (Prefs.vpnMode == 2 && !Net.vpn) { reason = "Strict mode: nothing connects until a VPN is on"; netBlock = true }
+        else if (Prefs.vpnBind && Net.vpnIface == null) { reason = "Locked to the VPN: waiting for a VPN to connect"; netBlock = true }
         else if (VpnGuard.holding.value) { reason = VPN_HOLD; netBlock = true }
         else if (Net.connected && Prefs.wifiOnly && Net.metered) { reason = "Waiting for Wi-Fi"; netBlock = true }
         else if (Net.connected && Net.metered && DataCap.reached()) { reason = "Mobile data limit reached for this month"; netBlock = true }
@@ -538,6 +634,8 @@ object Engine {
             netBlock = false
             if (Prefs.batterySaver > 0 && !Power.charging && Power.level < Prefs.batterySaver) reason = "Battery saver: below ${Prefs.batterySaver}%"
             else if (Prefs.chargingOnly && !Power.charging) reason = "Waiting for charger"
+            else if (Prefs.minFreeMb > 0 && reg.values.any { !it.completed && !it.userPaused } && freeBytes() < Prefs.minFreeMb * 1024L * 1024L)
+                reason = "Storage almost full: paused with less than ${Fmt.size(Prefs.minFreeMb * 1024L * 1024L)} free"
             else if (Prefs.schedOn && !inWindow()) reason = "Outside scheduled hours (${Prefs.schedStart}:00–${Prefs.schedEnd}:00)"
         }
         vpnWarn.value = Prefs.vpnMode == 1 && Net.connected && !Net.vpn
@@ -563,14 +661,16 @@ object Engine {
     }
 
     /** True when the network rules allow any torrent traffic at all (used by the DHT crawler). */
-    fun networkAllowed(): Boolean = Net.connected && !(Prefs.wifiOnly && Net.metered) && !(Prefs.vpnMode == 2 && !Net.vpn) && !VpnGuard.holding.value && !(Net.metered && DataCap.reached())
+    fun networkAllowed(): Boolean = Net.connected && !(Prefs.wifiOnly && Net.metered) && !(Prefs.vpnMode == 2 && !Net.vpn) && !(Prefs.vpnBind && Net.vpnIface == null) && !VpnGuard.holding.value && !(Net.metered && DataCap.reached())
 
     private fun tick(n: Int) {
         if (!sm.isRunning) return
         val t0 = System.currentTimeMillis(); var t1 = t0; var t2 = t0; var t3 = t0
         if (n % 10 == 0) { Net.refresh(); Power.refresh(app) }
         val pt = Prefs.tick.value
-        if (pt != lastPrefsTick) { lastPrefsTick = pt; try { sm.applySettings(settingsPack()) } catch (t: Throwable) { Log.w(TAG, "apply", t) } }
+        if (pt != lastPrefsTick || (n % 20 == 0 && altActive() != altApplied)) { lastPrefsTick = pt; try { sm.applySettings(settingsPack()) } catch (t: Throwable) { Log.w(TAG, "apply", t) } }
+        altState.value = altApplied
+        if (n % 30 == 5) scanWatchFolder()
         gate()
         t1 = System.currentTimeMillis()
 
@@ -601,6 +701,7 @@ object Engine {
                 if (Prefs.seedMode == 0 && !row.forceSeed) row.seedDone = true
                 db.saveTorrent(row)
                 completedThisSession++
+                History.add(row.hash, row.name)
                 scan(h)
                 Notify.completed(app, row.name, row.hash)
             }
@@ -654,11 +755,14 @@ object Engine {
         if (Net.connected && Net.metered) DataCap.add(g.dl.toLong() + g.ul.toLong())
         if (n % 20 == 19) DataCap.save()
         global.value = g
+        uk.jj.swarm.Stats.add(g.dl, g.ul)   // Swarm Pro: totals for the Stats screen (the speeds are bytes in the last second)
         speedHistory.value = (speedHistory.value + (g.dl to g.ul)).takeLast(120)
 
         if (n % 30 == 29) for (row in reg.values) { val h = find(row.hash) ?: continue; try { if (h.needSaveResumeData()) h.saveResumeData(TorrentHandle.SAVE_INFO_DICT) } catch (t: Throwable) { } }
         if (n % 300 == 299) saveState()
 
+        // Swarm Pro: take finished, done-seeding torrents off the list (files kept), if switched on.
+        if (Prefs.autoRemove) for (r in reg.values.filter { it.completed && it.seedDone && !playing.containsKey(it.hash) }) { try { remove(r.hash, false) } catch (t: Throwable) { } }
         val need = reg.values.any { !it.userPaused && !(it.completed && it.seedDone) }
         if (need) hadWork = true
         TorrentService.sync(app, need || Crawler.running.value)
@@ -832,6 +936,7 @@ object Engine {
 
     /** Stops everything that talks to the torrent session, saves progress, then closes the session. */
     fun stopSession(closeNative: Boolean = true) {
+        try { uk.jj.swarm.Stats.save() } catch (t: Throwable) { }
         if (stopping) return
         stopping = true
         try {
@@ -906,6 +1011,10 @@ object Engine {
     fun setLimits(hash: String, dlKb: Int, ulKb: Int) { find(hash)?.let { it.downloadLimit = if (dlKb <= 0) -1 else dlKb * 1024; it.uploadLimit = if (ulKb <= 0) -1 else ulKb * 1024 } }
     fun history(hash: String): List<Int> = perTorrentHistory[hash]?.toList() ?: emptyList()
     fun queueUp(hash: String) { find(hash)?.queuePositionUp() }
+    /** Swarm Pro: [hashes] sorted by their place in the download queue (finished ones last). */
+    fun queueOrder(hashes: List<String>): List<String> = hashes.sortedBy { h -> try { find(h)?.queuePosition()?.takeIf { it >= 0 } ?: Int.MAX_VALUE } catch (t: Throwable) { Int.MAX_VALUE } }
+    /** Swarm Pro: puts the queue in this order (after a drag on the Downloading list). */
+    fun queueApply(order: List<String>) { scope.launch { order.forEachIndexed { i, h -> try { find(h)?.queuePositionSet(i) } catch (t: Throwable) { } } } }
     fun queueDown(hash: String) { find(hash)?.queuePositionDown() }
 
     fun files(hash: String): List<TFile> {

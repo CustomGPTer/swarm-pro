@@ -68,6 +68,34 @@ object Prefs {
     val vpnPauseOnDrop get() = getB("vpnPauseOnDrop", true)
     /** Swarm Pro: the "No VPN detected" notice was hidden for good with "Don't show again". */
     val vpnNoticeHidden get() = getB("vpnNoticeHidden", false)
+    /** Swarm Pro: torrent traffic only through the VPN's own connection. Optional, off to start with. */
+    val vpnBind get() = getB("vpnBind", false)
+    /** Swarm Pro: optional SOCKS5 proxy. */
+    val proxyOn get() = getB("proxyOn", false)
+    val proxyHost get() = getS("proxyHost", "")
+    val proxyPort get() = getS("proxyPort", "1080").trim().toIntOrNull() ?: 0
+    val proxyUser get() = getS("proxyUser", "")
+    val proxyPass get() = getS("proxyPass", "")
+    /** Swarm Pro: app lock with a PIN, and fingerprint if the phone has one. */
+    val lockOn get() = getB("lockOn", false)
+    val lockBio get() = getB("lockBio", true)
+    /** Swarm Pro: a second set of speed limits, by schedule or by hand. Optional, off to start with. */
+    val altOn get() = getB("altOn", false)
+    val altDlKb get() = getI("altDlKb", 512)
+    val altUlKb get() = getI("altUlKb", 128)
+    val altSched get() = getB("altSched", false)
+    val altStart get() = getI("altStart", 7)
+    val altEnd get() = getI("altEnd", 23)
+    val altNow get() = getB("altNow", false)
+    /** Swarm Pro: pause downloads when the phone has less than this free (MB). 0 is off. */
+    val minFreeMb get() = getI("minFreeMb", 1024)
+    /** Swarm Pro: .torrent files saved into this folder are added by themselves. */
+    val watchOn get() = getB("watchOn", false)
+    val watchDir get() = getS("watchDir", File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Torrents").absolutePath)
+    /** Swarm Pro: take a torrent off the list once it has finished seeding (files kept). */
+    val autoRemove get() = getB("autoRemove", false)
+    /** Swarm Pro: shows as "Files" on the home screen. */
+    val disguise get() = getB("disguise", false)
     val safety get() = getB("safety", true)
     val adultFilter get() = getB("adultFilter", true)
 
