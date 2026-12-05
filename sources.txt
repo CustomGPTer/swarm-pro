@@ -21,14 +21,22 @@ Etree | https://bt.etree.org/?searchzzzz=test&cat=0
 Legit Torrents | http://www.legittorrents.info/index.php?page=torrents&search=test&category=0&active=0
 
 # ---- Templates: replace the name and address with a real site, then delete the # at the start ----
-# Example 1 | https://example1.com/search?q=test
-# Example 2 | https://example2.com/search?q=test
-# Example 3 | https://example3.com/search?q=test
-# Example 4 | https://example4.com/search?q=test
-# Example 5 | https://example5.com/search?q=test
-# Example 6 | https://example6.com/search?q=test
-# Example 7 | https://example7.com/search?q=test
-# Example 8 | https://example8.com/search?q=test
+The Pirate Bay |
+https://thepiratebay.org/search.php?q=Test&all=on&search=Pirate+Search&page=0&orderby=
+Ext.to | 
+https://ext.to/browse/?q=Test
+YTS.to | 
+https://yts.pw/browse-movies/Test/all/all/0/latest/0/all
+EZTVX | 
+https://eztvx.to/search/?q1=Test&search=Search
+TorrentDownloads | 
+https://www.torrentdownloads.pro/search/?search=Test
+Lime Torrents | 
+https://www.limetorrents.fun/post/search.php
+Solid Torrents | 
+https://solidtorrents.eu/search?q=Test
+1377x | 
+https://1337x.la/search/Test/1/
 # Example 9 | https://example9.com/search?q=test
 # Example 10 | https://example10.com/search?q=test
 # Example 11 | https://example11.com/search?q=test
