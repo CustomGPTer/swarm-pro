@@ -249,12 +249,15 @@ private fun VpnNotice(onHide: () -> Unit, onNever: () -> Unit) {
 @Composable
 private fun QueueList(items: List<TItem>, nav: NavHostController, modifier: Modifier, onToggle: (TItem) -> Unit) {
     val byHash = items.associateBy { it.hash }
-    var order by remember { mutableStateOf(Engine.queueOrder(items.map { it.hash })) }
-    // keep up with torrents arriving or finishing, without undoing a drag in progress
-    LaunchedEffect(items.map { it.hash }.toSet()) { order = Engine.queueOrder(items.map { it.hash }) }
+    var order by remember { mutableStateOf(items.map { it.hash }) }
+    // queue order read off the main thread, and again when torrents arrive or finish (not while dragging)
+    LaunchedEffect(items.map { it.hash }.toSet()) { val hs = items.map { it.hash }; order = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Engine.queueOrder(hs) } }
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
     val reorder = sh.calvin.reorderable.rememberReorderableLazyListState(listState) { from, to ->
-        order = order.toMutableList().apply { add(to.index, removeAt(from.index)) }
+        // move by key, so a torrent that has just finished or been removed can't throw the positions out
+        val list = order.filter { it in byHash }.toMutableList()
+        val a = list.indexOf(from.key as String); val b = list.indexOf(to.key as String)
+        if (a >= 0 && b >= 0) { list.add(b, list.removeAt(a)); order = list }
     }
     LazyColumn(modifier, state = listState, contentPadding = PaddingValues(bottom = 16.dp)) {
         items(order.filter { it in byHash }, key = { it }) { hash ->

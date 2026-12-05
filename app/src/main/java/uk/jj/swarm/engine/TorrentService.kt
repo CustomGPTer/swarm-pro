@@ -27,6 +27,7 @@ object Notify {
     const val CH_PROGRESS = "progress"
     const val CH_DONE = "done"
     const val CH_ALERTS = "alerts"
+    const val CH_VPN = "vpn"
     const val ID_PROGRESS = 1
     private var lastText = ""
 
@@ -35,6 +36,7 @@ object Notify {
         nm.createNotificationChannel(NotificationChannel(CH_PROGRESS, "Download progress", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) })
         nm.createNotificationChannel(NotificationChannel(CH_DONE, "Finished downloads", NotificationManager.IMPORTANCE_DEFAULT))
         nm.createNotificationChannel(NotificationChannel(CH_ALERTS, "Watchlist and feeds", NotificationManager.IMPORTANCE_DEFAULT))
+        nm.createNotificationChannel(NotificationChannel(CH_VPN, "VPN alerts", NotificationManager.IMPORTANCE_HIGH))
     }
 
     private fun open(ctx: Context, hash: String? = null): PendingIntent {
@@ -85,9 +87,9 @@ object Notify {
         } catch (e: Exception) { }
     }
 
-    fun alert(ctx: Context, id: Int, title: String, text: String) {
+    fun alert(ctx: Context, id: Int, title: String, text: String, channel: String = CH_ALERTS) {
         try {
-            val n = NotificationCompat.Builder(ctx, CH_ALERTS).setSmallIcon(R.drawable.ic_stat)
+            val n = NotificationCompat.Builder(ctx, channel).setSmallIcon(R.drawable.ic_stat)
                 .setContentTitle(title).setContentText(text).setStyle(NotificationCompat.BigTextStyle().bigText(text))
                 .setAutoCancel(true).setContentIntent(open(ctx)).build()
             ctx.getSystemService(NotificationManager::class.java).notify(id, n)

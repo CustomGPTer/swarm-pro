@@ -186,7 +186,7 @@ fun SettingsScreen(nav: NavHostController) {
             SpeedSlider("Upload speed", "ulLimitKb", "The fastest Swarm Pro may upload, for all torrents together. Slide right to the end for no limit.")
             // Swarm Pro: a second set of limits
             var alt by remember { mutableStateOf(Prefs.altOn) }
-            SwitchRow("Second speed limits", "altOn", false, "Optional. A second, slower set of limits, used at set hours or when you tap the speed button on the Torrents tab. For example, slow in the day and full speed overnight.") { alt = it }
+            SwitchRow("Second speed limits", "altOn", false, "Optional. A second, slower set of limits, used at set hours or when you tap the speed button on the Torrents tab. For example, slow in the day and full speed overnight.") { alt = it; if (!it) Prefs.setB("altNow", false) }
             if (alt) {
                 SpeedSlider("Second download speed", "altDlKb", "The download limit while the second limits are in use.")
                 SpeedSlider("Second upload speed", "altUlKb", "The upload limit while the second limits are in use.")
@@ -235,8 +235,8 @@ fun SettingsScreen(nav: NavHostController) {
 
             SectionTitle(Icons.Filled.Download, "Downloads")
             var watch by remember { mutableStateOf(Prefs.watchOn) }
-            SwitchRow("Watch folder", "watchOn", false, "Optional. Any .torrent file saved into the folder below is added by itself, then renamed to end in .added. Needs file access.") { on -> watch = on; if (on) java.io.File(Prefs.watchDir).mkdirs() }
-            if (watch) TextRow("Watch folder location", "watchDir", Prefs.watchDir, "The folder to watch, for example /storage/emulated/0/Download/Torrents", display = { it.substringAfter("/storage/emulated/0/") }) { java.io.File(it).mkdirs() }
+            SwitchRow("Watch folder", "watchOn", false, "Optional. While Swarm Pro is running, any .torrent file saved into the folder below is added by itself, then renamed to end in .added. Needs file access.") { on -> watch = on; if (on) java.io.File(Prefs.watchDir).mkdirs() }
+            if (watch) TextRow("Watch folder location", "watchDir", java.io.File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "Torrents").absolutePath, "The folder to watch, for example /storage/emulated/0/Download/Torrents", display = { it.substringAfter("/storage/emulated/0/") }) { java.io.File(it).mkdirs() }
             SwitchRow("Download in order", "sequentialDefault", false, "New torrents download start to finish so video can play sooner. Slightly slower overall.")
             SwitchRow("Add public trackers", "addTrackers", true, "Adds well-known open trackers to each torrent so it finds peers faster")
             TextRow("Tracker list", "trackers", Prefs.DEFAULT_TRACKERS, "One tracker address per line. Also used to look up seeders and leechers.", lines = 5, display = { "${it.lines().count { l -> l.isNotBlank() }} trackers" })

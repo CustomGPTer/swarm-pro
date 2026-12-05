@@ -205,7 +205,9 @@ object Actions {
         val db = Db.get(ctx)
         val o = JSONObject()
         o.put("app", "Swarm Pro"); o.put("version", 1)
-        o.put("settings", JSONObject(Prefs.all()))
+        // Swarm Pro: never put the app-lock PIN, the proxy password or the running counters in a backup file.
+        val skip = setOf("lockOn", "lockHash", "lockSalt", "lockLen", "proxyPass", "vpnHold", "healthAt", "capUsed", "capMonth", "altNow", "disguise")
+        o.put("settings", JSONObject(Prefs.all().filterKeys { it !in skip && !it.startsWith("st_") }))
         o.put("torrents", JSONArray(Engine.registry().map { Engine.magnetOf(it.hash) }))
         o.put("sources", JSONArray(db.sources().map { JSONObject().put("type", it.type).put("name", it.name).put("url", it.url).put("apikey", it.apikey) }))
         o.put("feeds", JSONArray(db.feeds().map { JSONObject().put("name", it.name).put("url", it.url).put("filter", it.filter).put("auto", it.auto) }))
@@ -218,7 +220,8 @@ object Actions {
             val o = JSONObject(json)
             if (o.optString("app") != "Swarm Pro" && o.optString("app") != "Swarm") return "That is not a Swarm or Swarm Pro backup file"
             val db = Db.get(ctx)
-            o.optJSONObject("settings")?.let { s -> Prefs.importAll(s.keys().asSequence().associateWith { k -> s.get(k) }) }
+            val skipIn = setOf("lockOn", "lockHash", "lockSalt", "lockLen", "proxyPass", "vpnHold", "healthAt", "capUsed", "capMonth", "altNow", "disguise")
+            o.optJSONObject("settings")?.let { s -> Prefs.importAll(s.keys().asSequence().filter { it !in skipIn && !it.startsWith("st_") }.associateWith { k -> s.get(k) }) }
             val have = db.sources().map { it.url }.toSet()
             o.optJSONArray("sources")?.let { a -> for (i in 0 until a.length()) { val s = a.getJSONObject(i); if (s.getString("url") !in have) db.addSource(s.getString("type"), s.getString("name"), s.getString("url"), s.optString("apikey")) } }
             val feeds = db.feeds().map { it.url }.toSet()

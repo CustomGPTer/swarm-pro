@@ -78,8 +78,8 @@ fun SourcesScreen(nav: NavHostController) {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
             Banner("Swarm Pro comes with open catalogues only. Any source you add is your choice. Many sites list material that is not free to share, so only download what you have the right to.", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer)
             HelpLink(nav, "How to add a source", "Step by step: a website, or a Torznab / Jackett address", "website")
-            SectionTitle(null, "Built in")
             HealthCard()
+            SectionTitle(null, "Built in")
             Search.BUILT_IN.forEach { (name, desc) -> Row(verticalAlignment = Alignment.CenterVertically) { HealthDot(checks[SourceHealth.keyOfBuiltIn(name)], Modifier.padding(start = 22.dp)); Box(Modifier.weight(1f)) { SwitchRow(name, "src_$name", true, checks[SourceHealth.keyOfBuiltIn(name)].line(desc)) } } }
             SectionTitle(null, "Your sources")
             if (rows.isEmpty()) Text("None yet. Tap + to add a Jackett or Torznab address, or an ordinary website address.", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 22.dp, vertical = 6.dp))

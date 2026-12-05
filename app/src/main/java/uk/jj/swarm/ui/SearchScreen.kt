@@ -111,12 +111,13 @@ fun SearchScreen(nav: NavHostController, openMenu: () -> Unit) {
     var text by remember { mutableStateOf(s.query) }
     var history by remember { mutableStateOf<List<String>>(emptyList()) }
     var sourceCount by remember { mutableIntStateOf(0) }
+    var skipped by remember { mutableIntStateOf(0) }   // Swarm Pro: sources left out because the health check found them dead
     var sortMenu by remember { mutableStateOf(false) }
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
     var confirm by remember { mutableStateOf<Hit?>(null) }
     LaunchedEffect(Unit) { s.loadFilter() }
     LaunchedEffect(s.sort, s.filter, s.query) { listState.scrollToItem(0) }
-    LaunchedEffect(s.searched) { withContext(Dispatchers.IO) { history = Db.get(ctx).history(); sourceCount = Search.providers(ctx).size } }
+    LaunchedEffect(s.searched) { withContext(Dispatchers.IO) { history = Db.get(ctx).history(); sourceCount = Search.providers(ctx).size; skipped = Search.providers(ctx, includeDead = true).size - sourceCount } }
 
     val shown = remember(s.hits, s.live, s.sort, s.filter, s.english) {
         val now = System.currentTimeMillis()
@@ -133,7 +134,7 @@ fun SearchScreen(nav: NavHostController, openMenu: () -> Unit) {
                 Row(Modifier.fillMaxWidth().clickable { nav.navigate("sources") }.padding(horizontal = 22.dp, vertical = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Filled.Dns, null, tint = MaterialTheme.colorScheme.primary)
                     Column(Modifier.weight(1f).padding(start = 14.dp)) {
-                        Text("$sourceCount source${if (sourceCount == 1) "" else "s"} switched on", fontWeight = FontWeight.Medium)
+                        Text("$sourceCount source${if (sourceCount == 1) "" else "s"} switched on" + if (skipped > 0) " · $skipped not answering" else "", fontWeight = FontWeight.Medium)
                         Text("Add a Jackett or Torznab address, or any website address", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Icon(Icons.Filled.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -299,6 +300,8 @@ fun RiskPill(level: Int) {
 /** Everything known about one search result, plus the file list fetched from the swarm. */
 @Composable
 fun ResultScreen(nav: NavHostController) {
+    val engineReady by Engine.ready.collectAsState()
+    val engineBlocked by Engine.blocked.collectAsState()
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val h0 = Ui.hit
@@ -397,8 +400,8 @@ fun ResultScreen(nav: NavHostController) {
                 peekFailed -> Text("No peer answered in time, so the file list is not known. It will appear after you download.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 20.dp))
                 else -> Text(when {
                     magnet == null -> "This source only gives a .torrent file, so the file list shows once the download has started."
-                    !Engine.ready.value -> "The torrent engine is still starting. Go back and open this again in a moment to see the file list."
-                    Engine.blocked.value != null -> "The file list is fetched from other peers, which can't be reached right now: ${Engine.blocked.value!!.replaceFirstChar { it.lowercase() }}."
+                    !engineReady -> "The torrent engine is still starting. Go back and open this again in a moment to see the file list."
+                    engineBlocked != null -> "The file list is fetched from other peers, which can't be reached right now: ${engineBlocked!!.replaceFirstChar { it.lowercase() }}."
                     else -> "The file list is fetched from other peers, which needs a connection. Check you are online."
                 }, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 20.dp))
             }
@@ -415,6 +418,7 @@ fun DhtScreen(nav: NavHostController, openMenu: () -> Unit) {
     val stats by Crawler.stats.collectAsState()
     val running by Crawler.running.collectAsState()
     val blocked by Engine.blocked.collectAsState()
+    val engineReady by Engine.ready.collectAsState()
     var text by remember { mutableStateOf("") }
     var query by remember { mutableStateOf("") }
     var sort by remember { mutableIntStateOf(0) }
@@ -443,7 +447,7 @@ fun DhtScreen(nav: NavHostController, openMenu: () -> Unit) {
                         blocked != null -> "Crawler waiting: $blocked"
                         !Engine.networkAllowed() -> "Crawler waiting for an allowed connection"
                         running && Engine.streaming.get() > 0 -> "Crawler paused while a video is playing"
-                        running && !Engine.ready.value -> "Crawler starting…"
+                        running && !engineReady -> "Crawler starting…"
                         running -> "Crawling · ${"%,d".format(stats.nodes)} DHT nodes · ${stats.added} added this session · ${stats.queued} queued"
                         else -> "Crawler idle"
                     }

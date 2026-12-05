@@ -71,6 +71,8 @@ object Scrape {
 
     /** Asks several trackers at once and keeps the highest seeder count seen for each hash. */
     fun scrape(hashes: List<String>, trackers: List<String>, timeoutMs: Int = 4000): Map<String, SL> {
+        // Swarm Pro: tracker look-ups show your address to the tracker, so they follow the VPN rules like torrent traffic.
+        try { if (VpnGuard.blocking()) return emptyMap() } catch (t: Throwable) { }
         val valid = hashes.filter { it.length == 40 }.distinct()
         val udp = trackers.filter { it.startsWith("udp://") }.take(6)
         if (valid.isEmpty() || udp.isEmpty()) return emptyMap()

@@ -68,7 +68,7 @@ object Covers {
     private fun folderImage(dir: File?, px: Int): Bitmap? {
         val files = dir?.listFiles() ?: return null
         val pick = listOf("cover", "folder", "front", "album").firstNotNullOfOrNull { n -> files.firstOrNull { it.nameWithoutExtension.equals(n, true) && it.extension.lowercase() in setOf("jpg", "jpeg", "png", "webp") } }
-            ?: files.firstOrNull { it.extension.lowercase() in setOf("jpg", "jpeg", "png") && it.length() in 10_000..8_000_000 }
+            ?: files.filter { it.extension.lowercase() in setOf("jpg", "jpeg", "png") && it.length() in 10_000..8_000_000 }.takeIf { it.size in 1..2 }?.first()
         return pick?.let { try { decode(it.readBytes(), px) } catch (t: Throwable) { null } }
     }
 
@@ -268,9 +268,14 @@ object Cast {
                 val f = file
                 if (f == null || req.size < 2 || !req[1].startsWith("/$token/")) { out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".toByteArray()); return }
                 val len = f.length()
-                val range = lines.firstOrNull { it.startsWith("Range:", true) }?.substringAfter("=")?.trim()
+                val range = lines.firstOrNull { it.startsWith("Range:", true) }?.substringAfter("=")?.substringBefore(',')?.trim()
                 var start = 0L; var end = len - 1
-                if (range != null) { range.substringBefore('-').toLongOrNull()?.let { start = it }; range.substringAfter('-').toLongOrNull()?.let { end = minOf(it, len - 1) } }
+                if (range != null) {
+                    val a = range.substringBefore('-').trim().toLongOrNull(); val b = range.substringAfter('-').trim().toLongOrNull()
+                    if (a == null && b != null) start = maxOf(0L, len - b)          // "bytes=-500": the last 500 bytes
+                    else { if (a != null) start = a; if (b != null) end = minOf(b, len - 1) }
+                    if (start >= len || start > end) { out.write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$len\r\nContent-Length: 0\r\n\r\n".toByteArray()); return }
+                }
                 val head = (if (range != null) "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes $start-$end/$len\r\n" else "HTTP/1.1 200 OK\r\n") +
                     "Content-Type: ${mime(f.name)}\r\nAccept-Ranges: bytes\r\nContent-Length: ${end - start + 1}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
                 out.write(head.toByteArray())
