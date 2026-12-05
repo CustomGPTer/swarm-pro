@@ -24,12 +24,14 @@ import java.util.concurrent.TimeUnit
 object Http {
     const val UA = "Mozilla/5.0 (Linux; Android 14; SM-S911B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
     val client: OkHttpClient = OkHttpClient.Builder().connectTimeout(12, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).callTimeout(40, TimeUnit.SECONDS).build()
+    /** Swarm Pro: shorter limits for source health checks, so one silent site can't hold the queue. */
+    val quick: OkHttpClient = client.newBuilder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(12, TimeUnit.SECONDS).callTimeout(15, TimeUnit.SECONDS).build()
     private val noRedirect: OkHttpClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
 
     data class Resp(val code: Int, val body: String?, val url: String)
 
-    fun get(url: String): Resp = try {
-        client.newCall(Request.Builder().url(url).header("User-Agent", UA).header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8").header("Accept-Language", "en-GB,en;q=0.9").build()).execute().use {
+    fun get(url: String, fast: Boolean = false): Resp = try {
+        (if (fast) quick else client).newCall(Request.Builder().url(url).header("User-Agent", UA).header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8").header("Accept-Language", "en-GB,en;q=0.9").build()).execute().use {
             Resp(it.code, it.body?.string(), it.request.url.toString())
         }
     } catch (e: Exception) { Resp(-1, null, url) }
@@ -172,6 +174,20 @@ class SiteProvider(private val row: SourceRow, private val ctx: Context?) : Prov
         // The site refused a plain request, or builds its results with scripts: load it the way a browser would.
         val html = ctx?.let { WebFetcher.html(it, url) { h -> read(h).isNotEmpty() } } ?: return emptyList()
         return read(html)
+    }
+
+    /** Swarm Pro health check: the same steps as a search, with shorter limits. Also says how the site answered. */
+    fun check(q: String): Pair<List<Hit>, Int> {
+        val url = row.url.replace("{query}", URLEncoder.encode(q.trim(), "UTF-8"))
+        fun read(html: String): List<Hit> = SiteReader.parse(html, url, row.name).ifEmpty { SiteReader.listing(html, url, row.name) }
+        val plain = Http.get(url, fast = true)
+        if (!SiteReader.looksBlocked(plain.code, plain.body)) {
+            val hits = plain.body?.let { read(it) } ?: emptyList()
+            if (hits.isNotEmpty() || ctx == null) return hits to plain.code
+        }
+        if (Thread.currentThread().isInterrupted) return emptyList<Hit>() to plain.code
+        val html = ctx?.let { WebFetcher.html(it, url, 15) { h -> read(h).isNotEmpty() } } ?: return emptyList<Hit>() to plain.code
+        return read(html) to (if (plain.code == -1) 200 else plain.code)
     }
 
     companion object {

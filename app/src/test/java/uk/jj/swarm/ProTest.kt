@@ -2,6 +2,7 @@ package uk.jj.swarm
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -32,6 +33,53 @@ class ProTest {
         assertEquals("name:Good", SourceHealth.keyOf(good))
         val r = SourceRow(1, "site", "Linux Tracker", "https://linuxtracker.org/torrents/?q={query}", "", true)
         assertEquals(SourceHealth.keyOfBuiltIn("Linux Tracker"), SourceHealth.keyOf(r))
+    }
+
+    @Test fun sourceCheckHasAHardTimeLimit() = runBlocking {
+        Prefs.init(ctx)
+        val old = SourceHealth.limitMs
+        SourceHealth.limitMs = 1500
+        try {
+            val stuck = object : Provider { override val name = "Stuck"; override fun search(q: String): List<Hit> { Thread.sleep(20_000); return emptyList() } }
+            val t0 = System.currentTimeMillis()
+            val c = SourceHealth.checkOne(ctx, stuck)
+            assertTrue("gave up on time: ${System.currentTimeMillis() - t0} ms", System.currentTimeMillis() - t0 < 5000)
+            assertEquals(SourceHealth.Health.DEAD, c.health)
+        } finally { SourceHealth.limitMs = old }
+    }
+
+    @Test fun sourceCheckCarriesOnWhenTheScreenCloses() = runBlocking {
+        Prefs.init(ctx)
+        SourceHealth.init(ctx)
+        Prefs.setB("src_Internet Archive", false); Prefs.setB("src_Linux Tracker", false)
+        // A local server that accepts connections and never replies, like a site that hangs.
+        val server = java.net.ServerSocket(0)
+        val held = java.util.Collections.synchronizedList(ArrayList<java.net.Socket>())
+        Thread { try { while (true) held += server.accept() } catch (e: Exception) { } }.apply { isDaemon = true }.start()
+        val db = Db.get(ctx)
+        for (i in 1..20) db.addSource("site", "Hang $i", "http://127.0.0.1:${server.localPort}/s$i?q={query}", "")
+        val old = SourceHealth.limitMs
+        SourceHealth.limitMs = 1500
+        try {
+            Prefs.setLQuiet("healthAt", 0)
+            val caller = kotlinx.coroutines.GlobalScope.launch { SourceHealth.checkAll(ctx, force = true) }
+            Thread.sleep(500)
+            assertTrue(SourceHealth.running.value)
+            val waiting = SourceHealth.checks.value.values.count { it.health == SourceHealth.Health.WAITING }
+            assertTrue("only eight at a time, the rest wait: $waiting waiting", waiting >= 12)
+            caller.cancel()   // the Sources screen is closed
+            val t0 = System.currentTimeMillis()
+            while (SourceHealth.running.value && System.currentTimeMillis() - t0 < 30_000) Thread.sleep(100)
+            assertFalse("finished", SourceHealth.running.value)
+            assertTrue("20 sources in about three rounds: ${System.currentTimeMillis() - t0} ms", System.currentTimeMillis() - t0 < 15_000)
+            val mine = db.sources().map { SourceHealth.keyOf(it) }
+            assertTrue("none left checking or waiting", mine.all { SourceHealth.checks.value[it]?.health in setOf(SourceHealth.Health.SLOW, SourceHealth.Health.DEAD) })
+            assertTrue("the day's check is recorded", Prefs.getL("healthAt", 0) > 0)
+        } finally {
+            SourceHealth.limitMs = old
+            for (r in db.sources()) db.deleteSource(r.id)
+            server.close(); held.forEach { try { it.close() } catch (e: Exception) { } }
+        }
     }
 
     @Test fun appLockPin() {

@@ -8,6 +8,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import org.json.JSONArray
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
 /**
@@ -15,9 +16,17 @@ import java.util.concurrent.TimeUnit
  * request (anti-bot checks). Must be called from a background thread.
  */
 object WebFetcher {
-    @SuppressLint("SetJavaScriptEnabled")
+    /** At most three off-screen browser views at once, so checking or searching many sites can't swamp the phone. */
+    private val views = Semaphore(3)
+
     fun html(ctx: Context, url: String, timeoutSec: Long = 25, ready: ((String) -> Boolean)? = null): String? {
         if (Looper.myLooper() == Looper.getMainLooper()) return null
+        if (!views.tryAcquire(timeoutSec, TimeUnit.SECONDS)) return null
+        try { return load(ctx, url, timeoutSec, ready) } finally { views.release() }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun load(ctx: Context, url: String, timeoutSec: Long, ready: ((String) -> Boolean)?): String? {
         val main = Handler(Looper.getMainLooper())
         val latch = CountDownLatch(1)
         var result: String? = null
@@ -47,8 +56,8 @@ object WebFetcher {
                 w.loadUrl(url)
             } catch (e: Exception) { latch.countDown() }
         }
-        latch.await(timeoutSec, TimeUnit.SECONDS)
-        main.post { try { web?.stopLoading(); web?.destroy() } catch (e: Exception) { } }
+        try { latch.await(timeoutSec, TimeUnit.SECONDS) }
+        finally { main.post { try { main.removeCallbacksAndMessages(null); web?.stopLoading(); web?.destroy() } catch (e: Exception) { } } }
         return result
     }
 }
