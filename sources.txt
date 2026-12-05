@@ -1,0 +1,16 @@
+# Swarm Pro search sources
+#
+# Swarm Pro reads this file when it opens (at most every 10 minutes), once a day,
+# and whenever you tap Refresh sources.
+#
+# One source per line:
+#   Name | address of the site's results page after searching for the word test
+#   Name | Torznab, Jackett or Prowlarr address | API key
+#
+# Lines starting with # are notes and are skipped, and so are empty lines.
+# A line Swarm Pro can't read is skipped and shown in the app under "Lines to fix".
+#
+# Example (remove the # to use it):
+# Linux Tracker | https://linuxtracker.org/torrents/?q=test
+
+Academic Torrents | https://academictorrents.com/browse.php?search=test
