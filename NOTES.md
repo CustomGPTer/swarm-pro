@@ -1,22 +1,14 @@
-Swarm Pro 1.1
+Swarm Pro 1.1.1: fixes and polish.
 
-New, all optional and in Settings unless it says otherwise:
-- **App lock** with a PIN and fingerprint. Swarm Pro is also kept out of the recent-apps preview while it's on.
-- **Lock traffic to the VPN**: torrent traffic only goes through your VPN's own connection.
-- **Check what others see**: shows the internet address other people see, so you can tell your VPN is working.
-- **SOCKS5 proxy**, for VPN services that give you a proxy rather than an app.
-- **Disguise the icon**: shows Swarm Pro on your home screen as "Files".
-- **Health dots for search sources**: green, amber or red for the built-in sources and the ones you add. Dead ones are left out of searches.
-- **Second speed limits**, at set hours or with the speed button on the Torrents tab.
-- **Storage guard** (on, 1 GB): pauses downloads before the phone fills up.
-- **Duplicate warning** when you add something you've downloaded before.
-- **Watch folder**: .torrent files saved there are added by themselves.
-- **Drag to reorder** the download queue on the Downloading tab.
-- **Remove when finished seeding** (files are kept).
-- **Cast to TV**: send a video to a Chromecast or Cast-enabled TV from the Video tab.
-- **Album covers** in the Music tab.
-- **Stats**: totals, ratio and a 12-month chart, in the side menu.
+- Lock traffic to the VPN is tighter: with no VPN connected, the torrent engine is tied to the phone itself, so nothing can leave even for a moment. Seeder look-ups now follow the VPN rules too.
+- VPN alerts have their own notification channel, so they can be set to make a sound separately from feed alerts.
+- Backup files no longer include the app-lock PIN, the proxy password or the running totals.
+- After adding a torrent, the message is always about that torrent (a duplicate note could show up for the wrong one).
+- Dragging in the download queue is steadier when a torrent finishes mid-drag, and opening the list no longer waits on the engine.
+- Search shows how many sources are being skipped because they aren't answering.
+- The PIN screen shows the right number of dots for your PIN.
+- Album covers are only taken from pictures that clearly belong to the album.
+- Casting handles seeking to the end of a video properly.
+- Small wording fixes in Settings and Help.
 
-Removed: the search-source list on GitHub.
-
-Installs over 1.0 and keeps everything. Android 10 or later, 64-bit phones.
+Installs over 1.1 and keeps everything.
