@@ -13,4 +13,9 @@
 # Example (remove the # to use it):
 # Linux Tracker | https://linuxtracker.org/torrents/?q=test
 
+# Research data, courses and public datasets
 Academic Torrents | https://academictorrents.com/browse.php?search=test
+# Live concert recordings, shared with the bands' permission
+Etree | https://bt.etree.org/?searchzzzz=test&cat=0
+# Free films, music and games released by their makers
+Legit Torrents | http://www.legittorrents.info/index.php?page=torrents&search=test&category=0&active=0
