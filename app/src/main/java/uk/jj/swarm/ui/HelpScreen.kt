@@ -162,6 +162,8 @@ object Help {
             h("Deleting"),
             p("When you delete, Swarm Pro asks whether to delete the downloaded files too. Leave the box unticked to keep the files and just remove the torrent from the list."),
             p("With the files ticked, nothing is left behind: the files go wherever they are (your gallery included), along with their gallery thumbnails, the half-finished pieces, where you stopped watching, and any folders left empty."),
+            p("When it has finished, Swarm Pro tells you what it deleted. If a file couldn't be deleted (for example because All files access was turned off), it names the file instead of saying it has gone."),
+            p("Copies that a backup app such as Google Photos had already uploaded aren't on this phone, so delete those in that app. Files kept privately in Swarm Pro are never backed up by those apps."),
             go("Open the Torrents tab", "home", 0),
         )),
 

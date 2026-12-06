@@ -136,7 +136,7 @@ fun DetailScreen(hash: String, nav: NavHostController) {
         }
     }
 
-    if (del) DeleteDialog(1, { del = false }) { f -> del = false; scope.launch(Dispatchers.IO) { Engine.remove(hash, f) }; nav.popBackStack() }
+    if (del) DeleteDialog(1, { del = false }) { f -> del = false; scope.launch(Dispatchers.IO) { val r = Engine.remove(hash, f); Ui.say(deleteSummary(1, f, listOf(r))) }; nav.popBackStack() }
     if (qr) QrDialog(Engine.magnetOf(hash)) { qr = false }
     if (limits) {
         val cur = remember { Engine.limits(hash) }

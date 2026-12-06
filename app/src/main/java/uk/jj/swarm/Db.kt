@@ -28,7 +28,14 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
         fun get(ctx: Context): Db = inst ?: synchronized(this) { inst ?: Db(ctx.applicationContext).also { inst = it } }
     }
 
-    override fun onConfigure(db: SQLiteDatabase) { db.enableWriteAheadLogging() }
+    override fun onConfigure(db: SQLiteDatabase) {
+        db.enableWriteAheadLogging()
+        // Deleted rows are overwritten, not just marked free, so a deleted torrent's name can't be read back later.
+        try { if (android.os.Build.VERSION.SDK_INT >= 30) db.execPerConnectionSQL("PRAGMA secure_delete=ON", null) else db.rawQuery("PRAGMA secure_delete=ON", null).use { it.moveToFirst() } } catch (e: Exception) { }
+    }
+
+    /** Folds the write-ahead log back into the database, so nothing deleted lingers in the log file. */
+    fun tidy() { try { writableDatabase.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() } } catch (e: Exception) { } }
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE torrents(hash TEXT PRIMARY KEY, name TEXT, added INTEGER, user_paused INTEGER DEFAULT 0, seed_done INTEGER DEFAULT 0, force_seed INTEGER DEFAULT 0, sorted INTEGER DEFAULT 0, completed INTEGER DEFAULT 0, source TEXT DEFAULT '')")

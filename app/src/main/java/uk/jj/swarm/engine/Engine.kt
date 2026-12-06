@@ -279,6 +279,10 @@ object Engine {
     @Volatile private var lastPrefsTick = -1
     @Volatile private var stopping = false
     @Volatile private var inTick = false
+    /** Torrents being put back into the session after Swarm opened, until the session has each one. */
+    private val restoring: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** Torrents deleted before the session had put them back (true: with their files). */
+    private val goneWhileLoading = ConcurrentHashMap<String, Boolean>()
 
     val isStarted get() = startedFlag.get()
 
@@ -432,6 +436,7 @@ object Engine {
             val hash = p.infoHashes.best.toHex()
             addNote = null
             if (duplicateNote(hash)) return hash
+            restoring.remove(hash); goneWhileLoading.remove(hash)
             sm.find(p.infoHashes.best)?.let { tmp -> if (tmp.isValid) { sm.remove(tmp, SessionHandle.DELETE_FILES); Thread.sleep(400) } }
             p.savePath = baseDir().absolutePath
             if (Prefs.addTrackers) p.trackers = (p.trackers + Prefs.trackerList()).distinct()
@@ -453,6 +458,7 @@ object Engine {
             val hash = ti.infoHash().toHex()
             addNote = null
             if (duplicateNote(hash)) return hash
+            restoring.remove(hash); goneWhileLoading.remove(hash)
             val p = AddTorrentParams()
             p.torrentInfo = ti
             var sorted = false
@@ -496,12 +502,14 @@ object Engine {
     private fun restore() {
         for (r in db.torrents()) reg[r.hash] = r
         for ((hash, idx, now) in db.movedFiles()) renamed.getOrPut(hash) { ConcurrentHashMap() }[idx] = now
+        finishPendingWipe()
         for (r in reg.values) File(resumeDir, "${r.hash}.only").takeIf { it.isFile }?.let { f -> pendingFiles[r.hash] = f.readLines().filter { it.isNotBlank() }.toSet() }
         for (r in reg.values) {
             try {
                 val rf = File(resumeDir, "${r.hash}.resume")
                 val tf = File(resumeDir, "${r.hash}.torrent")
                 val mf = File(resumeDir, "${r.hash}.magnet")
+                if (rf.exists() || tf.exists() || mf.exists()) restoring.add(r.hash)
                 when {
                     rf.exists() -> handle().asyncAddTorrent(paramsFromResume(rf.readBytes()))
                     tf.exists() -> {
@@ -513,7 +521,7 @@ object Engine {
                         handle().asyncAddTorrent(p)
                     }
                 }
-            } catch (t: Throwable) { Log.w(TAG, "restore ${r.hash}", t) }
+            } catch (t: Throwable) { restoring.remove(r.hash); Log.w(TAG, "restore ${r.hash}", t) }
         }
         if (reg.values.any { !it.userPaused && !(it.completed && it.seedDone) }) { hadWork = true; TorrentService.sync(app, true) }
     }
@@ -535,8 +543,16 @@ object Engine {
         when (a.type()) {
             AlertType.ADD_TORRENT -> {
                 val al = a as AddTorrentAlert
-                if (al.error().isError) return
-                val h = al.handle(); val hash = ours(h)
+                if (al.error().isError) { try { restoring.remove(al.params().infoHashes.best.toHex()) } catch (t: Throwable) { }; return }
+                val h = al.handle()
+                // A torrent deleted while Swarm was still putting it back: take it straight out again, files and all.
+                val hex = try { h.infoHash().toHex() } catch (t: Throwable) { null }
+                if (hex != null && restoring.remove(hex) && !reg.containsKey(hex)) {
+                    val del = goneWhileLoading.remove(hex) == true
+                    try { if (del) sm.remove(h, SessionHandle.DELETE_FILES.or_(SessionHandle.DELETE_PARTFILE)) else sm.remove(h) } catch (t: Throwable) { }
+                    return
+                }
+                val hash = ours(h)
                 if (hash != null) { if (h.torrentFile() != null) applyChoice(hash, h); h.saveResumeData(TorrentHandle.SAVE_INFO_DICT) }
             }
             AlertType.METADATA_RECEIVED -> {
@@ -904,17 +920,17 @@ object Engine {
      * Deletes one file of a torrent and leaves no trace of it. The torrent stops fetching it and stops sharing (it can't
      * share a file that is gone). If nothing else of the torrent is wanted, the whole torrent goes, as with Delete.
      */
-    fun deleteFile(hash: String, index: Int) {
-        val h = find(hash) ?: return
-        val ti = h.torrentFile() ?: return
+    fun deleteFile(hash: String, index: Int): List<File> {
+        val h = find(hash) ?: return emptyList()
+        val ti = h.torrentFile() ?: return emptyList()
         val fs = ti.files()
         val f = abs(h, fs, index)
         val others = (0 until fs.numFiles()).any { it != index && !fs.padFileAt(it) && h.filePriority(it) != Priority.IGNORE }
-        if (!others) { remove(hash, true); return }
+        if (!others) return remove(hash, true).left
         h.filePriority(index, Priority.IGNORE)
         reg[hash]?.let { if (it.completed) { it.seedDone = true; it.forceSeed = false; db.saveTorrent(it) } }
         db.forgetOrigin(hash, index); renamed[hash]?.remove(index)
-        uk.jj.swarm.Store.wipe(app, listOf(f))
+        return uk.jj.swarm.Store.wipe(app, listOf(f))
     }
 
     private fun baseDirPrivate(): File = uk.jj.swarm.Store.privateRoot(app)
@@ -985,30 +1001,96 @@ object Engine {
     fun pauseAll() { for (r in reg.values) if (!r.completed) { r.userPaused = true; db.saveTorrent(r) } }
     fun resumeAll() { for (r in reg.values) if (r.userPaused) { r.userPaused = false; db.saveTorrent(r) }; TorrentService.sync(app, true) }
 
+    /** What a delete did: how many downloaded files it deleted, and any it could not delete. */
+    data class Removed(val files: Int, val left: List<File>)
+
     /**
      * Removes a torrent. With [deleteFiles], everything it downloaded goes too and leaves no trace: the files (wherever
      * they are, the gallery included), the half-finished pieces file, their entries and thumbnails in the phone's media
-     * list, Swarm's play positions for them, and the folders they leave empty.
+     * list, Swarm's play positions for them, its "Download complete" notification, and the folders they leave empty.
+     * Runs to the end before it returns, so the caller can say what happened. Call it off the main thread.
      */
-    fun remove(hash: String, deleteFiles: Boolean) {
-        val h = find(hash)
-        val files = if (deleteFiles) allFiles(hash) else emptyList()
-        val save = try { h?.savePath() } catch (t: Throwable) { null }
+    fun remove(hash: String, deleteFiles: Boolean): Removed {
+        // When Swarm has just opened, torrents are still being put back into the session in the background. Wait for
+        // this one (up to 15 seconds) so its files can be found, rather than taking it off the list and leaving them.
+        var h = find(hash)
+        var waited = 0
+        while (h == null && hash in restoring && waited < 150 && !stopping) { Thread.sleep(100); waited++; h = find(hash) }
+        // If it still isn't in the session (it failed to load), its files are found from what Swarm saved for it.
+        val fromSession = if (deleteFiles && h != null) allFiles(hash) else emptyList()
+        val saved = if (h == null || (deleteFiles && fromSession.isEmpty())) savedLayout(hash) else null
+        val files = if (!deleteFiles) emptyList() else fromSession.ifEmpty { saved?.files ?: emptyList() }
+        val save = (try { h?.savePath() } catch (t: Throwable) { null }) ?: saved?.save
+        if (h == null && hash in restoring) goneWhileLoading[hash] = deleteFiles
+        val parts = if (deleteFiles && save != null) listOf(File(save, ".$hash.parts")) else emptyList()
+        val existed = files.count { it.exists() }
+        // Written down first, so if Swarm is closed part-way the rest is deleted the next time it opens.
+        if (deleteFiles) pendingWipe(files + parts)
         reg.remove(hash); db.deleteTorrent(hash); perTorrentHistory.remove(hash); PieceCache.forget(hash); pendingFiles.remove(hash); db.forgetOrigins(hash); renamed.remove(hash)
         for (ext in listOf("resume", "magnet", "torrent", "only")) File(resumeDir, "$hash.$ext").delete()
+        Notify.cancelDone(app, hash)
         try {
             if (h != null) { if (deleteFiles) sm.remove(h, SessionHandle.DELETE_FILES.or_(SessionHandle.DELETE_PARTFILE)) else sm.remove(h) }
         } catch (t: Throwable) { Log.w(TAG, "remove", t) }
-        if (deleteFiles) {
-            db.forgetPaths(files.map { it.absolutePath })
-            val parts = if (save != null) listOf(File(save, ".$hash.parts")) else emptyList()
-            // libtorrent deletes in the background; give it a moment, then sweep up whatever is left.
-            Thread {
-                var w = 0
-                while (w < 50 && files.any { it.exists() }) { Thread.sleep(100); w++ }
-                try { uk.jj.swarm.Store.wipe(app, files + parts) } catch (t: Throwable) { Log.w(TAG, "wipe", t) }
-            }.start()
+        if (!deleteFiles) { db.tidy(); return Removed(0, emptyList()) }
+        db.forgetPaths(files.map { it.absolutePath })
+        // libtorrent deletes in the background; give it a moment, then sweep up whatever is left and check it has gone.
+        var w = 0
+        while (w < 50 && files.any { it.exists() }) { Thread.sleep(100); w++ }
+        val left = try { uk.jj.swarm.Store.wipe(app, files + parts) } catch (t: Throwable) { Log.w(TAG, "wipe", t); (files + parts).filter { it.exists() } }
+        donePendingWipe(files + parts)
+        db.tidy()
+        return Removed(existed, left.filter { f -> f.name != ".$hash.parts" })
+    }
+
+    /** Where a torrent's files are, from what Swarm saved for it: for a torrent that isn't loaded in the session. */
+    private class Layout(val files: List<File>, val save: String?)
+
+    private fun savedLayout(hash: String): Layout? = try {
+        val rf = File(resumeDir, "$hash.resume"); val tf = File(resumeDir, "$hash.torrent")
+        var ti: TorrentInfo? = null; var save: String? = null
+        if (rf.isFile) try { val p = paramsFromResume(rf.readBytes()); ti = p.torrentInfo; save = p.savePath } catch (t: Throwable) { }
+        if (ti == null && tf.isFile) try { ti = TorrentInfo.bdecode(tf.readBytes()) } catch (t: Throwable) { }
+        val moved = renamed[hash]
+        val fs = ti?.files()
+        if (fs == null) Layout(emptyList(), save)
+        else {
+            fun at(dir: String) = (0 until fs.numFiles()).filter { !fs.padFileAt(it) }.map { i -> moved?.get(i)?.let { File(it) } ?: fs.filePath(i).let { p -> if (p.startsWith("/")) File(p) else File(dir, p) } }
+            // Without saved progress the folder isn't recorded: try the download folder and its sorted folder, and take
+            // whichever holds the files.
+            val dirs = if (!save.isNullOrBlank()) listOf(save!!) else listOf(baseDir().absolutePath, File(baseDir(), folderFor(ti!!)).absolutePath)
+            val best = dirs.maxByOrNull { d -> at(d).count { it.exists() } }!!
+            Layout(at(best), best)
         }
+    } catch (t: Throwable) { Log.w(TAG, "savedLayout", t); null }
+
+    /** Files a delete is working on, kept until it has finished, so a delete cut short by Swarm closing is finished later. */
+    private fun pendingFile() = File(app.filesDir, "pending-delete.txt")
+
+    @Synchronized private fun pendingWipe(files: List<File>) {
+        try { pendingFile().appendText(files.joinToString("") { it.absolutePath + "\n" }) } catch (t: Throwable) { }
+    }
+
+    @Synchronized private fun donePendingWipe(files: List<File>) {
+        try {
+            val f = pendingFile(); if (!f.exists()) return
+            val done = files.map { it.absolutePath }.toSet()
+            val rest = f.readLines().filter { it.isNotBlank() && it !in done }
+            if (rest.isEmpty()) f.delete() else f.writeText(rest.joinToString("") { it + "\n" })
+        } catch (t: Throwable) { }
+    }
+
+    /** Finishes any delete that was cut short last time, leaving alone anything that belongs to a torrent still in the list. */
+    private fun finishPendingWipe() {
+        try {
+            val f = pendingFile(); if (!f.exists()) return
+            val paths = f.readLines().filter { it.isNotBlank() }.distinct()
+            val keep = reg.keys.flatMap { savedLayout(it)?.files ?: emptyList() }.map { it.absolutePath }.toSet()
+            val todo = paths.filter { it !in keep }.map { File(it) }
+            if (todo.any { it.exists() }) uk.jj.swarm.Store.wipe(app, todo)
+            f.delete()
+            db.tidy()
+        } catch (t: Throwable) { Log.w(TAG, "finish delete", t) }
     }
 
     fun magnetOf(hash: String): String = try { find(hash)?.makeMagnetUri() ?: Magnet.build(hash, reg[hash]?.name) } catch (t: Throwable) { Magnet.build(hash, reg[hash]?.name) }

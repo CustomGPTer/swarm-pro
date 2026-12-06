@@ -76,6 +76,9 @@ object Notify {
         try { ctx.getSystemService(NotificationManager::class.java).notify(ID_PROGRESS, build(ctx, title, text)) } catch (e: Exception) { }
     }
 
+    /** Clears a torrent's "Download complete" notification, for example when the torrent is deleted. */
+    fun cancelDone(ctx: Context, hash: String) { try { ctx.getSystemService(NotificationManager::class.java).cancel(hash.hashCode()) } catch (e: Exception) { } }
+
     fun cancelProgress(ctx: Context) { try { ctx.getSystemService(NotificationManager::class.java).cancel(ID_PROGRESS) } catch (e: Exception) { } }
 
     fun completed(ctx: Context, name: String, hash: String) {

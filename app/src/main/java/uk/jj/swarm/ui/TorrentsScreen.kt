@@ -141,8 +141,22 @@ fun TorrentsScreen(nav: NavHostController, openMenu: () -> Unit) {
     if (deleteOpen) DeleteDialog(selected.size, onNo = { deleteOpen = false }) { files ->
         deleteOpen = false
         val list = selected.toList(); selected.clear(); selecting = false
-        scope.launch(kotlinx.coroutines.Dispatchers.IO) { list.forEach { Engine.remove(it, files) } }
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) { val res = list.map { Engine.remove(it, files) }; Ui.say(deleteSummary(list.size, files, res)) }
     }
+}
+
+/** What to tell the user once a delete has finished: what went, or which files could not be deleted. */
+fun deleteSummary(count: Int, withFiles: Boolean, res: List<Engine.Removed>): String {
+    val t = if (count == 1) "the torrent" else "$count torrents"
+    if (!withFiles) return "Deleted $t. ${if (count == 1) "Its" else "Their"} downloaded files are still on this phone."
+    val left = res.flatMap { it.left }
+    if (left.isEmpty()) {
+        val n = res.sumOf { it.files }
+        return if (n == 0) "Deleted $t. Nothing had been downloaded yet." else "Deleted $t and $n file${if (n == 1) "" else "s"}, with nothing left behind"
+    }
+    val names = left.first().name + if (left.size > 1) " and ${left.size - 1} more" else ""
+    return "${left.size} file${if (left.size == 1) "" else "s"} couldn't be deleted ($names). " +
+        if (!hasAllFiles()) "Turn on All files access for Swarm Pro in your phone's settings, then delete ${if (left.size == 1) "it" else "them"} in your Files app." else "Delete ${if (left.size == 1) "it" else "them"} in your phone's Files app."
 }
 
 @Composable
