@@ -226,6 +226,24 @@ class EngineTest {
         waitFor("no empty Swarm folder left in the gallery", 10) { !g2.parentFile!!.exists() }
         waitFor("no private folders left", 10) { priv.walkTopDown().none { it.isDirectory && it != priv } }
         println("CP private gallery delete OK")
+
+        // Delete fix: a torrent that isn't in the session (still loading, or failed to load) still has its files found
+        // and deleted, and the delete says what it did.
+        assertEquals(hash, Engine.addMagnet(magnet, "test"))
+        waitFor("fourth download complete", 90) { Engine.torrents.value.firstOrNull { it.hash == hash }?.completed == true }
+        waitFor("fourth file list", 20) { Engine.allFiles(hash).size == 2 && Engine.allFiles(hash).all { it.exists() } }
+        val f4 = Engine.allFiles(hash)
+        waitFor("progress saved", 20) { File(ctx.filesDir, "resume/$hash.resume").exists() }
+        Thread.sleep(1500)
+        Engine.find(hash)?.let { Engine.sm.remove(it) }
+        waitFor("out of the session", 10) { Engine.find(hash) == null }
+        val r4 = Engine.remove(hash, true)
+        assertTrue("left: ${r4.left}", r4.left.isEmpty())
+        assertEquals(f4.size, r4.files)
+        assertTrue("files still there: $f4", f4.none { it.exists() })
+        assertFalse(Engine.has(hash))
+        assertFalse(File(ctx.filesDir, "pending-delete.txt").exists())
+        println("CP delete when not loaded OK")
         println("ENGINE TEST OK ${h == null}"); System.out.flush()
         } finally {
             try { seeder.stop() } catch (t: Throwable) { t.printStackTrace() }

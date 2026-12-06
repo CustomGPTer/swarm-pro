@@ -245,11 +245,12 @@ fun VideoScreen(openMenu: () -> Unit) {
         ChoiceDialog("Delete this video?", "Cancel", "Delete", { deleting = null }, {
             deleting = null
             scope.launch {
-                withContext(Dispatchers.IO) {
+                val left = withContext(Dispatchers.IO) {
                     if (v.hash != null) uk.jj.swarm.engine.Engine.deleteFile(v.hash, v.index)
                     else uk.jj.swarm.Store.wipe(ctx, listOf(File(v.path)))
                 }
-                thumbs.remove(v.path); kotlinx.coroutines.delay(600); reload++; Ui.say("Video deleted")
+                thumbs.remove(v.path); kotlinx.coroutines.delay(600); reload++
+                Ui.say(if (left.isEmpty()) "Video deleted" else if (!uk.jj.swarm.hasAllFiles()) "Couldn't delete this video. Turn on All files access for Swarm Pro in your phone's settings, then delete it in your Files app." else "Couldn't delete this video. Delete it in your phone's Files app.")
             }
         }) {
             Text(v.name, fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 8.dp))

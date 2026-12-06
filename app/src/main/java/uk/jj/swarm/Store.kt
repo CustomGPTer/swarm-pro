@@ -86,13 +86,20 @@ object Store {
     /**
      * Deletes files so nothing is left behind: the files themselves, their entries in the phone's media list
      * (with their gallery thumbnails), Swarm's play positions for them, and any folders left empty.
+     * Returns any file that is still there afterwards, so the caller can say so rather than claim it has gone.
      */
-    fun wipe(c: Context, files: Collection<File>) {
+    fun wipe(c: Context, files: Collection<File>): List<File> {
         val paths = files.map { it.absolutePath }.distinct()
         Db.get(c).forgetPaths(paths)
         for (f in files) if (f.exists()) { if (f.isDirectory) f.deleteRecursively() else f.delete() }
+        // Taking a gallery file out of the phone's media list also deletes it, which can work when a plain delete is
+        // refused (a gallery file Swarm saved before All files access was turned off).
         unindex(c, paths)
         for (dir in files.mapNotNull { it.parentFile }.distinctBy { it.absolutePath }) pruneEmpty(c, dir)
+        val left = files.filter { it.exists() }
+        // Anything still there stays in the gallery list, so it can be found and deleted by hand.
+        if (left.isNotEmpty()) scan(c, left.filter { it.isFile }.map { it.absolutePath })
+        return left
     }
 
     /** Moves a file that isn't part of any torrent (for example from one that was removed but kept its files). */
