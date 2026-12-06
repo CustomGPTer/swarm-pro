@@ -1,9 +1,10 @@
-Swarm Pro 1.1.2: faster, steadier source checks.
+Swarm Pro 1.1.3: Delete now always removes everything, and tells you it has.
 
-- Check sources no longer stops when you leave the Search sources screen. Before, leaving the screen could leave sources showing "Checking…" for good.
-- Each source gets at most 40 seconds, so one site that never answers can't hold up the rest.
-- Eight sources are checked at a time instead of four. A list of 50 is done in a few minutes.
-- Sources still in the queue say "Waiting to be checked", and the card shows how many are done.
-- A source you add is always checked, even if you close the dialog straight away.
+- Deleting a torrent straight after opening Swarm Pro no longer leaves its files behind on your phone
+- A torrent that couldn't load still has all its files found and deleted
+- When a delete finishes, Swarm Pro says what it deleted, or names any file it couldn't delete and how to remove it
+- If Swarm Pro is closed part-way through a delete, the rest is deleted the next time it opens
+- The "Download complete" notification is cleared when you delete the torrent
+- Deleted torrents are wiped from Swarm Pro's own records, not just marked as deleted
 
-Installs over 1.1.1 and keeps everything.
+Installs over the earlier version and keeps everything.
