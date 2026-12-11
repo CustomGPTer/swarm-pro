@@ -215,7 +215,9 @@ object Cast {
         val (file, title) = pending ?: return
         pending = null
         val ip = wifiAddress(ctx) ?: run { status.value = "Connect the phone to the same Wi-Fi as the TV"; return }
-        val url = Server.serve(file, ip) ?: run { status.value = "Couldn't share the video with the TV"; return }
+        // Swarm Pro 1.3 security: only the TV may fetch the video, and only over Wi-Fi.
+        val tv = try { s.castDevice?.inetAddress } catch (t: Throwable) { null }
+        val url = Server.serve(file, ip, tv, Store.isPrivate(ctx, file)) ?: run { status.value = "Couldn't share the video with the TV"; return }
         val meta = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply { putString(MediaMetadata.KEY_TITLE, title) }
         val info = MediaInfo.Builder(url).setStreamType(MediaInfo.STREAM_TYPE_BUFFERED).setContentType(mime(file.name)).setMetadata(meta).build()
         s.remoteMediaClient?.load(MediaLoadRequestData.Builder().setMediaInfo(info).setAutoplay(true).build())
@@ -240,16 +242,23 @@ object Cast {
         return null
     }
 
-    /** One file, one random path, byte ranges for seeking. Answers nothing else. */
+    /**
+     * One file, one random path, byte ranges for seeking. Answers nothing else. Since 1.3 it listens only on the
+     * phone's Wi-Fi address (not mobile data or a VPN), answers only the TV when the TV's address is known, and stops
+     * handing out a private file while Swarm Pro is locked.
+     */
     object Server {
         private var sock: ServerSocket? = null
         @Volatile private var file: File? = null
         @Volatile private var token = ""
+        @Volatile private var only: java.net.InetAddress? = null
+        @Volatile private var private = false
 
-        @Synchronized fun serve(f: File, ip: String): String? {
+        @Synchronized fun serve(f: File, ip: String, tv: java.net.InetAddress? = null, isPrivate: Boolean = false): String? {
             stop()
             return try {
-                val ss = ServerSocket(0); sock = ss; file = f; token = UUID.randomUUID().toString().replace("-", "")
+                val ss = ServerSocket(0, 8, java.net.InetAddress.getByName(ip)); sock = ss; file = f; only = tv?.takeIf { it is java.net.Inet4Address }; private = isPrivate
+                token = UUID.randomUUID().toString().replace("-", "")
                 thread(name = "swarm-cast-server", isDaemon = true) { while (!ss.isClosed) { try { val c = ss.accept(); thread(isDaemon = true) { answer(c) } } catch (t: Throwable) { } } }
                 "http://$ip:${ss.localPort}/$token/" + java.net.URLEncoder.encode(f.name, "UTF-8").replace("+", "%20")
             } catch (t: Throwable) { null }
@@ -266,7 +275,9 @@ object Cast {
                 val req = lines.firstOrNull()?.split(' ') ?: return
                 val out = s.getOutputStream()
                 val f = file
-                if (f == null || req.size < 2 || !req[1].startsWith("/$token/")) { out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".toByteArray()); return }
+                val tv = only
+                val allowed = (tv == null || s.inetAddress?.hostAddress == tv.hostAddress) && !(private && uk.jj.swarm.AppLock.locked.value)
+                if (f == null || !allowed || req.size < 2 || !req[1].startsWith("/$token/")) { out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".toByteArray()); return }
                 val len = f.length()
                 val range = lines.firstOrNull { it.startsWith("Range:", true) }?.substringAfter("=")?.substringBefore(',')?.trim()
                 var start = 0L; var end = len - 1

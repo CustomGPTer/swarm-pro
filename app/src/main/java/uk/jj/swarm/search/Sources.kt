@@ -30,16 +30,28 @@ object Http {
 
     data class Resp(val code: Int, val body: String?, val url: String)
 
+    /** Swarm Pro 1.3: the most a .torrent file may be (real ones are well under this). */
+    const val MAX_TORRENT = 20L * 1024 * 1024
+    /** The most any single download may be (an IP blocklist is the largest). */
+    const val MAX_DOWNLOAD = 64L * 1024 * 1024
+
+    /** Reads [input] to the end, or returns null once it passes [max] bytes, so a huge reply can't fill the memory. */
+    fun readUpTo(input: java.io.InputStream, max: Long): ByteArray? {
+        val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(64 * 1024); var total = 0L
+        while (true) { val n = input.read(buf); if (n < 0) break; total += n; if (total > max) return null; out.write(buf, 0, n) }
+        return out.toByteArray()
+    }
+
     fun get(url: String, fast: Boolean = false): Resp = try {
         (if (fast) quick else client).newCall(Request.Builder().url(url).header("User-Agent", UA).header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8").header("Accept-Language", "en-GB,en;q=0.9").build()).execute().use {
-            Resp(it.code, it.body?.string(), it.request.url.toString())
+            Resp(it.code, it.body?.let { b -> readUpTo(b.byteStream(), 16L * 1024 * 1024)?.let { bytes -> String(bytes, b.contentType()?.charset() ?: Charsets.UTF_8) } }, it.request.url.toString())
         }
     } catch (e: Exception) { Resp(-1, null, url) }
 
     fun text(url: String): String? = get(url).let { if (it.code in 200..299) it.body else null }
 
     fun bytes(url: String): ByteArray? = try {
-        client.newCall(Request.Builder().url(url).header("User-Agent", UA).build()).execute().use { if (it.isSuccessful) it.body?.bytes() else null }
+        client.newCall(Request.Builder().url(url).header("User-Agent", UA).build()).execute().use { if (it.isSuccessful) it.body?.byteStream()?.let { s -> readUpTo(s, MAX_DOWNLOAD) } else null }
     } catch (e: Exception) { null }
 
     /**
@@ -56,7 +68,7 @@ object Http {
                     u = if (loc.startsWith("magnet:", true)) loc else (it.request.url.resolve(loc)?.toString() ?: return null to null)
                 } else {
                     if (!it.isSuccessful) return null to null
-                    val b = it.body?.bytes() ?: return null to null
+                    val b = it.body?.byteStream()?.let { s -> readUpTo(s, MAX_TORRENT) } ?: return null to null
                     if (b.isNotEmpty() && b[0] == 'd'.code.toByte()) return null to b
                     val s = String(b, 0, minOf(b.size, 4000))
                     Regex("magnet:\\?xt=urn:btih:[^\"'<> ]+").find(s)?.let { m -> return m.value.replace("&amp;", "&") to null }

@@ -69,6 +69,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 Box(Modifier.fillMaxSize()) {
                     Root()
                     if (locked) LockScreen()   // Swarm Pro: app lock, drawn over everything
+                    else if (!opening) IncomingDialog()
                     if (opening) OpeningScreen("Swarm Pro", "Torrent search and downloads", MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.onSurface,
                         androidx.compose.ui.graphics.Color(0xFFD9A92E), androidx.compose.ui.graphics.Color(0xFF141416), onFinished = { opening = false })
                 }
@@ -91,15 +92,13 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             Intent.ACTION_VIEW -> {
                 val d = i.data ?: return
                 i.data = null
-                lifecycleScope.launch {
-                    val msg = if (d.scheme == "magnet" || d.scheme == "http" || d.scheme == "https") Actions.addAny(this@MainActivity, d.toString(), "Link") else Actions.addUri(this@MainActivity, d)
-                    Ui.tab.value = 0; Ui.say(msg)
-                }
+                // Swarm Pro 1.3: asks first (IncomingDialog), once Swarm Pro is unlocked.
+                Ui.incoming.value = if (d.scheme == "magnet" || d.scheme == "http" || d.scheme == "https") Ui.Incoming(d.toString(), null, "Link") else Ui.Incoming(null, d, "File")
             }
             Intent.ACTION_SEND -> {
                 val t = i.getStringExtra(Intent.EXTRA_TEXT) ?: return
                 i.removeExtra(Intent.EXTRA_TEXT)
-                lifecycleScope.launch { val msg = Actions.addAny(this@MainActivity, t, "Shared"); Ui.tab.value = 0; Ui.say(msg) }
+                Ui.incoming.value = Ui.Incoming(t, null, "Shared")
             }
         }
     }
@@ -306,4 +305,24 @@ private fun Step(n: String, title: String, body: String, onClick: () -> Unit) {
         Column(Modifier.weight(1f).padding(start = 12.dp)) { Text(title, fontWeight = FontWeight.Medium, fontSize = 15.sp); Text(body, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         Icon(Icons.Filled.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
+}
+
+
+/** Swarm Pro 1.3 security: a torrent from another app or a web page is only added once you say so. */
+@Composable
+fun IncomingDialog() {
+    val inc by Ui.incoming.collectAsState()
+    val i = inc ?: return
+    val ctx = LocalContext.current
+    AlertDialog(onDismissRequest = { Ui.incoming.value = null },
+        title = { Text("Add this torrent?") },
+        text = { Text("Another app or a web page sent this to Swarm Pro:\n\n${i.describe()}\n\nAdding it starts the download.") },
+        confirmButton = { TextButton(onClick = {
+            Ui.incoming.value = null
+            (ctx as? ComponentActivity)?.lifecycleScope?.launch {
+                val msg = if (i.uri != null) Actions.addUri(ctx, i.uri) else Actions.addAny(ctx, i.text ?: "", i.label)
+                Ui.tab.value = 0; Ui.say(msg)
+            }
+        }) { Text("Add") } },
+        dismissButton = { TextButton(onClick = { Ui.incoming.value = null }) { Text("Cancel") } })
 }

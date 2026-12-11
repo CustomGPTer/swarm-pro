@@ -417,16 +417,25 @@ fun BrowserScreen(nav: NavHostController) {
             WebView(c).apply {
                 settings.javaScriptEnabled = true; settings.domStorageEnabled = true
                 settings.setSupportMultipleWindows(false)
+                // Swarm Pro 1.3 security: pages can't read files on the phone.
+                settings.allowFileAccess = false; settings.allowContentAccess = false
+                var touched = 0L
+                setOnTouchListener { _, e -> if (e.actionMasked == android.view.MotionEvent.ACTION_DOWN || e.actionMasked == android.view.MotionEvent.ACTION_UP) touched = android.os.SystemClock.uptimeMillis(); false }
+                // A torrent link you tapped is added straight away. One a page opens by itself is asked about first.
+                fun take(u: String, tapped: Boolean) {
+                    if (tapped || android.os.SystemClock.uptimeMillis() - touched < 5000) scope.launch { Ui.say(Actions.addAny(ctx, u, "Browser")) }
+                    else Ui.incoming.value = Ui.Incoming(u, null, "Browser")
+                }
                 webViewClient = object : WebViewClient() {
-                    private fun capture(u: String): Boolean {
-                        if (u.startsWith("magnet:", true) || u.substringBefore('?').endsWith(".torrent", true)) { scope.launch { Ui.say(Actions.addAny(ctx, u, "Browser")) }; return true }
+                    private fun capture(u: String, tapped: Boolean): Boolean {
+                        if (u.startsWith("magnet:", true) || u.substringBefore('?').endsWith(".torrent", true)) { take(u, tapped); return true }
                         return !(u.startsWith("http://", true) || u.startsWith("https://", true))
                     }
-                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = capture(request.url.toString())
+                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = capture(request.url.toString(), request.hasGesture())
                     override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) { loading = true; if (url != null) address = url }
                     override fun onPageFinished(view: WebView?, url: String?) { loading = false }
                 }
-                setDownloadListener { url, _, _, mime, _ -> if (mime == "application/x-bittorrent" || url.substringBefore('?').endsWith(".torrent", true)) scope.launch { Ui.say(Actions.addAny(ctx, url, "Browser")) } else Ui.say("Swarm Pro's browser only picks up torrent links") }
+                setDownloadListener { url, _, _, mime, _ -> if (mime == "application/x-bittorrent" || url.substringBefore('?').endsWith(".torrent", true)) take(url, false) else Ui.say("Swarm Pro's browser only picks up torrent links") }
                 loadUrl(address)
                 web = this
             }
