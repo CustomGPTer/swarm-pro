@@ -14,7 +14,8 @@ object Prefs {
 
     fun init(ctx: Context) {
         if (::sp.isInitialized) return
-        sp = ctx.getSharedPreferences("swarm", Context.MODE_PRIVATE)
+        // Swarm Pro 1.2: settings are kept encrypted (see SecurePrefs).
+        sp = uk.jj.swarm.secure.SecurePrefs.open(ctx, "swarm")
         theme.value = sp.getInt("theme", 0)
     }
 

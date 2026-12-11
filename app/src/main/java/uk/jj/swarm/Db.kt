@@ -23,6 +23,7 @@ data class WatchRow(val id: Long, val query: String, val lastCheck: Long, val se
 data class RssRow(val id: Long, val name: String, val url: String, val filter: String, val auto: Boolean, val lastCheck: Long)
 
 class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", null, 3) {
+    private val appCtx: Context = ctx.applicationContext
     companion object {
         @Volatile private var inst: Db? = null
         fun get(ctx: Context): Db = inst ?: synchronized(this) { inst ?: Db(ctx.applicationContext).also { inst = it } }
@@ -32,6 +33,44 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
         db.enableWriteAheadLogging()
         // Deleted rows are overwritten, not just marked free, so a deleted torrent's name can't be read back later.
         try { if (android.os.Build.VERSION.SDK_INT >= 30) db.execPerConnectionSQL("PRAGMA secure_delete=ON", null) else db.rawQuery("PRAGMA secure_delete=ON", null).use { it.moveToFirst() } } catch (e: Exception) { }
+    }
+
+    /**
+     * Swarm Pro 1.2: the torrent list, histories, watchlist, feeds and search sites are kept encrypted in [store]
+     * rather than in this database. The first time 1.2 runs, what 1.1 kept here is copied across and deleted.
+     */
+    val store: uk.jj.swarm.secure.PrivateStore by lazy {
+        val s = uk.jj.swarm.secure.PrivateStore(appCtx)
+        if (s.fresh) try { copyIntoStore(s) } catch (e: Exception) { android.util.Log.w("SwarmPro", "store upgrade", e) }
+        s
+    }
+
+    private fun copyIntoStore(s: uk.jj.swarm.secure.PrivateStore) {
+        val db = writableDatabase
+        s.change {
+            db.rawQuery("SELECT hash,name,added,user_paused,seed_done,force_seed,sorted,completed,source FROM torrents ORDER BY added ASC", null).use { c ->
+                while (c.moveToNext()) torrents[c.getString(0)] = uk.jj.swarm.secure.PrivateStore.Torrent(c.getString(0), c.getString(1) ?: "", c.getLong(2), c.getInt(3) != 0, c.getInt(4) != 0, c.getInt(5) != 0, c.getInt(6) != 0, c.getInt(7) != 0, c.getString(8) ?: "")
+            }
+            db.rawQuery("SELECT q,t FROM history", null).use { c -> while (c.moveToNext()) history[c.getString(0)] = c.getLong(1) }
+            db.rawQuery("SELECT path,pos,dur FROM positions", null).use { c -> while (c.moveToNext()) positions[c.getString(0)] = longArrayOf(c.getLong(1), c.getLong(2)) }
+            db.rawQuery("SELECT hash,idx,orig,now FROM moved", null).use { c -> while (c.moveToNext()) { val m = uk.jj.swarm.secure.PrivateStore.Moved(c.getString(0), c.getInt(1), c.getString(2) ?: "", c.getString(3) ?: ""); moved["${m.hash}/${m.idx}"] = m } }
+            var top = 0L
+            db.rawQuery("SELECT id,query,last_check,seen,filters,dht FROM watch ORDER BY id", null).use { c -> while (c.moveToNext()) { watches += uk.jj.swarm.secure.PrivateStore.Watch(c.getLong(0), c.getString(1), c.getLong(2), c.getString(3) ?: "", c.getString(4) ?: "", c.isNull(5) || c.getInt(5) != 0); top = maxOf(top, c.getLong(0)) } }
+            db.rawQuery("SELECT id,name,url,filter,auto,last_check FROM rss ORDER BY id", null).use { c -> while (c.moveToNext()) { feeds += uk.jj.swarm.secure.PrivateStore.Feed(c.getLong(0), c.getString(1) ?: "", c.getString(2), c.getString(3) ?: "", c.getInt(4) != 0, c.getLong(5)); top = maxOf(top, c.getLong(0)) } }
+            db.rawQuery("SELECT k FROM rss_seen", null).use { c -> while (c.moveToNext()) rssSeen += c.getString(0) }
+            db.rawQuery("SELECT id,type,name,url,apikey,enabled FROM sources ORDER BY id", null).use { c -> while (c.moveToNext()) { sources += uk.jj.swarm.secure.PrivateStore.Source(c.getLong(0), c.getString(1), c.getString(2) ?: "", c.getString(3), c.getString(4) ?: "", c.getInt(5) != 0); top = maxOf(top, c.getLong(0)) } }
+            // The list of torrents downloaded before, which 1.1 kept in a plain text file.
+            val old = java.io.File(appCtx.filesDir, "downloaded.txt")
+            try { if (old.isFile) old.forEachLine { l -> val p = l.split('\t'); if (p.size >= 3) downloaded[p[0]] = p[2] to (p[1].toLongOrNull() ?: 0L) } } catch (e: Exception) { }
+            nextId = top + 1
+        }
+        // Only once the encrypted copy is safely written, and reads back, are the plain ones removed (secure_delete
+        // overwrites them). If it couldn't be written, the old tables stay and are copied again next time.
+        if (!s.flush() || !s.verifyOnDisk()) return
+        for (t in listOf("torrents", "history", "positions", "moved", "watch", "rss", "rss_seen", "sources")) db.execSQL("DELETE FROM $t")
+        tidy()
+        try { db.execSQL("VACUUM") } catch (e: Exception) { }
+        java.io.File(appCtx.filesDir, "downloaded.txt").delete()
     }
 
     /** Folds the write-ahead log back into the database, so nothing deleted lingers in the log file. */
@@ -75,20 +114,11 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
     }
 
     // ---- torrents registry
-    fun torrents(): List<TRow> = writableDatabase.rawQuery("SELECT hash,name,added,user_paused,seed_done,force_seed,sorted,completed,source FROM torrents ORDER BY added DESC", null).use { c ->
-        buildList { while (c.moveToNext()) add(TRow(c.getString(0), c.getString(1) ?: "", c.getLong(2), c.getInt(3) != 0, c.getInt(4) != 0, c.getInt(5) != 0, c.getInt(6) != 0, c.getInt(7) != 0, c.getString(8) ?: "")) }
-    }
+    fun torrents(): List<TRow> = store.read { torrents.values.sortedByDescending { it.added }.map { TRow(it.hash, it.name, it.added, it.userPaused, it.seedDone, it.forceSeed, it.sorted, it.completed, it.source) } }
 
-    fun saveTorrent(r: TRow) {
-        val v = ContentValues().apply {
-            put("hash", r.hash); put("name", r.name); put("added", r.added); put("user_paused", if (r.userPaused) 1 else 0)
-            put("seed_done", if (r.seedDone) 1 else 0); put("force_seed", if (r.forceSeed) 1 else 0)
-            put("sorted", if (r.sorted) 1 else 0); put("completed", if (r.completed) 1 else 0); put("source", r.source)
-        }
-        writableDatabase.insertWithOnConflict("torrents", null, v, SQLiteDatabase.CONFLICT_REPLACE)
-    }
+    fun saveTorrent(r: TRow) { store.change { torrents[r.hash] = uk.jj.swarm.secure.PrivateStore.Torrent(r.hash, r.name, r.added, r.userPaused, r.seedDone, r.forceSeed, r.sorted, r.completed, r.source) } }
 
-    fun deleteTorrent(hash: String) { writableDatabase.delete("torrents", "hash=?", arrayOf(hash)) }
+    fun deleteTorrent(hash: String) { store.change { torrents.remove(hash) } }
 
     // ---- DHT index
     fun dhtHas(hash: String): Boolean = writableDatabase.rawQuery("SELECT 1 FROM dht WHERE hash=?", arrayOf(hash)).use { it.moveToFirst() }
@@ -240,59 +270,49 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
     /** How many index entries there are of each type. */
     fun dhtKinds(): Map<String, Long> = writableDatabase.rawQuery("SELECT kind, COUNT(*) FROM dht GROUP BY kind", null).use { c -> buildMap { while (c.moveToNext()) put(c.getString(0) ?: "", c.getLong(1)) } }
 
-    // ---- sources
-    fun sources(): List<SourceRow> = writableDatabase.rawQuery("SELECT id,type,name,url,apikey,enabled FROM sources ORDER BY id", null).use { c ->
-        buildList { while (c.moveToNext()) add(SourceRow(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4) ?: "", c.getInt(5) != 0)) }
-    }
-    fun addSource(type: String, name: String, url: String, apikey: String) {
-        writableDatabase.insert("sources", null, ContentValues().apply { put("type", type); put("name", name); put("url", url); put("apikey", apikey); put("enabled", 1) })
-    }
-    fun setSourceEnabled(id: Long, on: Boolean) { writableDatabase.execSQL("UPDATE sources SET enabled=? WHERE id=?", arrayOf<Any>(if (on) 1 else 0, id)) }
-    fun deleteSource(id: Long) { writableDatabase.delete("sources", "id=?", arrayOf(id.toString())) }
+    // ---- sources (search sites)
+    fun sources(): List<SourceRow> = store.read { sources.sortedBy { it.id }.map { SourceRow(it.id, it.type, it.name, it.url, it.apikey, it.enabled) } }
+    fun addSource(type: String, name: String, url: String, apikey: String) { store.change { sources += uk.jj.swarm.secure.PrivateStore.Source(newId(), type, name, url, apikey, true) } }
+    fun setSourceEnabled(id: Long, on: Boolean) { store.change { sources.find { it.id == id }?.enabled = on } }
+    fun deleteSource(id: Long) { store.change { sources.removeAll { it.id == id } } }
 
     // ---- watchlist
-    fun watches(): List<WatchRow> = writableDatabase.rawQuery("SELECT id,query,last_check,seen,filters,dht FROM watch ORDER BY id", null).use { c ->
-        buildList { while (c.moveToNext()) add(WatchRow(c.getLong(0), c.getString(1), c.getLong(2), c.getString(3) ?: "", Filter.fromJson(c.getString(4)), c.isNull(5) || c.getInt(5) != 0)) }
-    }
-    fun addWatch(q: String, f: Filter = Filter()) { writableDatabase.insert("watch", null, ContentValues().apply { put("query", q); put("filters", if (f.isEmpty) "" else f.toJson()); put("dht", 1) }) }
-    fun updateWatch(id: Long, seen: String) { writableDatabase.execSQL("UPDATE watch SET seen=?, last_check=? WHERE id=?", arrayOf<Any>(seen, System.currentTimeMillis(), id)) }
-    fun deleteWatch(id: Long) { writableDatabase.delete("watch", "id=?", arrayOf(id.toString())) }
+    fun watches(): List<WatchRow> = store.read { watches.sortedBy { it.id }.map { WatchRow(it.id, it.query, it.lastCheck, it.seen, Filter.fromJson(it.filters), it.dht) } }
+    fun addWatch(q: String, f: Filter = Filter()) { store.change { watches += uk.jj.swarm.secure.PrivateStore.Watch(newId(), q, 0, "", if (f.isEmpty) "" else f.toJson(), true) } }
+    fun updateWatch(id: Long, seen: String) { store.change { watches.find { it.id == id }?.let { it.seen = seen; it.lastCheck = System.currentTimeMillis() } } }
+    fun deleteWatch(id: Long) { store.change { watches.removeAll { it.id == id } } }
 
     // ---- rss
-    fun feeds(): List<RssRow> = writableDatabase.rawQuery("SELECT id,name,url,filter,auto,last_check FROM rss ORDER BY id", null).use { c ->
-        buildList { while (c.moveToNext()) add(RssRow(c.getLong(0), c.getString(1), c.getString(2), c.getString(3) ?: "", c.getInt(4) != 0, c.getLong(5))) }
-    }
-    fun addFeed(name: String, url: String, filter: String, auto: Boolean) {
-        writableDatabase.insert("rss", null, ContentValues().apply { put("name", name); put("url", url); put("filter", filter); put("auto", if (auto) 1 else 0) })
-    }
-    fun deleteFeed(id: Long) { writableDatabase.delete("rss", "id=?", arrayOf(id.toString())) }
-    fun touchFeed(id: Long) { writableDatabase.execSQL("UPDATE rss SET last_check=? WHERE id=?", arrayOf<Any>(System.currentTimeMillis(), id)) }
-    fun rssSeen(k: String): Boolean = writableDatabase.rawQuery("SELECT 1 FROM rss_seen WHERE k=?", arrayOf(k)).use { it.moveToFirst() }
-    fun rssMark(k: String) { writableDatabase.execSQL("INSERT OR IGNORE INTO rss_seen(k) VALUES(?)", arrayOf(k)) }
+    fun feeds(): List<RssRow> = store.read { feeds.sortedBy { it.id }.map { RssRow(it.id, it.name, it.url, it.filter, it.auto, it.lastCheck) } }
+    fun addFeed(name: String, url: String, filter: String, auto: Boolean) { store.change { feeds += uk.jj.swarm.secure.PrivateStore.Feed(newId(), name, url, filter, auto, 0) } }
+    fun deleteFeed(id: Long) { store.change { feeds.removeAll { it.id == id } } }
+    fun touchFeed(id: Long) { store.change { feeds.find { it.id == id }?.lastCheck = System.currentTimeMillis() } }
+    fun rssSeen(k: String): Boolean = store.read { k in rssSeen }
+    fun rssMark(k: String) { store.change { rssSeen += k } }
 
     // ---- files moved out of their torrent's folder (into the gallery, or into private storage)
-    fun setMoved(hash: String, idx: Int, orig: String, now: String) { writableDatabase.execSQL("INSERT OR REPLACE INTO moved(hash,idx,orig,now) VALUES(?,?,?,?)", arrayOf<Any>(hash, idx, orig, now)) }
-    fun movedFiles(): List<Triple<String, Int, String>> = writableDatabase.rawQuery("SELECT hash,idx,now FROM moved WHERE now IS NOT NULL", null).use { c ->
-        buildList { while (c.moveToNext()) add(Triple(c.getString(0), c.getInt(1), c.getString(2))) }
-    }
-    fun forgetOrigin(hash: String, idx: Int) { writableDatabase.execSQL("DELETE FROM moved WHERE hash=? AND idx=?", arrayOf<Any>(hash, idx)) }
-    fun forgetOrigins(hash: String) { writableDatabase.execSQL("DELETE FROM moved WHERE hash=?", arrayOf<Any>(hash)) }
+    fun setMoved(hash: String, idx: Int, orig: String, now: String) { store.change { moved["$hash/$idx"] = uk.jj.swarm.secure.PrivateStore.Moved(hash, idx, orig, now) } }
+    fun movedFiles(): List<Triple<String, Int, String>> = store.read { moved.values.filter { it.now.isNotEmpty() }.map { Triple(it.hash, it.idx, it.now) } }
+    fun forgetOrigin(hash: String, idx: Int) { store.change { moved.remove("$hash/$idx") } }
+    fun forgetOrigins(hash: String) { store.change { moved.keys.removeAll { it.startsWith("$hash/") } } }
 
     /** A file moved: its play position goes with it. */
-    fun movePath(from: String, to: String) { writableDatabase.execSQL("UPDATE OR REPLACE positions SET path=? WHERE path=?", arrayOf<Any>(to, from)) }
+    fun movePath(from: String, to: String) { store.change { positions.remove(from)?.let { positions[to] = it } } }
     /** Files deleted: Swarm forgets everything it knew about them. */
-    fun forgetPaths(paths: Collection<String>) {
-        for (chunk in paths.chunked(200)) writableDatabase.execSQL("DELETE FROM positions WHERE path IN (${chunk.joinToString(",") { "?" }})", chunk.toTypedArray())
-    }
+    fun forgetPaths(paths: Collection<String>) { store.change { paths.forEach { positions.remove(it) } } }
 
     // ---- playback positions
-    fun position(path: String): Long = writableDatabase.rawQuery("SELECT pos FROM positions WHERE path=?", arrayOf(path)).use { if (it.moveToFirst()) it.getLong(0) else 0 }
-    fun savePosition(path: String, pos: Long, dur: Long) { writableDatabase.execSQL("INSERT OR REPLACE INTO positions(path,pos,dur) VALUES(?,?,?)", arrayOf<Any>(path, pos, dur)) }
+    fun position(path: String): Long = store.read { positions[path]?.get(0) ?: 0L }
+    fun savePosition(path: String, pos: Long, dur: Long) { store.change { positions.remove(path); positions[path] = longArrayOf(pos, dur) } }
 
     // ---- search history
-    fun history(): List<String> = writableDatabase.rawQuery("SELECT q FROM history ORDER BY t DESC LIMIT 20", null).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
-    fun addHistory(q: String) { writableDatabase.execSQL("INSERT OR REPLACE INTO history(q,t) VALUES(?,?)", arrayOf<Any>(q, System.currentTimeMillis())) }
-    fun clearHistory() { writableDatabase.execSQL("DELETE FROM history") }
+    fun history(): List<String> = store.read { history.entries.sortedByDescending { it.value }.take(20).map { it.key } }
+    fun addHistory(q: String) { store.change { history[q] = System.currentTimeMillis() } }
+    fun clearHistory() { store.change { history.clear() } }
+
+    // ---- torrents downloaded before (for the duplicate warning)
+    fun downloadedBefore(hash: String): Pair<String, Long>? = store.read { downloaded[hash] }
+    fun markDownloaded(hash: String, name: String) { store.change { if (hash !in downloaded) downloaded[hash] = name.replace('\t', ' ').replace('\n', ' ') to System.currentTimeMillis() } }
 }
 
 /** Turns free text into an FTS4 MATCH expression: every word must appear, last word is a prefix. */

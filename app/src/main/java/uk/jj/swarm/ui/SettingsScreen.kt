@@ -203,7 +203,15 @@ fun SettingsScreen(nav: NavHostController) {
             SectionTitle(Icons.Filled.Folder, "Others")
             var priv by remember { mutableStateOf(Prefs.privateDownloads) }
             var moving by remember { mutableStateOf(false) }
-            SwitchRow("Keep downloads private", "privateDownloads", true, "Downloads stay inside Swarm Pro, out of your gallery and other apps, until you add one to your gallery from the Video tab. Private downloads are deleted if Swarm Pro is uninstalled.") { priv = it }
+            SwitchRow("Keep downloads private", "privateDownloads", true, "Downloads stay in Swarm Pro's own storage, which your gallery, other apps and a computer plugged in by USB can't see, and open only inside Swarm Pro. Copy out or Move out puts one in your gallery; Seal into vault encrypts it. Private downloads are deleted if Swarm Pro is uninstalled.") { priv = it }
+            var oldPriv by remember { mutableIntStateOf(0) }
+            LaunchedEffect(Unit) { oldPriv = withContext(Dispatchers.IO) { try { uk.jj.swarm.engine.Engine.oldPrivateCount() } catch (e: Throwable) { 0 } } }
+            var hideUsb by remember { mutableStateOf(false) }
+            if (oldPriv > 0) ValueRow("Hide older private downloads from USB", "$oldPriv files", "Private downloads saved before version 1.2 are in a folder a computer can see over USB. This moves them into Swarm Pro's internal storage.") { hideUsb = true }
+            if (hideUsb) ChoiceDialog("Hide them from USB?", "Cancel", "Move them", { hideUsb = false }, {
+                hideUsb = false
+                scope.launch(Dispatchers.IO) { val n = uk.jj.swarm.engine.Engine.movePrivateInside(); oldPriv = 0; Ui.say(if (n == 0) "Nothing to move" else "Moving $n item${if (n == 1) "" else "s"} into internal storage. Big files can take a few minutes.") }
+            }) { Text("Torrents keep downloading and sharing while they move. Big files take a while, and need room for a second copy while each one moves.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp)) }
             if (priv) ValueRow("Make older downloads private", "", "Moves downloads saved before this into Swarm Pro's private storage and takes them out of your gallery. Videos you added to the gallery yourself stay there.") { moving = true }
             else TextRow("Default Download Folder", "baseDir", Prefs.defaultBase, "Full path of the folder downloads are saved in.", display = { it.trimEnd('/').substringAfterLast('/') })
             if (moving) ChoiceDialog("Make older downloads private?", "Cancel", "Move them", { moving = false }, {
@@ -407,22 +415,67 @@ private fun ProPrivacySettings() {
         TextRow("Proxy password", "proxyPass", "", "Leave empty if your proxy has no password", display = { if (it.isBlank()) "None" else "••••••" })
     }
 
+    // Swarm Pro 1.2: the app lock is also the vault's key (Argon2id, sealed by the security chip).
+    val act = ctx as? androidx.fragment.app.FragmentActivity
     var lock by remember { mutableStateOf(Prefs.lockOn) }
     var setPin by remember { mutableStateOf<Boolean?>(null) }   // true: turning on, false: changing
-    Row(Modifier.fillMaxWidth().clickable { if (lock) { uk.jj.swarm.AppLock.turnOff(); lock = false; Ui.say("App lock is off") } else setPin = true }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+    var working by remember { mutableStateOf<String?>(null) }
+    var bio by remember { mutableStateOf(uk.jj.swarm.secure.BioKey.enrolled(ctx)) }
+    var erase by remember { mutableStateOf(uk.jj.swarm.secure.Keyring.guard.eraseEnabled) }
+    var eraseAsk by remember { mutableStateOf(false) }
+    fun off() {
+        if (uk.jj.swarm.AppLock.turnOff()) { lock = false; bio = false; Ui.say("App lock is off") }
+        else Ui.say("Your vault has files in it, and its key goes with the PIN. Move them out or delete them first.")
+    }
+    Row(Modifier.fillMaxWidth().clickable { if (lock) off() else setPin = true }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("App lock", fontSize = 16.sp)
-            Text("Optional. Asks for your PIN or fingerprint to open Swarm Pro, and hides it from the recent-apps preview. Downloads carry on while it's locked.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Optional. Asks for your PIN or fingerprint to open Swarm Pro, and hides it from the recent-apps preview and screenshots. The PIN is also the key to the vault. Downloads carry on while it's locked.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Switch(lock, { on -> if (on) setPin = true else { uk.jj.swarm.AppLock.turnOff(); lock = false; Ui.say("App lock is off") } })
+        Switch(lock, { on -> if (on) setPin = true else off() })
     }
     if (lock) {
-        if (uk.jj.swarm.AppLock.canUseBiometric(ctx)) SwitchRow("Unlock with fingerprint", "lockBio", true, "Use your fingerprint or face unlock as well as the PIN")
+        if (uk.jj.swarm.AppLock.strongBiometric(ctx)) Row(Modifier.fillMaxWidth().clickable {
+            if (bio) { uk.jj.swarm.secure.BioKey.disable(ctx); Prefs.setB("lockBio", false); bio = false } else if (act != null) uk.jj.swarm.AppLock.enrolBiometric(act) { bio = it; if (it) Ui.say("Fingerprint unlock is on") }
+        }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Unlock with fingerprint", fontSize = 16.sp)
+                Text("Your fingerprint or face unlock opens Swarm Pro and the vault as well as the PIN. If you add a new fingerprint to the phone, this turns itself off until you turn it on again.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(bio, null)
+        }
         ValueRow("Change PIN", "", null) { setPin = false }
+        Row(Modifier.fillMaxWidth().clickable { if (erase) { uk.jj.swarm.secure.Keyring.guard.setErase(false); erase = false } else eraseAsk = true }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Erase after 10 wrong PINs", fontSize = 16.sp)
+                Text("Optional. Wrong PINs always make you wait longer each time, even after a restart. With this on, the 10th wrong PIN in a row also erases the vault, your private downloads and your search and play history.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(erase, { on -> if (on) eraseAsk = true else { uk.jj.swarm.secure.Keyring.guard.setErase(false); erase = false } })
+        }
+        ValueRow("Vault", "${uk.jj.swarm.secure.Vault.count(ctx)} files", "Files sealed inside Swarm Pro, encrypted with your PIN's key") { Ui.go.value = "vault" }
+    }
+    if (eraseAsk) ChoiceDialog("Erase after 10 wrong PINs?", "Cancel", "Turn on", { eraseAsk = false }, { eraseAsk = false; uk.jj.swarm.secure.Keyring.guard.setErase(true); erase = true }) {
+        Text("If someone gets the PIN wrong 10 times in a row, Swarm Pro erases the vault, your private downloads (with their torrents) and your search and play history, then turns the app lock off. Files in your gallery and torrents saved in public folders are not touched. Nothing erased can be got back.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
     }
     setPin?.let { turningOn ->
-        uk.jj.swarm.SetPinDialog({ p -> if (turningOn) { uk.jj.swarm.AppLock.turnOn(p); lock = true; Ui.say("App lock is on") } else { uk.jj.swarm.AppLock.setPin(p); Ui.say("PIN changed") }; setPin = null }, { setPin = null })
+        uk.jj.swarm.SetPinDialog({ p ->
+            setPin = null
+            working = if (turningOn) "Turning the lock on…" else "Changing the PIN…"
+            scope.launch {
+                val ok = withContext(Dispatchers.Default) { try { if (turningOn) uk.jj.swarm.AppLock.turnOn(p) else uk.jj.swarm.AppLock.changePin(p); true } catch (e: Exception) { false } }
+                working = null
+                if (!ok) Ui.say("That didn't work. Close other apps and try again.")
+                else if (turningOn) {
+                    lock = true; Ui.say("App lock is on")
+                    if (act != null && Prefs.lockBio && uk.jj.swarm.AppLock.strongBiometric(ctx)) uk.jj.swarm.AppLock.enrolBiometric(act) { bio = it }
+                } else Ui.say("PIN changed")
+            }
+        }, { setPin = null })
     }
+    working?.let { w -> AlertDialog(onDismissRequest = {}, title = { Text(w) }, text = { LinearProgressIndicator(Modifier.fillMaxWidth()) }, confirmButton = {}) }
+
+    ValueRow("History and settings", if (uk.jj.swarm.secure.DataKey.chipBacked) "Encrypted" else "Encrypted, not chip-sealed",
+        "Your torrent list, search and play history, saved searches, feeds, search sites and settings are stored encrypted with a key sealed by this phone's security chip, so a copy taken off the phone can't be read.") {}
 
     var disguise by remember { mutableStateOf(Prefs.disguise) }
     Row(Modifier.fillMaxWidth().clickable { disguise = !disguise; uk.jj.swarm.Disguise.apply(ctx, disguise) }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {

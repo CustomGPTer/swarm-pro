@@ -211,10 +211,12 @@ private fun ColumnScope.InfoTab(t: TItem, pieces: FloatArray, history: List<Int>
 @Composable
 private fun ColumnScope.FilesTab(hash: String, files: List<TFile>, refresh: () -> Unit) {
     val ctx = LocalContext.current
+    var fileJob by remember { mutableStateOf<uk.jj.swarm.ui.FileJob?>(null) }
+    var pick by remember { mutableStateOf<Pair<java.io.File, Int>?>(null) }   // Swarm Pro 1.2: a private file's options
     if (files.isEmpty()) { EmptyState("The file list appears once the torrent's", "details have been found."); return }
     val risky = files.any { Safety.refuseOpen(it.path) }
     if (risky) Banner("This torrent contains program files. Swarm Pro will not open them.", MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer)
-    Text("Tap a file to open it here. Press and hold to open it in another app. Untick a file to skip it.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
+    Text("Tap a file to open it here. Press and hold for more: private files can be copied out, moved out or sealed into the vault; others open in another app. Untick a file to skip it.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
     LazyColumn(Modifier.weight(1f)) {
         items(files, key = { it.index }) { f ->
             val wanted = f.priority != 0
@@ -222,7 +224,12 @@ private fun ColumnScope.FilesTab(hash: String, files: List<TFile>, refresh: () -
             val folder = f.path.substringBeforeLast('/', "")
             Row(Modifier.fillMaxWidth().combinedClickable(
                 onClick = { Engine.filePath(hash, f.index)?.let { Actions.open(ctx, it, hash, f.index) } },
-                onLongClick = { Engine.filePath(hash, f.index)?.let { file -> if (Safety.refuseOpen(file.name) && uk.jj.swarm.Prefs.safety) Ui.say("Swarm Pro won't open program files") else if (file.exists()) Actions.openExternal(ctx, file) else Ui.say("This file has not downloaded yet") } },
+                onLongClick = { Engine.filePath(hash, f.index)?.let { file -> when {
+                    !file.exists() -> Ui.say("This file has not downloaded yet")
+                    uk.jj.swarm.Store.isPrivate(ctx, file) -> if (f.done < f.size) Ui.say("This file has not finished downloading") else pick = file to f.index
+                    Safety.refuseOpen(file.name) && uk.jj.swarm.Prefs.safety -> Ui.say("Swarm Pro won't open program files")
+                    else -> Actions.openExternal(ctx, file)
+                } } },
             ).padding(start = 8.dp, end = 16.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(wanted, { Engine.setFilePriority(hash, f.index, it); refresh() })
                 Column(Modifier.weight(1f)) {
@@ -238,6 +245,25 @@ private fun ColumnScope.FilesTab(hash: String, files: List<TFile>, refresh: () -
             }
         }
     }
+    pick?.let { (file, idx) -> PrivateFileMenu(file, { k -> pick = null; fileJob = uk.jj.swarm.ui.FileJob(k, file, hash, idx) }, { pick = null }) }
+    fileJob?.let { j -> uk.jj.swarm.ui.RunFileJob(j) { fileJob = null; refresh() } }
+}
+
+@Composable
+private fun PrivateFileMenu(file: java.io.File, onPick: (uk.jj.swarm.ui.OutKind) -> Unit, onClose: () -> Unit) {
+    AlertDialog(onDismissRequest = onClose, title = { Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 17.sp) }, text = {
+        Column {
+            Text("This file is private: it opens only inside Swarm Pro.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = 8.dp))
+            @Composable fun opt(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, sub: String, k: uk.jj.swarm.ui.OutKind) =
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { onPick(k) }.padding(vertical = 10.dp, horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(icon, null, tint = MaterialTheme.colorScheme.primary)
+                    Column(Modifier.padding(start = 14.dp)) { Text(label, fontSize = 15.sp); Text(sub, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                }
+            opt(Icons.Filled.ContentCopy, "Copy out to Gallery", "A normal copy in your gallery. Swarm Pro keeps its own.", uk.jj.swarm.ui.OutKind.COPY)
+            opt(Icons.Filled.PhotoLibrary, "Move out to Gallery", "Into your gallery, out of Swarm Pro. It keeps seeding from there.", uk.jj.swarm.ui.OutKind.MOVE)
+            opt(Icons.Filled.EnhancedEncryption, "Seal into vault", "Encrypted, plain copy deleted. Stops seeding.", uk.jj.swarm.ui.OutKind.SEAL)
+        }
+    }, confirmButton = {}, dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } })
 }
 
 @Composable
