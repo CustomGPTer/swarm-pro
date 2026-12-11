@@ -210,14 +210,21 @@ class PlayerActivity : ComponentActivity() {
     private val ui = android.os.Handler(android.os.Looper.getMainLooper())
     private val statusTick = object : Runnable {
         override fun run() {
-            val p = player
-            val busy = p == null || p.playbackState == Player.STATE_BUFFERING || p.playbackState == Player.STATE_IDLE
+            val p = player; val v = vlc
+            val busy = if (v != null) v.buffering else (p == null || p.playbackState == Player.STATE_BUFFERING || p.playbackState == Player.STATE_IDLE)
             val t = if (!opened) (openNote ?: "Opening…") else if (busy && streaming) StreamStatus.text() else null
             status?.let { v -> v.text = t ?: ""; v.visibility = if (t == null) android.view.View.GONE else android.view.View.VISIBLE }
             ui.postDelayed(this, 500)
         }
     }
     private var player: ExoPlayer? = null
+    /** Swarm Pro 1.3: the built-in all-formats engine, used when the main player can't open or decode a file. */
+    private var vlc: AllFormatsPlayer? = null
+    private var switched = false
+    private var isPrivate = false
+    private var inVault: uk.jj.swarm.secure.Vault.Item? = null
+    private var inStream: StreamInfo? = null
+    private var inSubs: List<File> = emptyList()
     private var path = ""
     @Volatile private var playHash: String? = null
     @Volatile private var openNote: String? = null
@@ -291,6 +298,7 @@ class PlayerActivity : ComponentActivity() {
         // screenshots and the recent-apps preview, and closes as soon as Swarm Pro locks.
         val vaultItem = if (path.startsWith("vault:")) try { uk.jj.swarm.secure.Vault.list(this).firstOrNull { "vault:" + it.id == path } } catch (e: Exception) { null } ?: run { finish(); return } else null
         val private = vaultItem != null || (!isContent && uk.jj.swarm.Store.isPrivate(this, file))
+        isPrivate = private; inVault = vaultItem
         if (Prefs.lockOn) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         lockWatch = ui.let { h -> object : Runnable { override fun run() { if (uk.jj.swarm.AppLock.locked.value) finish() else h.postDelayed(this, 300) } } }.also { ui.post(it) }
         val mediaUri = if (isContent) Uri.parse(path) else Uri.fromFile(file)
@@ -325,13 +333,17 @@ class PlayerActivity : ComponentActivity() {
 
         p.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
-                if (isFinishing) return
-                val b = AlertDialog.Builder(this@PlayerActivity)
-                    .setTitle("Can't play this video")
-                    .setMessage((error.cause?.message ?: error.message ?: "Unknown error") + if (private) "\n\nPrivate files only open inside Swarm Pro. To try another player app, use Copy out first." else "\n\nYou can try another player app.")
-                if (!private) b.setPositiveButton("Open with…") { _, _ -> if (isContent) try { startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(mediaUri, "video/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) } catch (e: Exception) { } else uk.jj.swarm.Actions.openExternal(this@PlayerActivity, file); finish() }
-                b.setNegativeButton("Close") { _, _ -> finish() }
-                    .setOnCancelListener { finish() }.show()
+                if (isFinishing || player !== p) return
+                // Swarm Pro 1.3: a type or codec the main player can't handle goes to the built-in all-formats engine.
+                if (!switched && Formats.isFormatError(error.errorCode)) { switchToAllFormats(p.currentPosition.coerceAtLeast(0)); return }
+                cantPlay(error.cause?.message ?: error.message ?: "Unknown error")
+            }
+            override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+                // The picture or the sound is in a format the main player can't decode (it would play silently or
+                // with a black screen): let the all-formats engine play it instead.
+                if (switched || player !== p) return
+                val bad = listOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_AUDIO).any { tracks.containsType(it) && !tracks.isTypeSupported(it, true) }
+                if (bad) ui.post { if (!switched && player === p) switchToAllFormats(p.currentPosition.coerceAtLeast(0)) }
             }
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_ENDED) { Db.get(this@PlayerActivity).savePosition(path, 0, p.duration.coerceAtLeast(0)); finish() }
@@ -348,6 +360,7 @@ class PlayerActivity : ComponentActivity() {
                 val saved = try { Db.get(this).position(path) } catch (t: Throwable) { 0L }
                 ui.post {
                     if (isFinishing || isDestroyed || player !== p) return@post
+                    if (Formats.allFormatsFirst(vaultItem.name)) { opened = true; switchToAllFormats(saved); return@post }
                     p.setMediaSource(ProgressiveMediaSource.Factory(DataSource.Factory { VaultDataSource(applicationContext, vaultItem) })
                         .createMediaSource(MediaItem.Builder().setUri(Uri.parse("vault://" + vaultItem.id + "/" + Uri.encode(vaultItem.name))).build()))
                     if (saved > 5000) p.seekTo(saved)
@@ -368,12 +381,20 @@ class PlayerActivity : ComponentActivity() {
                 }
             } catch (t: Throwable) { }
             val saved = try { Db.get(this).position(path) } catch (t: Throwable) { 0L }
+            // The file's own name decides the engine; a video shared from another app is looked up by its display name.
+            val name = if (isContent) try {
+                contentResolver.query(mediaUri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            } catch (t: Throwable) { null } ?: "" else file.name
             ui.post {
                 if (isFinishing || isDestroyed || player !== p) return@post
+                inStream = stream; inSubs = subs.mapNotNull { it.uri.path?.let(::File) }
                 if (stream != null) {
                     streaming = true; Engine.streaming.incrementAndGet()
                     if (playHash == null) { playHash = stream.hash; Engine.playBegin(stream.hash) }
                     Toast.makeText(this, "Playing while it downloads. It may pause to wait for data.", Toast.LENGTH_LONG).show()
+                }
+                if (Formats.allFormatsFirst(name)) { opened = true; switchToAllFormats(saved); return@post }
+                if (stream != null) {
                     p.setMediaSource(ProgressiveMediaSource.Factory(DataSource.Factory { TorrentDataSource(stream) }).createMediaSource(MediaItem.fromUri(Uri.fromFile(file))))
                 } else {
                     val b = MediaItem.Builder().setUri(mediaUri)
@@ -388,10 +409,89 @@ class PlayerActivity : ComponentActivity() {
         }, "swarm-player-open").start()
     }
 
+    /** The "Can't play" message. Private files never leave Swarm Pro. */
+    private fun cantPlay(message: String) {
+        if (isFinishing) return
+        val isContent = path.startsWith("content://")
+        val b = AlertDialog.Builder(this)
+            .setTitle("Can't play this video")
+            .setMessage(message + if (isPrivate) "\n\nPrivate files only open inside Swarm Pro. To try another player app, use Copy out first." else "\n\nYou can try another player app.")
+        if (!isPrivate && inVault == null) b.setPositiveButton("Open with…") { _, _ -> if (isContent) try { startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(path), "video/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) } catch (e: Exception) { } else uk.jj.swarm.Actions.openExternal(this, File(path)); finish() }
+        b.setNegativeButton("Close") { _, _ -> finish() }
+            .setOnCancelListener { finish() }.show()
+    }
+
+    /**
+     * Swarm Pro 1.3: hands the video to the built-in all-formats engine, carrying on from [at]. A file still downloading
+     * or sealed in the vault is read through Swarm Pro's own private file handle (no copies, no network socket).
+     */
+    private fun switchToAllFormats(at: Long) {
+        if (switched || isFinishing || isDestroyed) return
+        switched = true
+        player?.let { it.release() }; player = null
+        val title = intent.getStringExtra("title") ?: File(path).name
+        val v = AllFormatsPlayer(this, title, Prefs.lockOn, object : AllFormatsPlayer.Callbacks {
+            override fun ended() { Db.get(this@PlayerActivity).savePosition(path, 0, vlc?.duration ?: 0); finish() }
+            override fun failed(message: String) { cantPlay(message) }
+        })
+        vlc = v
+        setContentView(v.root)
+        status?.let { st -> (st.parent as? android.view.ViewGroup)?.removeView(st); addStatus(st) }
+        val vault = inVault; val stream = inStream; val subs = inSubs
+        val app = applicationContext
+        // Swarm Pro 1.3 security: look at the start of the file first, off the screen's thread (a downloading file may
+        // have to wait for its first piece). A text file of links is refused: see Formats.isLinkList.
+        sniff = Thread({
+            var reader: SeqReader? = null
+            try {
+                val head = ByteArray(Formats.HEAD); var n = 0
+                when {
+                    vault != null -> { reader = SeqReader(vault.size) { VaultDataSource(app, vault) }; n = reader.read(0, head, head.size) }
+                    stream != null -> { reader = SeqReader(stream.size) { TorrentDataSource(stream) }; n = reader.read(0, head, head.size) }
+                    path.startsWith("content://") -> contentResolver.openInputStream(Uri.parse(path))?.use { s -> while (n < head.size) { val r = s.read(head, n, head.size - n); if (r < 0) break; n += r } }
+                    else -> java.io.RandomAccessFile(File(path), "r").use { f -> n = maxOf(0, f.read(head, 0, head.size)) }
+                }
+                val links = Formats.isLinkList(head, n)
+                val r = reader
+                ui.post {
+                    if (isFinishing || isDestroyed || vlc !== v) { r?.close(); return@post }
+                    if (links) { r?.close(); cantPlay("This file isn't a real video: it's a list of web links (a playlist). Swarm Pro doesn't open these, because following the links could show your real IP address to whoever made it."); return@post }
+                    try {
+                        v.start({ l, keep ->
+                            when {
+                                r != null -> AllFormatsPlayer.secureMedia(app, l, keep, r)
+                                path.startsWith("content://") -> AllFormatsPlayer.contentMedia(app, l, keep, Uri.parse(path))
+                                else -> AllFormatsPlayer.fileMedia(l, File(path), subs)
+                            }
+                        }, at)
+                        opened = true
+                    } catch (t: Throwable) {
+                        r?.close()
+                        try { v.release() } catch (e: Throwable) { }
+                        vlc = null
+                        cantPlay("Swarm Pro couldn't start its all-formats player on this phone.")
+                    }
+                }
+            } catch (t: Throwable) {
+                reader?.close()
+                ui.post { if (!isFinishing && !isDestroyed && vlc === v) cantPlay(if (t is java.io.InterruptedIOException) "Stopped." else (t.message ?: "This file couldn't be read.")) }
+            }
+        }, "swarm-allformats-open").also { it.start() }
+    }
+
+    @Volatile private var sniff: Thread? = null
+
+    private fun addStatus(st: android.widget.TextView) {
+        val d = resources.displayMetrics.density
+        addContentView(st, android.widget.FrameLayout.LayoutParams(android.widget.FrameLayout.LayoutParams.MATCH_PARENT, android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+            android.view.Gravity.CENTER).apply { topMargin = (86 * d).toInt(); leftMargin = (24 * d).toInt(); rightMargin = (24 * d).toInt() })
+    }
+
     private fun savePos() {
-        val p = player ?: return
         if (!opened) return
-        val pos = p.currentPosition; val dur = p.duration
+        val v = vlc; val p = player
+        if (v == null && p == null) return
+        val pos = v?.position ?: p!!.currentPosition; val dur = v?.duration ?: p!!.duration
         val at = path; val app = applicationContext
         // The database can be busy. Never make the screen wait for it.
         Thread {
@@ -401,19 +501,19 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (player?.isPlaying == true) try { enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()) } catch (e: Exception) { }
+        if (player?.isPlaying == true || vlc?.isPlaying == true) try { enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()) } catch (e: Exception) { }
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         (findViewById<android.view.View>(android.R.id.content) as? android.view.ViewGroup)?.getChildAt(0)?.let { v -> (v as? PlayerView)?.useController = !isInPictureInPictureMode }
+        vlc?.allowControls(!isInPictureInPictureMode)
     }
 
     override fun onStop() {
         super.onStop()
         savePos()
-        if (!Prefs.bgVideo && !isInPictureInPictureMode) player?.pause()
-        if (isInPictureInPictureMode.not() && isFinishing.not() && !Prefs.bgVideo) player?.pause()
+        if (!Prefs.bgVideo && !isInPictureInPictureMode) { player?.pause(); vlc?.pause() }
     }
 
     private var lockWatch: Runnable? = null
@@ -424,7 +524,9 @@ class PlayerActivity : ComponentActivity() {
         if (showing == path) showing = null
         if (streaming) { streaming = false; Engine.streaming.decrementAndGet(); StreamStatus.clear() }
         playHash?.let { Engine.playEnd(it) }; playHash = null
+        sniff?.interrupt(); sniff = null
         player?.release(); player = null
+        vlc?.release(); vlc = null
         if (musicWasPlaying && Prefs.resumeMusic) Music.resume()
         super.onDestroy()
     }

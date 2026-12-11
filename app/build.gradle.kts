@@ -13,13 +13,13 @@ val ks = Properties().apply {
 
 android {
     namespace = "uk.jj.swarm"
-    compileSdk = 35
+    compileSdk = 36
     defaultConfig {
         applicationId = "uk.jj.swarmpro"
         minSdk = 29
         targetSdk = 34
-        versionCode = 9
-        versionName = "1.2.3"
+        versionCode = 10
+        versionName = "1.3"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
     signingConfigs {
@@ -44,6 +44,9 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true; buildConfig = true }
+    // 1.3: the all-formats engine's online lookup scripts (artwork, web playlists) are left out: Swarm Pro plays
+    // files on the phone only and never looks anything up.
+    androidResources { ignoreAssetsPatterns += listOf("<dir>lua") }
     packaging {
         jniLibs { useLegacyPackaging = true }
         resources { excludes += setOf("META-INF/*.kotlin_module", "META-INF/DEPENDENCIES", "META-INF/LICENSE*", "META-INF/NOTICE*") }
@@ -94,6 +97,8 @@ dependencies {
     implementation("androidx.media3:media3-ui:1.8.0")
     implementation("androidx.media3:media3-session:1.8.0")
     implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.8.0+1")
+    // 1.3: the built-in engine for every other video type (LGPL 2.1+). Runs inside Swarm Pro; no other app is used.
+    implementation("org.videolan.android:libvlc-all:3.7.8")
     implementation("org.libtorrent4j:libtorrent4j:2.1.0-39")
     implementation("org.libtorrent4j:libtorrent4j-android-arm64:2.1.0-39")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

@@ -39,6 +39,7 @@ object WebFetcher {
                 w.settings.javaScriptEnabled = true
                 w.settings.domStorageEnabled = true
                 w.settings.blockNetworkImage = true
+                w.settings.allowFileAccess = false; w.settings.allowContentAccess = false   // 1.3: pages can't read files on the phone
                 // Swarm Pro 1.2.2: nothing from these pages (search words are in their addresses) is kept on the phone.
                 w.settings.cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
                 lateinit var grab: Runnable

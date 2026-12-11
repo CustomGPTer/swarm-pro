@@ -1,6 +1,5 @@
+<!-- Swarm Pro 1.3 security: only public downloads (shared storage) can ever be handed to another app. Swarm Pro's own
+     folders (private downloads, the vault, history and settings) are not reachable through this at all. -->
 <paths>
     <external-path name="ext" path="."/>
-    <external-files-path name="extfiles" path="."/>
-    <files-path name="files" path="."/>
-    <cache-path name="cache" path="."/>
 </paths>

@@ -81,19 +81,31 @@ object Notify {
 
     fun cancelProgress(ctx: Context) { try { ctx.getSystemService(NotificationManager::class.java).cancel(ID_PROGRESS) } catch (e: Exception) { } }
 
+    /**
+     * Swarm Pro 1.3 security: with the app lock on, notifications never show what you downloaded or searched for
+     * (on the lock screen or in the notification shade), only that something happened.
+     */
+    private fun hide(text: String) = if (uk.jj.swarm.Prefs.lockOn) "Open Swarm Pro to see it." else text
+
     fun completed(ctx: Context, name: String, hash: String) {
         try {
+            val shown = hide(name)
             val n = NotificationCompat.Builder(ctx, CH_DONE).setSmallIcon(R.drawable.ic_stat)
-                .setContentTitle("Download complete").setContentText(name).setStyle(NotificationCompat.BigTextStyle().bigText(name))
+                .setVisibility(if (uk.jj.swarm.Prefs.lockOn) NotificationCompat.VISIBILITY_SECRET else NotificationCompat.VISIBILITY_PRIVATE)
+                .setContentTitle("Download complete").setContentText(shown).setStyle(NotificationCompat.BigTextStyle().bigText(shown))
                 .setAutoCancel(true).setContentIntent(open(ctx, hash)).build()
             ctx.getSystemService(NotificationManager::class.java).notify(hash.hashCode(), n)
         } catch (e: Exception) { }
     }
 
-    fun alert(ctx: Context, id: Int, title: String, text: String, channel: String = CH_ALERTS) {
+    /** [private]: the title and text name downloads or searches, so they are hidden while the app lock is on. */
+    fun alert(ctx: Context, id: Int, title: String, text: String, channel: String = CH_ALERTS, private: Boolean = false) {
         try {
+            val t = if (private && uk.jj.swarm.Prefs.lockOn) "New downloads in Swarm Pro" else title
+            val x = if (private) hide(text) else text
             val n = NotificationCompat.Builder(ctx, channel).setSmallIcon(R.drawable.ic_stat)
-                .setContentTitle(title).setContentText(text).setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setVisibility(if (private && uk.jj.swarm.Prefs.lockOn) NotificationCompat.VISIBILITY_SECRET else NotificationCompat.VISIBILITY_PRIVATE)
+                .setContentTitle(t).setContentText(x).setStyle(NotificationCompat.BigTextStyle().bigText(x))
                 .setAutoCancel(true).setContentIntent(open(ctx)).build()
             ctx.getSystemService(NotificationManager::class.java).notify(id, n)
         } catch (e: Exception) { }

@@ -387,6 +387,7 @@ object Help {
             p("Open it from the menu. Sealed files are encrypted with a key that only your app lock PIN, password or fingerprint opens, tied to this phone's security chip, so a copy taken off the phone is useless. Videos, music and pictures open inside Swarm Pro; nothing plain is written while they play. Use ⋮ on a file to copy it out, move it out or delete it. The app lock can't be turned off while the vault has files in it."),
             points(
                 "Video player" to "Tap the screen for the controls. It remembers where you stopped.",
+                "Every video type" to "Swarm Pro has two players built in. Common types (MP4, MKV, WebM, MOV, AVI, TS and more) open in the main one. Anything it can't play, such as WMV, RMVB, VOB, MPEG, M2TS, DivX or an unusual sound or picture format, switches by itself to the all-formats player, carrying on from the same place. Both run inside Swarm Pro: no other app is used, private and vault files never leave the app, and the all-formats player has its own buttons for sound track, subtitles, speed and picture size.",
                 "Music player" to "Keeps playing when you leave Swarm Pro or turn the screen off, with controls in the notification.",
                 "Open in another app" to "On a torrent's Files tab, press and hold a file.",
             ),

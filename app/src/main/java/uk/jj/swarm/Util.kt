@@ -87,7 +87,11 @@ object Magnet {
 }
 
 object Kind {
-    val VIDEO = setOf("mkv", "mp4", "avi", "mov", "wmv", "m4v", "webm", "ts", "mpg", "mpeg", "flv", "m2ts", "3gp", "vob", "rmvb")
+    // 1.3: every video type the built-in players can open (see play/AllFormats.kt).
+    val VIDEO = setOf("mkv", "mp4", "avi", "mov", "wmv", "m4v", "webm", "ts", "mpg", "mpeg", "flv", "m2ts", "3gp", "vob", "rmvb",
+        "mk3d", "ogv", "ogm", "asf", "wtv", "dvr-ms", "rm", "rv", "mpe", "m1v", "m2v", "mpv", "mp2v", "m2p", "evo", "vro", "tod",
+        "mts", "m2t", "trp", "divx", "xvid", "dv", "dif", "mxf", "gxf", "nsv", "amv", "bik", "smk", "nut", "y4m", "ivf", "roq",
+        "f4v", "3g2", "3gpp", "qt", "264", "h264", "265", "h265", "hevc", "avs", "vc1")
     val AUDIO = setOf("mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "wma", "m4b", "alac", "ape", "dsf", "aiff")
     val BOOK = setOf("epub", "mobi", "azw3", "azw", "pdf", "cbz", "cbr", "djvu", "fb2", "lit", "doc", "docx", "txt", "rtf")
     val IMAGE = setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "raw", "cr2", "nef", "arw", "dng", "psd", "svg")

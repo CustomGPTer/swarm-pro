@@ -81,6 +81,29 @@ object Ui {
     @Volatile var messageOpens: String? = null        // torrent the current message's View button opens
     /** A message with a View button that opens that torrent. */
     fun say(s: String, opens: String?) { messageOpens = opens; message.value = s }
+
+    /**
+     * Swarm Pro 1.3 security: a torrent sent by another app or a web page waits here until you say Add, so nothing
+     * can start a download behind your back (or while Swarm Pro is locked).
+     */
+    data class Incoming(val text: String?, val uri: android.net.Uri?, val label: String) {
+        fun describe(): String {
+            val t = text?.trim()
+            val what = when {
+                uri != null -> "A .torrent file" + (uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }?.let { ": $it" } ?: "")
+                t == null -> ""
+                t.contains("magnet:", true) -> {
+                    val m = Regex("magnet:\\?[^\\s\"'<>]+", RegexOption.IGNORE_CASE).find(t)?.value ?: t
+                    val dn = Regex("[?&]dn=([^&]+)").find(m)?.groupValues?.get(1)?.let { try { java.net.URLDecoder.decode(it, "UTF-8") } catch (e: Exception) { it } }
+                    dn ?: ("Magnet link " + (Magnet.hash(m) ?: m.take(80)))
+                }
+                t.startsWith("http", true) -> try { val u = android.net.Uri.parse(t); "A .torrent file from " + (u.host ?: t.take(80)) } catch (e: Exception) { t.take(120) }
+                else -> t.take(200)
+            }
+            return what.take(300)
+        }
+    }
+    val incoming = MutableStateFlow<Incoming?>(null)
 }
 
 object Actions {
@@ -109,9 +132,16 @@ object Actions {
     }
 
     suspend fun addUri(ctx: Context, uri: Uri): String = withContext(Dispatchers.IO) {
+        // Swarm Pro 1.3 security: never read Swarm Pro's own private files because another app named them.
+        if (uri.scheme == "file") {
+            val p = try { File(uri.path ?: "").canonicalPath } catch (e: Exception) { "" }
+            val own = listOfNotNull(ctx.applicationInfo.dataDir, ctx.filesDir.parentFile?.canonicalPath, ctx.getExternalFilesDir(null)?.parentFile?.canonicalPath)
+            if (p.isEmpty() || own.any { p.startsWith(it) }) return@withContext "Could not read that file"
+        }
         Engine.start(ctx); waitReady()
         try {
-            val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@withContext "Could not read that file"
+            // A real .torrent file is small: anything over 20 MB is refused rather than filling the phone's memory.
+            val bytes = ctx.contentResolver.openInputStream(uri)?.use { uk.jj.swarm.search.Http.readUpTo(it, uk.jj.swarm.search.Http.MAX_TORRENT) } ?: return@withContext "Could not read that file"
             if (Engine.addTorrentBytes(bytes, "File") != null) Engine.addedNote() else "That is not a valid .torrent file"
         } catch (e: Exception) { "Could not read that file" }
     }
@@ -325,7 +355,7 @@ class WatchWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
                 val hits = fromSources + fromDht
                 val seen = w.seen.split('\n').filter { it.isNotBlank() }.toMutableSet()
                 val fresh = hits.filter { it.key !in seen && (it.source != "DHT" || it.published > w.lastCheck) }
-                if (w.lastCheck > 0 && fresh.isNotEmpty()) Notify.alert(ctx, 5000 + w.id.toInt(), "${fresh.size} new for \"${w.query}\"", fresh.take(5).joinToString("\n") { it.title })
+                if (w.lastCheck > 0 && fresh.isNotEmpty()) Notify.alert(ctx, 5000 + w.id.toInt(), "${fresh.size} new for \"${w.query}\"", fresh.take(5).joinToString("\n") { it.title }, private = true)
                 seen.addAll(hits.map { it.key })
                 db.updateWatch(w.id, seen.toList().takeLast(800).joinToString("\n"))
             }
@@ -337,8 +367,8 @@ class WatchWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
                     if (f.auto) {
                         var n = 0
                         for (it in fresh.take(10)) if (Actions.addAny(ctx, it.link, f.name).startsWith("Added")) n++
-                        if (n > 0) Notify.alert(ctx, 6000 + f.id.toInt(), "${f.name}: $n new download${if (n == 1) "" else "s"} started", fresh.take(5).joinToString("\n") { it.title })
-                    } else Notify.alert(ctx, 6000 + f.id.toInt(), "${f.name}: ${fresh.size} new", fresh.take(5).joinToString("\n") { it.title })
+                        if (n > 0) Notify.alert(ctx, 6000 + f.id.toInt(), "${f.name}: $n new download${if (n == 1) "" else "s"} started", fresh.take(5).joinToString("\n") { it.title }, private = true)
+                    } else Notify.alert(ctx, 6000 + f.id.toInt(), "${f.name}: ${fresh.size} new", fresh.take(5).joinToString("\n") { it.title }, private = true)
                 }
                 for (it in items) db.rssMark(f.id.toString() + "|" + it.link)
                 db.touchFeed(f.id)
