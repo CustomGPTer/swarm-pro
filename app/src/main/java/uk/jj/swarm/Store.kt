@@ -9,19 +9,26 @@ import java.io.File
 /**
  * Where downloads live, and how they move between Swarm's private storage and the phone's gallery.
  *
- * Private: inside Swarm's own folder on the phone (Android/data/uk.jj.swarm/files/Downloads). The gallery,
- * music apps and other apps can't see it. Android deletes it if Swarm is uninstalled.
+ * Private: inside Swarm Pro's own storage. Since 1.2 that is its internal storage, which the gallery, other apps and a
+ * computer plugged in by USB can't see. 1.1.3 and earlier used Android/data/uk.jj.swarmpro/files/Downloads, which
+ * the gallery and other apps can't see either, but a computer over USB can; files there still count as private, and
+ * Settings can move them inside. Android deletes both if Swarm Pro is uninstalled.
  * Gallery: Movies/Swarm, Music/Swarm or Pictures/Swarm, where the phone's own apps show it.
  * Older downloads kept in Download/Swarm count as in the gallery too.
  */
 object Store {
     fun privateRoot(c: Context): File {
-        val f = File(c.getExternalFilesDir(null) ?: c.filesDir, "Downloads")
+        val f = File(c.filesDir, "Downloads")
         f.mkdirs()
         // Belt and braces: the media scanner already ignores app folders, and this marks it as not for galleries.
         try { File(f, ".nomedia").let { if (!it.exists()) it.createNewFile() } } catch (_: Exception) { }
         return f
     }
+
+    /** Where 1.1.3 and earlier kept private downloads (still private, but visible to a computer over USB). */
+    fun oldPrivateRoot(c: Context): File? = c.getExternalFilesDir(null)?.let { File(it, "Downloads") }
+
+    fun privateRoots(c: Context): List<File> = listOfNotNull(privateRoot(c), oldPrivateRoot(c)?.takeIf { it.isDirectory })
 
     fun isPrivate(c: Context, f: File): Boolean {
         val p = f.absolutePath
@@ -40,8 +47,8 @@ object Store {
     }), "Swarm Pro")
 
     /** The folders Swarm puts things in, public and private, for listing and for tidying up empty folders. */
-    fun roots(c: Context): List<File> = listOf(privateRoot(c), File(Prefs.defaultBase), File(Prefs.baseDir),
-        File(pub(Environment.DIRECTORY_MOVIES), "Swarm Pro"), File(pub(Environment.DIRECTORY_MUSIC), "Swarm Pro"), File(pub(Environment.DIRECTORY_PICTURES), "Swarm Pro")).distinctBy { it.absolutePath }
+    fun roots(c: Context): List<File> = (privateRoots(c) + listOf(File(Prefs.defaultBase), File(Prefs.baseDir),
+        File(pub(Environment.DIRECTORY_MOVIES), "Swarm Pro"), File(pub(Environment.DIRECTORY_MUSIC), "Swarm Pro"), File(pub(Environment.DIRECTORY_PICTURES), "Swarm Pro"))).distinctBy { it.absolutePath }
 
     /** A name that isn't taken in [dir]: "Film.mkv", then "Film (2).mkv" and so on. */
     fun freeName(dir: File, name: String): File {
@@ -71,7 +78,7 @@ object Store {
     fun pruneEmpty(c: Context, start: File?) {
         // Stops at Swarm's private folder and the phone's own Movies, Music, Pictures and Download folders; an empty
         // Swarm folder inside those goes too, so nothing is left to show Swarm was used.
-        val stops = setOf(privateRoot(c).absolutePath) + setOf(pub(Environment.DIRECTORY_MOVIES).absolutePath, pub(Environment.DIRECTORY_MUSIC).absolutePath,
+        val stops = privateRoots(c).map { it.absolutePath }.toSet() + setOf(pub(Environment.DIRECTORY_MOVIES).absolutePath, pub(Environment.DIRECTORY_MUSIC).absolutePath,
             pub(Environment.DIRECTORY_PICTURES).absolutePath, pub(Environment.DIRECTORY_DOWNLOADS).absolutePath)
         var d = start
         while (d != null && d.isDirectory && d.absolutePath !in stops) {

@@ -122,6 +122,50 @@ class TorrentDataSource(private val info: StreamInfo) : BaseDataSource(true) {
     }
 }
 
+/**
+ * Swarm Pro 1.2: plays a file sealed in the vault, decrypting a block at a time as the player reads. Nothing plain is
+ * written anywhere. If Swarm Pro locks, reading stops at once.
+ */
+@UnstableApi
+class VaultDataSource(private val ctx: Context, private val item: uk.jj.swarm.secure.Vault.Item) : BaseDataSource(false) {
+    private var reader: uk.jj.swarm.secure.Vault.Reader? = null
+    private var uri: Uri? = null
+    private var pos = 0L
+    private var remaining = 0L
+    private var opened = false
+
+    override fun open(dataSpec: DataSpec): Long {
+        transferInitializing(dataSpec)
+        uri = dataSpec.uri
+        pos = dataSpec.position
+        if (pos > item.size) throw IOException("Position past end of file")
+        remaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) minOf(dataSpec.length, item.size - pos) else item.size - pos
+        reader = uk.jj.swarm.secure.Vault.reader(ctx, item)
+        opened = true
+        transferStarted(dataSpec)
+        return remaining
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        if (remaining <= 0L) return C.RESULT_END_OF_INPUT
+        val r = reader ?: throw IOException("closed")
+        val n = r.read(pos, buffer, offset, minOf(length.toLong(), remaining).toInt())
+        if (n <= 0) return C.RESULT_END_OF_INPUT
+        pos += n; remaining -= n
+        bytesTransferred(n)
+        return n
+    }
+
+    override fun getUri(): Uri? = uri
+
+    override fun close() {
+        uri = null
+        reader?.close(); reader = null
+        if (opened) { opened = false; transferEnded() }
+    }
+}
+
 /** What the player is waiting for, so the screen can say so and not just spin. */
 object StreamStatus {
     @Volatile private var info: StreamInfo? = null
@@ -206,6 +250,12 @@ class PlayerActivity : ComponentActivity() {
         @Volatile private var pending: String? = null     // asked to open, not on screen yet
         @Volatile private var showing: String? = null     // on screen now
 
+        /** Swarm Pro 1.2: plays a file sealed in the vault. */
+        fun startVault(ctx: Context, item: uk.jj.swarm.secure.Vault.Item) {
+            ctx.startActivity(Intent(ctx, PlayerActivity::class.java).putExtra("path", "vault:" + item.id).putExtra("title", item.name)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP).apply { if (ctx !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
+        }
+
         fun start(ctx: Context, file: File, title: String, hash: String? = null, index: Int = -1) {
             // A second tap while the player is opening, or already showing the same file, must not open another one.
             val now = android.os.SystemClock.elapsedRealtime()
@@ -237,6 +287,12 @@ class PlayerActivity : ComponentActivity() {
         val index = intent.getIntExtra("index", -1)
         val file = File(path)
         val isContent = path.startsWith("content://")
+        // Swarm Pro 1.2: a sealed file plays straight from the vault. With the app lock on, the player is kept out of
+        // screenshots and the recent-apps preview, and closes as soon as Swarm Pro locks.
+        val vaultItem = if (path.startsWith("vault:")) try { uk.jj.swarm.secure.Vault.list(this).firstOrNull { "vault:" + it.id == path } } catch (e: Exception) { null } ?: run { finish(); return } else null
+        val private = vaultItem != null || (!isContent && uk.jj.swarm.Store.isPrivate(this, file))
+        if (Prefs.lockOn) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        lockWatch = ui.let { h -> object : Runnable { override fun run() { if (uk.jj.swarm.AppLock.locked.value) finish() else h.postDelayed(this, 300) } } }.also { ui.post(it) }
         val mediaUri = if (isContent) Uri.parse(path) else Uri.fromFile(file)
 
         musicWasPlaying = Music.isPlaying()
@@ -270,11 +326,11 @@ class PlayerActivity : ComponentActivity() {
         p.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
                 if (isFinishing) return
-                AlertDialog.Builder(this@PlayerActivity)
+                val b = AlertDialog.Builder(this@PlayerActivity)
                     .setTitle("Can't play this video")
-                    .setMessage((error.cause?.message ?: error.message ?: "Unknown error") + "\n\nYou can try another player app.")
-                    .setPositiveButton("Open with…") { _, _ -> if (isContent) try { startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(mediaUri, "video/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) } catch (e: Exception) { } else uk.jj.swarm.Actions.openExternal(this@PlayerActivity, file); finish() }
-                    .setNegativeButton("Close") { _, _ -> finish() }
+                    .setMessage((error.cause?.message ?: error.message ?: "Unknown error") + if (private) "\n\nPrivate files only open inside Swarm Pro. To try another player app, use Copy out first." else "\n\nYou can try another player app.")
+                if (!private) b.setPositiveButton("Open with…") { _, _ -> if (isContent) try { startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(mediaUri, "video/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) } catch (e: Exception) { } else uk.jj.swarm.Actions.openExternal(this@PlayerActivity, file); finish() }
+                b.setNegativeButton("Close") { _, _ -> finish() }
                     .setOnCancelListener { finish() }.show()
             }
             override fun onPlaybackStateChanged(state: Int) {
@@ -288,6 +344,17 @@ class PlayerActivity : ComponentActivity() {
             // A video opened from the Video tab or another app may still be downloading. If it belongs to one of
             // Swarm's torrents, read it through the torrent so it plays now rather than once it has finished.
             var h = hash; var ix = index
+            if (vaultItem != null) {
+                val saved = try { Db.get(this).position(path) } catch (t: Throwable) { 0L }
+                ui.post {
+                    if (isFinishing || isDestroyed || player !== p) return@post
+                    p.setMediaSource(ProgressiveMediaSource.Factory(DataSource.Factory { VaultDataSource(applicationContext, vaultItem) })
+                        .createMediaSource(MediaItem.Builder().setUri(Uri.parse("vault://" + vaultItem.id + "/" + Uri.encode(vaultItem.name))).build()))
+                    if (saved > 5000) p.seekTo(saved)
+                    p.prepare(); p.playWhenReady = true; opened = true
+                }
+                return@Thread
+            }
             if (!isContent && (h == null || ix < 0)) try { Engine.locate(file)?.let { h = it.first; ix = it.second } } catch (t: Throwable) { }
             val stream = try { if (!isContent && h != null && ix >= 0 && !Engine.fileComplete(h!!, ix)) waitStream(h!!, ix) else null } catch (t: Throwable) { null }
             val subs = ArrayList<MediaItem.SubtitleConfiguration>()
@@ -348,6 +415,8 @@ class PlayerActivity : ComponentActivity() {
         if (!Prefs.bgVideo && !isInPictureInPictureMode) player?.pause()
         if (isInPictureInPictureMode.not() && isFinishing.not() && !Prefs.bgVideo) player?.pause()
     }
+
+    private var lockWatch: Runnable? = null
 
     override fun onDestroy() {
         savePos()

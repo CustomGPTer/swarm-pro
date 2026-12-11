@@ -151,6 +151,7 @@ fun VideoScreen(openMenu: () -> Unit) {
     var busy by remember { mutableStateOf<String?>(null) }
     var deleting by remember { mutableStateOf<SwVideo?>(null) }
     var casting by remember { mutableStateOf<Pair<String, String>?>(null) }   // Swarm Pro: the video being sent to a TV
+    var fileJob by remember { mutableStateOf<FileJob?>(null) }                  // Swarm Pro 1.2: copy out, move out or seal
     val torrents by uk.jj.swarm.engine.Engine.torrents.collectAsState()
     val done = torrents.count { it.completed }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) PlayerActivity.startUri(ctx, uri) }
@@ -180,8 +181,8 @@ fun VideoScreen(openMenu: () -> Unit) {
     }, header = if (filtering) ({ SearchHeader(filter, { filter = it }, "Filter your videos", { filtering = false; filter = "" }, {}) }) else null) {
         SubTabs(listOf("In Swarm Pro (${priv.size})", "In Gallery (${gal.size})"), tab) { tab = it }
         when {
-            loaded && shown.isEmpty() && shownDl.isEmpty() -> if (tab == 0) EmptyState("No videos kept in Swarm Pro yet.", "Video downloads are kept here, private, out of your gallery. Use ⋮ on a video to add it to your gallery.")
-                else EmptyState("No Swarm Pro videos in your gallery.", "Use ⋮ on a video in Swarm Pro, then Add to Gallery.")
+            loaded && shown.isEmpty() && shownDl.isEmpty() -> if (tab == 0) EmptyState("No videos kept in Swarm Pro yet.", "Video downloads are kept here, private, out of your gallery. Use ⋮ on a video to copy it out, move it out or seal it into the vault.")
+                else EmptyState("No Swarm Pro videos in your gallery.", "Use ⋮ on a video in Swarm Pro, then Copy out or Move out.")
             else -> LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(top = 6.dp, bottom = 16.dp)) {
                 if (shownDl.isNotEmpty()) item(key = "dl-head") {
                     Text("Downloading now", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(start = 22.dp, top = 8.dp, bottom = 4.dp))
@@ -221,16 +222,17 @@ fun VideoScreen(openMenu: () -> Unit) {
                             IconButton(onClick = { menu = true }, enabled = busy == null) { Icon(Icons.Filled.MoreVert, "Options for this video") }
                             DropdownMenu(menu, { menu = false }) {
                                 DropdownMenuItem({ Text("Play") }, { menu = false; PlayerActivity.start(ctx, File(v.path), v.name) }, leadingIcon = { Icon(Icons.Filled.PlayArrow, null) })
-                                if (v.private) DropdownMenuItem({ Text("Add to Gallery") }, {
-                                    menu = false
-                                    act(v, "Added to your gallery, in Movies/Swarm Pro") { if (v.hash != null) uk.jj.swarm.engine.Engine.toGallery(v.hash, v.index) else File(v.path).let { f -> uk.jj.swarm.Store.freeName(uk.jj.swarm.Store.galleryDir(f.name).apply { mkdirs() }, f.name).takeIf { uk.jj.swarm.Store.moveLoose(ctx, f, it) }?.also { uk.jj.swarm.Store.scan(ctx, listOf(it.absolutePath)) } } }
-                                }, leadingIcon = { Icon(Icons.Filled.PhotoLibrary, null) })
+                                if (v.private) {
+                                    DropdownMenuItem({ Text("Copy out to Gallery") }, { menu = false; fileJob = FileJob(OutKind.COPY, File(v.path), v.hash, v.index) }, leadingIcon = { Icon(Icons.Filled.ContentCopy, null) })
+                                    DropdownMenuItem({ Text("Move out to Gallery") }, { menu = false; fileJob = FileJob(OutKind.MOVE, File(v.path), v.hash, v.index) }, leadingIcon = { Icon(Icons.Filled.PhotoLibrary, null) })
+                                    DropdownMenuItem({ Text("Seal into vault") }, { menu = false; fileJob = FileJob(OutKind.SEAL, File(v.path), v.hash, v.index) }, leadingIcon = { Icon(Icons.Filled.EnhancedEncryption, null) })
+                                }
                                 else DropdownMenuItem({ Text("Make private") }, {
                                     menu = false
                                     act(v, "Taken out of your gallery and kept privately in Swarm Pro") { if (v.hash != null) uk.jj.swarm.engine.Engine.toPrivate(v.hash, v.index) else File(v.path).let { f -> uk.jj.swarm.Store.freeName(uk.jj.swarm.Store.privateRoot(ctx), f.name).takeIf { uk.jj.swarm.Store.moveLoose(ctx, f, it) }?.also { uk.jj.swarm.Store.unindex(ctx, listOf(f.absolutePath)) } } }
                                 }, leadingIcon = { Icon(Icons.Filled.Lock, null) })
                                 DropdownMenuItem({ Text("Cast to TV") }, { menu = false; casting = v.path to v.name }, leadingIcon = { Icon(Icons.Filled.Cast, null) })
-                                DropdownMenuItem({ Text("Share") }, { menu = false; uk.jj.swarm.Actions.shareFile(ctx, File(v.path)) }, leadingIcon = { Icon(Icons.Filled.Share, null) })
+                                if (!v.private) DropdownMenuItem({ Text("Share") }, { menu = false; uk.jj.swarm.Actions.shareFile(ctx, File(v.path)) }, leadingIcon = { Icon(Icons.Filled.Share, null) })
                                 DropdownMenuItem({ Text("Delete") }, { menu = false; deleting = v }, leadingIcon = { Icon(Icons.Filled.Delete, null) })
                             }
                         }
@@ -240,6 +242,7 @@ fun VideoScreen(openMenu: () -> Unit) {
         }
     }
     casting?.let { (path, name) -> uk.jj.swarm.CastPicker(File(path), name) { casting = null } }
+    fileJob?.let { j -> RunFileJob(j) { fileJob = null; thumbs.remove(j.file.absolutePath); reload++ } }
     deleting?.let { v ->
         val whole = v.hash != null && uk.jj.swarm.engine.Engine.files(v.hash).count { it.priority > 0 } <= 1
         ChoiceDialog("Delete this video?", "Cancel", "Delete", { deleting = null }, {

@@ -83,13 +83,18 @@ class ProTest {
     }
 
     @Test fun appLockPin() {
-        Prefs.init(ctx)
+        Prefs.init(ctx); AppLock.init(ctx)
+        uk.jj.swarm.secure.Keyring.testKdf = listOf(uk.jj.swarm.secure.Argon2.Params(256, 1, 1))
         AppLock.turnOn("4821")
         assertTrue(Prefs.lockOn)
-        assertTrue(AppLock.check("4821")); assertFalse(AppLock.check("4822")); assertFalse(AppLock.check(""))
-        assertFalse("only a salted hash is kept", Prefs.all().values.any { it == "4821" })
-        AppLock.setPin("99887766"); assertTrue(AppLock.check("99887766")); assertFalse(AppLock.check("4821"))
-        AppLock.turnOff(); assertFalse(Prefs.lockOn); assertFalse(AppLock.check("99887766"))
+        AppLock.lock(); assertTrue(AppLock.locked.value)
+        assertTrue(AppLock.tryPin("4822") is uk.jj.swarm.secure.Keyring.Result.Wrong); assertTrue(AppLock.locked.value)
+        assertTrue(AppLock.tryPin("4821") is uk.jj.swarm.secure.Keyring.Result.Ok); assertFalse(AppLock.locked.value)
+        assertFalse("the PIN is never kept", Prefs.all().values.any { it.toString().contains("4821") })
+        AppLock.changePin("99887766"); AppLock.lock()
+        assertTrue(AppLock.tryPin("4821") is uk.jj.swarm.secure.Keyring.Result.Wrong)
+        assertTrue(AppLock.tryPin("99887766") is uk.jj.swarm.secure.Keyring.Result.Ok)
+        assertTrue(AppLock.turnOff()); assertFalse(Prefs.lockOn); assertFalse(uk.jj.swarm.secure.Keyring.configured)
     }
 
     @Test fun secondSpeedLimits() {
@@ -106,8 +111,7 @@ class ProTest {
 
     @Test fun historyAndStats() {
         Prefs.init(ctx)
-        val dir = java.io.File(ctx.filesDir, "hist-test").apply { deleteRecursively(); mkdirs() }
-        Engine.History.init(dir)
+        Engine.History.init(Db.get(ctx))
         val h = "0123456789abcdef0123456789abcdef01234567"
         assertNull(Engine.History.get(h))
         Engine.History.add(h, "Big Buck Bunny")
@@ -142,15 +146,16 @@ class ProTest {
     }
 
     @Test fun historySurvivesRestart() {
-        val dir = java.io.File(ctx.filesDir, "hist-file").apply { deleteRecursively(); mkdirs() }
-        java.io.File(dir, "downloaded.txt").writeText("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\t1700000000000\tSintel (2010) 4K\n")
-        // a fresh History reading the same file, as after Swarm Pro is reopened
-        val cls = Class.forName("uk.jj.swarm.engine.Engine\$History")
-        val h = cls.getDeclaredField("INSTANCE").get(null)
-        cls.getDeclaredField("file").apply { isAccessible = true }.set(h, null)
-        Engine.History.init(dir)
+        // 1.2 keeps this list in the encrypted store.
+        val db = Db.get(ctx)
+        Engine.History.init(db)
+        Engine.History.add("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "Sintel (2010) 4K")
         assertEquals("Sintel (2010) 4K", Engine.History.get("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")!!.first)
-        assertEquals(1700000000000L, Engine.History.get("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")!!.second)
+        db.store.flush()
+        // a fresh store reading the same encrypted file, as after Swarm Pro is reopened
+        val again = uk.jj.swarm.secure.PrivateStore(ctx, db.store.file)
+        assertEquals("Sintel (2010) 4K", again.downloaded["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]!!.first)
+        assertFalse("not kept in plain", String(db.store.file.readBytes(), Charsets.ISO_8859_1).contains("Sintel"))
     }
 
     @Test fun vpnBlockingRules() {

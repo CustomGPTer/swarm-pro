@@ -56,6 +56,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         Prefs.init(this)
+        AppLock.init(this)
         Engine.start(this)
         // Swarm Pro: check the search sources when the app opens (at most once a day).
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch { try { uk.jj.swarm.search.SourceHealth.checkAll(applicationContext, force = false) } catch (e: Exception) { } }
@@ -143,7 +144,9 @@ fun Root() {
             composable("stats") { uk.jj.swarm.ui.StatsScreen(nav) }
             composable("browser") { BrowserScreen(nav) }
             composable("help") { uk.jj.swarm.ui.HelpScreen(nav) }
+            composable("vault") { uk.jj.swarm.ui.VaultScreen(nav) }
         }
+        uk.jj.swarm.ui.ImageViewerHost()
         SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 86.dp))
     }
     if (!onboarded) Onboarding { Prefs.setB("onboarded", true); onboarded = true }
@@ -186,6 +189,7 @@ fun Home(nav: NavHostController) {
                     icon = { Icon(icon, null) }, label = { Text(label) }, selected = false,
                     onClick = { scope.launch { drawer.close() }; nav.navigate(route) }, modifier = Modifier.padding(horizontal = 12.dp))
                 item(Icons.Filled.Settings, "Settings", "settings")
+                item(Icons.Filled.EnhancedEncryption, "Vault", "vault")
                 item(Icons.Filled.Dns, "Search sources", "sources")
                 item(Icons.Filled.RssFeed, "RSS feeds", "rss")
                 item(Icons.Filled.NotificationsActive, "Watchlist", "watch")

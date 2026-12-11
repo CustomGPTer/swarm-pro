@@ -60,6 +60,11 @@
                 <category android:name="android.intent.category.DEFAULT"/>
                 <data android:mimeType="text/plain"/>
             </intent-filter>
+            <!-- The Torus tag (tools/add_tag.py), on the activity itself so Torus Apps finds Swarm Pro with either home-screen icon. -->
+            <intent-filter>
+                <action android:name="uk.jj.torusapps.TORUS_APP" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
 
         <!-- Swarm Pro: the home-screen icon. One of these two is switched on at a time (Settings, Disguise the icon). -->

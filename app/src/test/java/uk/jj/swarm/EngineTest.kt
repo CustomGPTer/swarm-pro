@@ -128,7 +128,9 @@ class EngineTest {
         // what happens when the app is opened again: the saved resume file must load into a brand-new session,
         // find the files where they were sorted to, and be complete without downloading anything
         Thread.sleep(1500)
-        val saved = Engine.paramsFromResume(File(ctx.filesDir, "resume/$hash.resume").readBytes())
+        val rf = File(ctx.filesDir, "resume/$hash.resume")
+        assertTrue("1.2 keeps resume files encrypted", uk.jj.swarm.secure.SecureFiles.isEncrypted(rf))
+        val saved = Engine.paramsFromResume(uk.jj.swarm.secure.SecureFiles.read(ctx, rf))
         assertEquals(hash, saved.infoHashes.best.toHex())
         assertTrue("resume path ${saved.savePath}", saved.savePath.endsWith("/Movies"))
         val again = SessionManager(false)

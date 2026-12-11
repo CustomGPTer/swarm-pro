@@ -40,7 +40,7 @@ class App : Application() {
         super.onCreate()
         Prefs.init(this)
         Notify.channels(this)
-        AppLock.init()
+        AppLock.init(this)
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
             try {
@@ -57,6 +57,9 @@ class App : Application() {
     }
 }
 
+/** A picture to show inside Swarm Pro: a private file, or one sealed in the vault. */
+data class ImageToView(val file: File?, val item: uk.jj.swarm.secure.Vault.Item?)
+
 /** Small pieces of UI state shared between screens. */
 object Ui {
     val message = MutableStateFlow<String?>(null)     // shown once as a snackbar
@@ -66,6 +69,7 @@ object Ui {
     @Volatile var helpTopic: String? = null           // help topic to open first, or null for the list
     @Volatile var browserUrl: String? = null          // page the browser should open next, instead of its start page
     @Volatile var hit: Hit? = null                    // search result being viewed
+    val viewImage = MutableStateFlow<ImageToView?>(null)   // Swarm Pro 1.2: a picture shown inside Swarm Pro (private or sealed)
     @Volatile var hitEnglish: String? = null          // its English title, when it has been translated
     fun say(s: String) { message.value = s }
     @Volatile var messageOpens: String? = null        // torrent the current message's View button opens
@@ -178,12 +182,21 @@ object Actions {
             Kind.isVideo(file.name) -> PlayerActivity.start(ctx, file, file.name, hash, index)
             !file.exists() -> Ui.say("This file has not downloaded yet")
             Kind.isAudio(file.name) -> uk.jj.swarm.play.Music.play(ctx, listOf(uk.jj.swarm.play.Track(file.nameWithoutExtension, "", "", file.absolutePath, 0)), 0)
+            Kind.ext(file.name) in Kind.IMAGE -> Ui.viewImage.value = ImageToView(file, null)
             else -> openExternal(ctx, file)
         }
     }
 
-    /** Shares a downloaded file with another app, without it ever going into the gallery. */
+    /** Swarm Pro 1.2: private downloads open only inside Swarm Pro. Says so, and returns true, for one. */
+    fun refusePrivate(ctx: Context, file: File): Boolean {
+        if (!Store.isPrivate(ctx, file)) return false
+        Ui.say("Private files open only inside Swarm Pro. Use Copy out or Move out to put it in your gallery first.")
+        return true
+    }
+
+    /** Shares a downloaded file with another app, without it ever going into the gallery. Not for private files. */
     fun shareFile(ctx: Context, file: File) {
+        if (refusePrivate(ctx, file)) return
         try {
             val uri = FileProvider.getUriForFile(ctx, BuildConfig.APPLICATION_ID + ".files", file)
             val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(Kind.ext(file.name)) ?: "*/*"
@@ -192,6 +205,7 @@ object Actions {
     }
 
     fun openExternal(ctx: Context, file: File) {
+        if (refusePrivate(ctx, file)) return
         try {
             val uri = FileProvider.getUriForFile(ctx, BuildConfig.APPLICATION_ID + ".files", file)
             val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(Kind.ext(file.name)) ?: "*/*"
@@ -201,12 +215,15 @@ object Actions {
 
     // ---- export / import (torrent list, sources, feeds, watchlist, settings)
 
+    /** Settings never put in a backup file, nor taken from one: the lock, the proxy password and running counters. */
+    val BACKUP_SKIP = setOf("lockOn", "lockHash", "lockSalt", "lockLen", "lockBio", "bioAsked12", "proxyPass", "vpnHold", "healthAt", "capUsed", "capMonth", "altNow", "disguise")
+
     fun exportJson(ctx: Context): String {
         val db = Db.get(ctx)
         val o = JSONObject()
         o.put("app", "Swarm Pro"); o.put("version", 1)
         // Swarm Pro: never put the app-lock PIN, the proxy password or the running counters in a backup file.
-        val skip = setOf("lockOn", "lockHash", "lockSalt", "lockLen", "proxyPass", "vpnHold", "healthAt", "capUsed", "capMonth", "altNow", "disguise")
+        val skip = BACKUP_SKIP
         o.put("settings", JSONObject(Prefs.all().filterKeys { it !in skip && !it.startsWith("st_") }))
         o.put("torrents", JSONArray(Engine.registry().map { Engine.magnetOf(it.hash) }))
         o.put("sources", JSONArray(db.sources().map { JSONObject().put("type", it.type).put("name", it.name).put("url", it.url).put("apikey", it.apikey) }))
@@ -220,7 +237,7 @@ object Actions {
             val o = JSONObject(json)
             if (o.optString("app") != "Swarm Pro" && o.optString("app") != "Swarm") return "That is not a Swarm or Swarm Pro backup file"
             val db = Db.get(ctx)
-            val skipIn = setOf("lockOn", "lockHash", "lockSalt", "lockLen", "proxyPass", "vpnHold", "healthAt", "capUsed", "capMonth", "altNow", "disguise")
+            val skipIn = BACKUP_SKIP
             o.optJSONObject("settings")?.let { s -> Prefs.importAll(s.keys().asSequence().filter { it !in skipIn && !it.startsWith("st_") }.associateWith { k -> s.get(k) }) }
             val have = db.sources().map { it.url }.toSet()
             o.optJSONArray("sources")?.let { a -> for (i in 0 until a.length()) { val s = a.getJSONObject(i); if (s.getString("url") !in have) db.addSource(s.getString("type"), s.getString("name"), s.getString("url"), s.optString("apikey")) } }

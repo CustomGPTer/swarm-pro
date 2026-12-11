@@ -77,7 +77,7 @@ class UiSmokeTest {
             // 1.5.1: the Video tab lists Swarm's own videos, private ones first, with options on each
             val clip = java.io.File(Store.privateRoot(rule.activity), "Holiday clip.mp4").apply { writeBytes(ByteArray(4096)) }
             Ui.tab.value = 3; rule.waitForIdle(); see("Holiday clip.mp4"); see("In Swarm Pro (1)"); see("In Gallery (0)")
-            rule.onNodeWithContentDescription("Options for this video").performClick(); see("Add to Gallery"); see("Share"); shot("05b-video-options")
+            rule.onNodeWithContentDescription("Options for this video").performClick(); see("Copy out to Gallery"); see("Move out to Gallery"); see("Seal into vault"); shot("05b-video-options")
             rule.onAllNodesWithText("Delete").onFirst().performClick(); see("Delete this video?"); see("with nothing left behind")
             rule.onNodeWithText("DELETE").performClick()
             rule.waitUntil(10000) { !clip.exists() }; see("No videos kept in Swarm Pro yet.")
