@@ -1,9 +1,8 @@
-Swarm Pro 1.2.2: fixes from a full check of 1.2.
+Swarm Pro 1.2.3: lock it with a PIN or a password.
 
-- Erase after 10 wrong PINs now leaves files you had already put in your gallery alone, as it says, and also erases private files of torrents saved in public folders
-- Pages from the built-in browser and from searching are no longer kept on the phone once they're done with
-- The list of which search sites are working is now stored encrypted too
-- Sealing a file checks there's room for the encrypted copy first
-- Clearer messages when Copy out or Move out needs All files access, and when new fingerprints turn fingerprint unlock off
+- When you turn on the app lock you can now choose a PIN (4 to 12 numbers) or a password (6 to 64 characters, letters, numbers and symbols)
+- A password opens Swarm Pro and the vault just like a PIN, with the same protection (never stored, Argon2id, tied to your phone's security chip)
+- Settings, Change PIN or password lets you switch between the two at any time. Files in your vault stay put
+- Fingerprint unlock works with either
 
 Installs over the earlier version and keeps everything.
