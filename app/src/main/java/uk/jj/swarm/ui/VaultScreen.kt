@@ -56,10 +56,10 @@ fun VaultScreen(nav: NavHostController) {
 
     BackPage("Vault", { nav.popBackStack() }) {
         if (!Prefs.lockOn) {
-            EmptyState("The vault needs the app lock.", "Its PIN is the vault's key. Turn on App lock in Settings, then seal files from the Video tab or a torrent's Files tab.", "Open Settings") { nav.navigate("settings") }
+            EmptyState("The vault needs the app lock.", "Its PIN or password is the vault's key. Turn on App lock in Settings, then seal files from the Video tab or a torrent's Files tab.", "Open Settings") { nav.navigate("settings") }
             return@BackPage
         }
-        Text("Files here are encrypted with a key only your PIN or fingerprint opens, tied to this phone's security chip. They open only inside Swarm Pro, and don't seed. Use Copy out or Move out to put one in your gallery.",
+        Text("Files here are encrypted with a key only your PIN, password or fingerprint opens, tied to this phone's security chip. They open only inside Swarm Pro, and don't seed. Use Copy out or Move out to put one in your gallery.",
             fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 22.dp, vertical = 10.dp))
         if (loaded && items.isEmpty()) { EmptyState("Nothing sealed yet.", "Use ⋮ on a private video, or press and hold a file in a torrent's Files tab, then Seal into vault."); return@BackPage }
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 16.dp)) {
@@ -156,7 +156,7 @@ fun RunFileJob(j: FileJob, onFinished: () -> Unit) {
     if (j.kind == OutKind.SEAL) {
         if (!VaultActions.canSeal()) {
             ChoiceDialog("Turn on App lock first?", "Not now", "Open Settings", onFinished, { onFinished(); Ui.go.value = "settings" }) {
-                Text("The vault uses your app lock PIN as its key, so it needs App lock on.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
+                Text("The vault uses your app lock PIN or password as its key, so it needs App lock on.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
             }
             return
         }

@@ -222,7 +222,7 @@ object Actions {
     // ---- export / import (torrent list, sources, feeds, watchlist, settings)
 
     /** Settings never put in a backup file, nor taken from one: the lock, the proxy password and running counters. */
-    val BACKUP_SKIP = setOf("lockOn", "lockHash", "lockSalt", "lockLen", "lockBio", "bioAsked12", "proxyPass", "vpnHold", "healthAt", "capUsed", "capMonth", "altNow", "disguise")
+    val BACKUP_SKIP = setOf("lockOn", "lockHash", "lockSalt", "lockLen", "lockType", "lockBio", "bioAsked12", "proxyPass", "vpnHold", "healthAt", "capUsed", "capMonth", "altNow", "disguise")
 
     fun exportJson(ctx: Context): String {
         val db = Db.get(ctx)

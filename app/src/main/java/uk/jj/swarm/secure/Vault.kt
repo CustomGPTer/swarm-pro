@@ -72,7 +72,7 @@ object Keyring {
         object Erased : Result()
         object NoMemory : Result()
     }
-    class NotEnoughMemory : IOException("Not enough free memory to check the PIN. Close other apps and try again.")
+    class NotEnoughMemory : IOException("Not enough free memory to check it. Close other apps and try again.")
 
     private fun argon(pin: String, salt: ByteArray, p: Argon2.Params): ByteArray {
         val pw = pin.toByteArray(Charsets.UTF_8)

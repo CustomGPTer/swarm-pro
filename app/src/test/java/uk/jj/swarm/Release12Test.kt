@@ -86,6 +86,24 @@ class Release12Test {
         Keyring.destroy(); assertFalse(Keyring.configured)
     }
 
+    @Test fun aPasswordWorksLikeAPinAndCanSwitch() {
+        AppLock.turnOn("Correct horse 9!", true)
+        assertTrue(AppLock.isPassword); assertEquals("password", AppLock.word); assertEquals(0, Prefs.getI("lockLen", -1))
+        AppLock.lock()
+        assertTrue(AppLock.tryPin("correct horse 9!") is Keyring.Result.Wrong)
+        assertTrue(AppLock.tryPin("Correct horse 9!") is Keyring.Result.Ok)
+        assertFalse(Prefs.all().values.any { it.toString().contains("horse") })
+        assertTrue(AppLock.describe(Keyring.Result.Wrong(0)).contains("password"))
+        // Switch to a PIN: same vault key, so a sealed file still opens.
+        val item = Vault.add(ctx, File(ctx.filesDir, "p.mp4").apply { writeBytes(ByteArray(5000) { 3 }) })
+        AppLock.changePin("135790", false)
+        assertFalse(AppLock.isPassword); assertEquals(6, Prefs.getI("lockLen", 0))
+        AppLock.lock(); assertTrue(AppLock.tryPin("Correct horse 9!") is Keyring.Result.Wrong); assertTrue(AppLock.tryPin("135790") is Keyring.Result.Ok)
+        Vault.reader(ctx, item).use { r -> val b = ByteArray(4); assertEquals(4, r.read(10, b, 0, 4)); assertEquals(3.toByte(), b[0]) }
+        assertTrue("lockType" in Actions.BACKUP_SKIP)
+        Vault.wipe(ctx); assertTrue(AppLock.turnOff()); assertFalse(AppLock.isPassword)
+    }
+
     @Test fun tenWrongPinsEraseWhenTurnedOn() {
         Keyring.create("1111"); Keyring.lockNow()
         Keyring.guard.setErase(true)
