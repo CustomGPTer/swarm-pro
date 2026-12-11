@@ -49,6 +49,12 @@ class App : Application() {
             } catch (x: Throwable) { }
             prev?.uncaughtException(t, e)
         }
+        // Swarm Pro 1.2.2: WebView's page cache and visited-links list can hold search words and sites visited. They are
+        // cleared when the browser closes; this catches any left behind if Android closed Swarm Pro first.
+        Thread {
+            try { File(cacheDir, "WebView").deleteRecursively() } catch (e: Exception) { }
+            try { File(applicationInfo.dataDir, "app_webview/Default/Visited Links").delete() } catch (e: Exception) { }
+        }.start()
         Workers.schedule(this)
         // 1.0 had a daily GitHub source-list refresh; that list is gone, so make sure its job is too.
         try { androidx.work.WorkManager.getInstance(this).cancelUniqueWork("sourcelist") } catch (e: Exception) { }

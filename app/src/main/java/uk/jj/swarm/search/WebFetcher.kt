@@ -39,6 +39,8 @@ object WebFetcher {
                 w.settings.javaScriptEnabled = true
                 w.settings.domStorageEnabled = true
                 w.settings.blockNetworkImage = true
+                // Swarm Pro 1.2.2: nothing from these pages (search words are in their addresses) is kept on the phone.
+                w.settings.cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
                 lateinit var grab: Runnable
                 grab = Runnable {
                     try {
@@ -57,7 +59,7 @@ object WebFetcher {
             } catch (e: Exception) { latch.countDown() }
         }
         try { latch.await(timeoutSec, TimeUnit.SECONDS) }
-        finally { main.post { try { main.removeCallbacksAndMessages(null); web?.stopLoading(); web?.destroy() } catch (e: Exception) { } } }
+        finally { main.post { try { main.removeCallbacksAndMessages(null); web?.stopLoading(); web?.clearCache(true); web?.clearHistory(); web?.destroy() } catch (e: Exception) { } } }
         return result
     }
 }

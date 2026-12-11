@@ -53,14 +53,18 @@ object SourceHealth {
 
     private fun inProgress(h: Health) = h == Health.CHECKING || h == Health.WAITING
 
+    @Volatile private var app: Context? = null
+
     fun init(ctx: Context) {
         if (loaded) return
         synchronized(this) {
             if (loaded) return
+            app = ctx.applicationContext
             file = File(ctx.filesDir, "source-health.json")
             val m = HashMap<String, Check>()
             try {
-                val o = JSONObject(file!!.readText())
+                // Swarm Pro 1.2.2: kept encrypted (it names your search sites); a plain one from before is still read.
+                val o = JSONObject(uk.jj.swarm.secure.SecureFiles.readText(ctx, file!!))
                 for (k in o.keys()) { val c = o.getJSONObject(k); m[k] = Check(Health.valueOf(c.getString("h")).let { if (inProgress(it)) Health.UNKNOWN else it }, c.optLong("ms"), c.optInt("n", -1), c.optLong("at"), c.optString("note")) }
             } catch (e: Exception) { }
             checks.value = m
@@ -74,7 +78,8 @@ object SourceHealth {
         try {
             val o = JSONObject()
             for ((k, c) in checks.value) if (!inProgress(c.health)) o.put(k, JSONObject().put("h", c.health.name).put("ms", c.ms).put("n", c.results).put("at", c.at).put("note", c.note))
-            file?.writeText(o.toString())
+            val f = file; val c = app
+            if (f != null && c != null) uk.jj.swarm.secure.SecureFiles.writeText(c, f, o.toString())
         } catch (e: Exception) { }
     }
 

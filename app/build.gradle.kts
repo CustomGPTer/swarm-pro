@@ -18,8 +18,8 @@ android {
         applicationId = "uk.jj.swarmpro"
         minSdk = 29
         targetSdk = 34
-        versionCode = 7
-        versionName = "1.2.1"
+        versionCode = 8
+        versionName = "1.2.2"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
     signingConfigs {

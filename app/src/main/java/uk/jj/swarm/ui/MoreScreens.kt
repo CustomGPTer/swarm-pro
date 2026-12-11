@@ -430,7 +430,11 @@ fun BrowserScreen(nav: NavHostController) {
                 loadUrl(address)
                 web = this
             }
-        }, onRelease = { it.destroy() })
+        }, onRelease = {
+            // Swarm Pro 1.2.2: the pages you visited aren't kept on the phone once the browser closes. Site sign-ins (cookies) stay.
+            try { it.clearCache(true); it.clearHistory(); it.clearFormData(); android.webkit.WebStorage.getInstance().deleteAllData() } catch (e: Exception) { }
+            it.destroy()
+        })
     }
 }
 
