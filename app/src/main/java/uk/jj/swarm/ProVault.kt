@@ -20,7 +20,7 @@ object VaultActions {
 
     /** Seals a downloaded file into the vault, then deletes the plain copy (and stops the torrent sharing it). */
     fun seal(ctx: Context, file: File, hash: String?, index: Int, progress: (Long) -> Unit = {}): String? {
-        if (!canSeal()) return "Turn on App lock in Settings first. The vault uses its PIN as the key."
+        if (!canSeal()) return "Turn on App lock in Settings first. The vault uses its PIN or password as the key."
         if (!file.isFile) return "This file has not finished downloading"
         val free = try { ctx.filesDir.usableSpace.takeIf { it > 0 } ?: Long.MAX_VALUE } catch (e: Exception) { Long.MAX_VALUE }   // 0 means the phone didn't say
         if (free < file.length() + 64L * 1024 * 1024) return "Not enough free space to seal it: sealing needs room for a second copy (${Fmt.size(file.length())}) while it works."

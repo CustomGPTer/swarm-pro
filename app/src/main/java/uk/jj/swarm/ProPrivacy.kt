@@ -14,6 +14,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -43,7 +46,8 @@ import uk.jj.swarm.secure.Keyring
 import uk.jj.swarm.secure.Vault
 
 /**
- * Swarm Pro: app lock. Since 1.2 the PIN (4 to 12 digits) is never stored: it unlocks the vault key through Argon2id,
+ * Swarm Pro: app lock. A PIN (4 to 12 digits) or, since 1.2.3, a password (6 to 64 characters). Since 1.2 neither is
+ * ever stored: it unlocks the vault key through Argon2id,
  * sealed by the phone's security chip (see [uk.jj.swarm.secure.Keyring]), with growing waits after wrong PINs and an
  * optional erase after 10. Fingerprint or face unlock needs a strong match and releases the same key.
  * Swarm Pro locks five seconds after it goes out of sight, and the vault key is wiped from memory then.
@@ -99,17 +103,28 @@ object AppLock {
         return r
     }
 
-    /** Turns the lock on with a new PIN. Slow (Argon2id): call off the main thread. */
-    fun turnOn(pin: String) { Keyring.create(pin); Prefs.setI("lockLen", pin.length); Prefs.setB("lockOn", true) }
+    /** True when the lock uses a password rather than a PIN (1.2.3). */
+    val isPassword: Boolean get() = Prefs.getS("lockType", "pin") == "password"
+    /** "PIN" or "password", for messages. */
+    val word: String get() = if (isPassword) "password" else "PIN"
+
+    private fun remember(secret: String, password: Boolean) {
+        Prefs.setS("lockType", if (password) "password" else "pin")
+        Prefs.setI("lockLen", if (password) 0 else secret.length)
+    }
+
+    /** Turns the lock on with a new PIN or password. Slow (Argon2id): call off the main thread. */
+    fun turnOn(secret: String, password: Boolean = false) { Keyring.create(secret); remember(secret, password); Prefs.setB("lockOn", true) }
 
     /** Turns the lock off. Refused while the vault holds files, since the vault key goes with the PIN. */
     fun turnOff(): Boolean {
         if (Vault.count(app) > 0) return false
-        Keyring.destroy(); Prefs.setB("lockOn", false); Prefs.setS("lockHash", ""); Prefs.setS("lockSalt", ""); locked.value = false
+        Keyring.destroy(); Prefs.setB("lockOn", false); Prefs.setS("lockHash", ""); Prefs.setS("lockSalt", ""); Prefs.setS("lockType", "pin"); locked.value = false
         return true
     }
 
-    fun changePin(pin: String) { Keyring.changePin(pin); Prefs.setI("lockLen", pin.length) }
+    /** A new PIN or password for the same vault key (it can switch between the two). */
+    fun changePin(secret: String, password: Boolean = isPassword) { Keyring.changePin(secret); remember(secret, password) }
 
     /** The phone has a fingerprint or face unlock strong enough to release the vault key. */
     fun strongBiometric(ctx: Context): Boolean = try {
@@ -131,12 +146,12 @@ object AppLock {
     /** Unlocks with a fingerprint: the match releases the vault key. */
     fun askBiometric(act: FragmentActivity, onOk: () -> Unit) {
         val c = BioKey.unlockCipher(act) ?: run {
-            if (Prefs.lockBio) { Prefs.setB("lockBio", false); uk.jj.swarm.Ui.say("Fingerprint unlock was turned off because the phone's fingerprints changed. Use your PIN, then turn it on again in Settings.") }
+            if (Prefs.lockBio) { Prefs.setB("lockBio", false); uk.jj.swarm.Ui.say("Fingerprint unlock was turned off because the phone's fingerprints changed. Use your $word, then turn it on again in Settings.") }
             return
         }
-        prompt(act, "Unlock Swarm Pro", null, "Use PIN", BiometricPrompt.CryptoObject(c), { r ->
+        prompt(act, "Unlock Swarm Pro", null, "Use $word", BiometricPrompt.CryptoObject(c), { r ->
             val ok = r.cryptoObject?.cipher?.let { BioKey.finishUnlock(act, it) } ?: false
-            if (ok) { locked.value = false; onOk() } else uk.jj.swarm.Ui.say("Fingerprint didn't unlock it. Use your PIN.")
+            if (ok) { locked.value = false; onOk() } else uk.jj.swarm.Ui.say("Fingerprint didn't unlock it. Use your $word.")
         })
     }
 
@@ -151,7 +166,7 @@ object AppLock {
 
     /** "Confirm it's you" with a fingerprint (no key released), for moving files out of Swarm Pro. */
     fun confirmBiometric(act: FragmentActivity, onOk: () -> Unit, onPin: () -> Unit) =
-        prompt(act, "Confirm it's you", "To take this file out of Swarm Pro", "Use PIN", null, { onOk() }, onPin)
+        prompt(act, "Confirm it's you", "To take this file out of Swarm Pro", "Use $word", null, { onOk() }, onPin)
 
     /**
      * After too many wrong PINs, with Erase turned on: the vault, every private download (with its torrent), and the
@@ -165,21 +180,22 @@ object AppLock {
         try { for (root in Store.privateRoots(c)) Store.wipe(c, root.listFiles()?.filter { it.name != ".nomedia" } ?: emptyList()) } catch (e: Throwable) { }
         try { Db.get(c).store.eraseHistory() } catch (e: Throwable) { }
         Keyring.destroy()
-        Prefs.setB("lockOn", false); Prefs.setS("lockHash", ""); Prefs.setS("lockSalt", "")
+        val w = word
+        Prefs.setB("lockOn", false); Prefs.setS("lockHash", ""); Prefs.setS("lockSalt", ""); Prefs.setS("lockType", "pin")
         locked.value = false
-        uk.jj.swarm.Ui.say("Too many wrong PINs: Swarm Pro erased its private files and turned the app lock off")
+        uk.jj.swarm.Ui.say("Too many wrong ${w}s: Swarm Pro erased its private files and turned the app lock off")
     }
 
-    fun describe(r: Keyring.Result): String = when (r) {
+    fun describe(r: Keyring.Result): String { val w = word; return when (r) {
         is Keyring.Result.Ok -> ""
-        is Keyring.Result.Wrong -> if (r.waitMs > 0) "That PIN isn't right. Wait ${Guard.describe(r.waitMs)} before trying again." else "That PIN isn't right. Try again."
-        is Keyring.Result.Wait -> "Too many wrong PINs. Try again in ${Guard.describe(r.waitMs)}."
-        is Keyring.Result.Erased -> "Too many wrong PINs. Swarm Pro has erased its private files."
-        is Keyring.Result.NoMemory -> "Not enough free memory to check the PIN. Close other apps and try again."
-    }
+        is Keyring.Result.Wrong -> if (r.waitMs > 0) "That $w isn't right. Wait ${Guard.describe(r.waitMs)} before trying again." else "That $w isn't right. Try again."
+        is Keyring.Result.Wait -> "Too many wrong ${w}s. Try again in ${Guard.describe(r.waitMs)}."
+        is Keyring.Result.Erased -> "Too many wrong ${w}s. Swarm Pro has erased its private files."
+        is Keyring.Result.NoMemory -> "Not enough free memory to check the $w. Close other apps and try again."
+    } }
 }
 
-/** The lock screen: the PIN pad, and a fingerprint button when fingerprint unlock is set up. */
+/** The lock screen: the PIN pad or a password box, and a fingerprint button when fingerprint unlock is set up. */
 @Composable
 fun LockScreen() {
     val ctx = LocalContext.current
@@ -190,7 +206,8 @@ fun LockScreen() {
     var waitUntil by remember { mutableLongStateOf(SystemClock.elapsedRealtime() + Keyring.guard.remaining()) }
     val act = ctx as? FragmentActivity
     val bio = remember { Prefs.lockBio && BioKey.enrolled(ctx) && AppLock.strongBiometric(ctx) }
-    val len = Prefs.getI("lockLen", 4)
+    val password = AppLock.isPassword
+    val len = if (password) 1 else Prefs.getI("lockLen", 4)
     LaunchedEffect(Unit) { if (bio && act != null && waitUntil <= SystemClock.elapsedRealtime()) AppLock.askBiometric(act) {} }
     androidx.activity.compose.BackHandler { (ctx as? android.app.Activity)?.moveTaskToBack(true) }
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
@@ -220,9 +237,28 @@ fun LockScreen() {
         Column(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
             Icon(Icons.Filled.Lock, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(40.dp))
             Text("Swarm Pro is locked", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 12.dp))
-            Text(when { checking -> "Checking…"; waiting -> "Too many wrong PINs. Try again in ${Guard.describe(waitUntil - now)}."; note.isNotEmpty() -> note; else -> "Enter your PIN" },
+            Text(when { checking -> "Checking…"; waiting -> "Too many wrong ${AppLock.word}s. Try again in ${Guard.describe(waitUntil - now)}."; note.isNotEmpty() -> note; else -> "Enter your ${AppLock.word}" },
                 fontSize = 14.sp, color = if (note.isNotEmpty() && !checking) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 6.dp), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            if (password) {
+                var shown by remember { mutableStateOf(false) }
+                val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+                LaunchedEffect(Unit) { if (!bio) try { focus.requestFocus() } catch (e: Exception) { } }
+                OutlinedTextField(pin, { if (it.length <= 64 && !it.contains('\n')) { pin = it; note = "" } }, label = { Text("Password") }, singleLine = true,
+                    enabled = !waiting && !checking,
+                    visualTransformation = if (shown) androidx.compose.ui.text.input.VisualTransformation.None else androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Password, imeAction = androidx.compose.ui.text.input.ImeAction.Done, autoCorrectEnabled = false),
+                    keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = { if (pin.isNotEmpty()) tryPin(pin) }),
+                    trailingIcon = { IconButton(onClick = { shown = !shown }) { Icon(if (shown) Icons.Filled.VisibilityOff else Icons.Filled.Visibility, if (shown) "Hide password" else "Show password") } },
+                    modifier = Modifier.fillMaxWidth().padding(top = 20.dp).focusRequester(focus))
+                Box(Modifier.height(64.dp), contentAlignment = Alignment.Center) {
+                    if (checking) CircularProgressIndicator(Modifier.size(28.dp))
+                    else Button(onClick = { tryPin(pin) }, enabled = pin.isNotEmpty() && !waiting) { Text("Unlock") }
+                }
+                if (bio) OutlinedButton(onClick = { if (act != null) AppLock.askBiometric(act) {} }, enabled = !waiting && !checking) {
+                    Icon(Icons.Filled.Fingerprint, null); Text("  Use fingerprint")
+                }
+            } else {
             Box(Modifier.height(64.dp), contentAlignment = Alignment.Center) {
                 if (checking) CircularProgressIndicator(Modifier.size(28.dp))
                 else Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -251,32 +287,49 @@ fun LockScreen() {
                     }
                 }
             }
+            }
             Text("Downloads carry on while Swarm Pro is locked.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 16.dp))
         }
     }
 }
 
-/** Setting a new PIN: typed twice. */
+/** Choosing a PIN or a password: typed twice. [onDone] gets it and whether it is a password. */
 @Composable
-fun SetPinDialog(onDone: (String) -> Unit, onCancel: () -> Unit) {
+fun SetPinDialog(onDone: (String, Boolean) -> Unit, onCancel: () -> Unit) {
+    var password by remember { mutableStateOf(AppLock.isPassword && Prefs.lockOn) }
     var first by remember { mutableStateOf("") }
     var second by remember { mutableStateOf("") }
+    var shown by remember { mutableStateOf(false) }
     var err by remember { mutableStateOf("") }
-    AlertDialog(onDismissRequest = onCancel, title = { Text("Choose a PIN") }, text = {
+    fun ok(t: String) = if (password) t.length <= 64 && !t.contains('\n') else t.length <= 12 && t.all(Char::isDigit)
+    val kb = androidx.compose.foundation.text.KeyboardOptions(keyboardType = if (password) androidx.compose.ui.text.input.KeyboardType.Password else androidx.compose.ui.text.input.KeyboardType.NumberPassword, autoCorrectEnabled = false)
+    val vt = if (shown) androidx.compose.ui.text.input.VisualTransformation.None else androidx.compose.ui.text.input.PasswordVisualTransformation()
+    AlertDialog(onDismissRequest = onCancel, title = { Text(if (password) "Choose a password" else "Choose a PIN") }, text = {
         Column {
-            Text("4 to 12 numbers; 6 or more is safer. The PIN is also the key to your vault. There's no way to get it back if you forget it: only clearing Swarm Pro's data in Android Settings, which deletes the vault and your private downloads. Pick one you'll remember.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            OutlinedTextField(first, { if (it.length <= 12 && it.all(Char::isDigit)) first = it; err = "" }, label = { Text("PIN") }, singleLine = true,
-                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.NumberPassword), modifier = Modifier.fillMaxWidth().padding(top = 10.dp))
-            OutlinedTextField(second, { if (it.length <= 12 && it.all(Char::isDigit)) second = it; err = "" }, label = { Text("Same PIN again") }, singleLine = true,
-                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.NumberPassword), modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(!password, { if (password) { password = false; first = ""; second = ""; err = "" } }, label = { Text("PIN") })
+                FilterChip(password, { if (!password) { password = true; first = ""; second = ""; err = "" } }, label = { Text("Password") })
+            }
+            Text((if (password) "6 to 64 characters: letters, numbers, spaces or symbols. Longer is safer." else "4 to 12 numbers; 6 or more is safer.") +
+                " It is also the key to your vault. There's no way to get it back if you forget it: only clearing Swarm Pro's data in Android Settings, which deletes the vault and your private downloads. Pick one you'll remember.",
+                fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
+            OutlinedTextField(first, { if (ok(it)) first = it; err = "" }, label = { Text(if (password) "Password" else "PIN") }, singleLine = true,
+                visualTransformation = vt, keyboardOptions = kb, modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                trailingIcon = { IconButton(onClick = { shown = !shown }) { Icon(if (shown) Icons.Filled.VisibilityOff else Icons.Filled.Visibility, if (shown) "Hide" else "Show") } })
+            OutlinedTextField(second, { if (ok(it)) second = it; err = "" }, label = { Text(if (password) "Same password again" else "Same PIN again") }, singleLine = true,
+                visualTransformation = vt, keyboardOptions = kb, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
             if (err.isNotEmpty()) Text(err, color = MaterialTheme.colorScheme.error, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
         }
     }, confirmButton = {
         TextButton(onClick = {
-            err = when { first.length < 4 -> "Use at least 4 numbers"; first != second -> "The two PINs don't match"; else -> "" }
-            if (err.isEmpty()) onDone(first)
+            err = when {
+                password && first.length < 6 -> "Use at least 6 characters"
+                password && first.isBlank() -> "Use letters, numbers or symbols, not only spaces"
+                !password && first.length < 4 -> "Use at least 4 numbers"
+                first != second -> if (password) "The two passwords don't match" else "The two PINs don't match"
+                else -> ""
+            }
+            if (err.isEmpty()) onDone(first, password)
         }) { Text("Save") }
     }, dismissButton = { TextButton(onClick = onCancel) { Text("Cancel") } })
 }
@@ -301,15 +354,16 @@ fun ConfirmItsYou(onOk: () -> Unit, onCancel: () -> Unit) {
     var checking by remember { mutableStateOf(false) }
     AlertDialog(onDismissRequest = { if (!checking) onCancel() }, title = { Text("Confirm it's you") }, text = {
         Column {
-            Text("Enter your Swarm Pro PIN to take this file out.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            OutlinedTextField(pin, { if (it.length <= 12 && it.all(Char::isDigit)) pin = it; err = "" }, label = { Text("PIN") }, singleLine = true, enabled = !checking,
+            val password = AppLock.isPassword
+            Text("Enter your Swarm Pro ${AppLock.word} to take this file out.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            OutlinedTextField(pin, { if (if (password) it.length <= 64 && !it.contains('\n') else it.length <= 12 && it.all(Char::isDigit)) pin = it; err = "" }, label = { Text(if (password) "Password" else "PIN") }, singleLine = true, enabled = !checking,
                 visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.NumberPassword), modifier = Modifier.fillMaxWidth().padding(top = 10.dp))
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = if (password) androidx.compose.ui.text.input.KeyboardType.Password else androidx.compose.ui.text.input.KeyboardType.NumberPassword, autoCorrectEnabled = false), modifier = Modifier.fillMaxWidth().padding(top = 10.dp))
             if (checking) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
             if (err.isNotEmpty()) Text(err, color = MaterialTheme.colorScheme.error, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
         }
     }, confirmButton = {
-        TextButton(enabled = !checking && pin.length >= 4, onClick = {
+        TextButton(enabled = !checking && pin.length >= (if (AppLock.isPassword) 6 else 4), onClick = {
             checking = true
             scope.launch {
                 val r = withContext(Dispatchers.Default) { Keyring.verify(pin) { AppLock.eraseAll() } }

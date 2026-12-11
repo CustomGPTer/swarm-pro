@@ -425,12 +425,12 @@ private fun ProPrivacySettings() {
     var eraseAsk by remember { mutableStateOf(false) }
     fun off() {
         if (uk.jj.swarm.AppLock.turnOff()) { lock = false; bio = false; Ui.say("App lock is off") }
-        else Ui.say("Your vault has files in it, and its key goes with the PIN. Move them out or delete them first.")
+        else Ui.say("Your vault has files in it, and its key goes with the ${uk.jj.swarm.AppLock.word}. Move them out or delete them first.")
     }
     Row(Modifier.fillMaxWidth().clickable { if (lock) off() else setPin = true }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("App lock", fontSize = 16.sp)
-            Text("Optional. Asks for your PIN or fingerprint to open Swarm Pro, and hides it from the recent-apps preview and screenshots. The PIN is also the key to the vault. Downloads carry on while it's locked.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Optional. Asks for your PIN, password or fingerprint to open Swarm Pro, and hides it from the recent-apps preview and screenshots. The PIN or password is also the key to the vault. Downloads carry on while it's locked.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Switch(lock, { on -> if (on) setPin = true else off() })
     }
@@ -440,35 +440,35 @@ private fun ProPrivacySettings() {
         }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Unlock with fingerprint", fontSize = 16.sp)
-                Text("Your fingerprint or face unlock opens Swarm Pro and the vault as well as the PIN. If you add a new fingerprint to the phone, this turns itself off until you turn it on again.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Your fingerprint or face unlock opens Swarm Pro and the vault as well as the ${uk.jj.swarm.AppLock.word}. If you add a new fingerprint to the phone, this turns itself off until you turn it on again.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Switch(bio, null)
         }
-        ValueRow("Change PIN", "", null) { setPin = false }
+        ValueRow("Change PIN or password", if (uk.jj.swarm.AppLock.isPassword) "Password" else "PIN", "You can switch between a PIN and a password; the vault keeps its files") { setPin = false }
         Row(Modifier.fillMaxWidth().clickable { if (erase) { uk.jj.swarm.secure.Keyring.guard.setErase(false); erase = false } else eraseAsk = true }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("Erase after 10 wrong PINs", fontSize = 16.sp)
-                Text("Optional. Wrong PINs always make you wait longer each time, even after a restart. With this on, the 10th wrong PIN in a row also erases the vault, your private downloads and your search and play history.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Erase after 10 wrong tries", fontSize = 16.sp)
+                Text("Optional. A wrong PIN or password always makes you wait longer each time, even after a restart. With this on, the 10th wrong try in a row also erases the vault, your private downloads and your search and play history.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Switch(erase, { on -> if (on) eraseAsk = true else { uk.jj.swarm.secure.Keyring.guard.setErase(false); erase = false } })
         }
-        ValueRow("Vault", "${uk.jj.swarm.secure.Vault.count(ctx)} files", "Files sealed inside Swarm Pro, encrypted with your PIN's key") { Ui.go.value = "vault" }
+        ValueRow("Vault", "${uk.jj.swarm.secure.Vault.count(ctx)} files", "Files sealed inside Swarm Pro, encrypted with the key your PIN or password opens") { Ui.go.value = "vault" }
     }
-    if (eraseAsk) ChoiceDialog("Erase after 10 wrong PINs?", "Cancel", "Turn on", { eraseAsk = false }, { eraseAsk = false; uk.jj.swarm.secure.Keyring.guard.setErase(true); erase = true }) {
-        Text("If someone gets the PIN wrong 10 times in a row, Swarm Pro erases the vault, your private downloads (with their torrents) and your search and play history, then turns the app lock off. Files in your gallery and torrents saved in public folders are not touched. Nothing erased can be got back.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
+    if (eraseAsk) ChoiceDialog("Erase after 10 wrong tries?", "Cancel", "Turn on", { eraseAsk = false }, { eraseAsk = false; uk.jj.swarm.secure.Keyring.guard.setErase(true); erase = true }) {
+        Text("If someone gets the PIN or password wrong 10 times in a row, Swarm Pro erases the vault, your private downloads (with their torrents) and your search and play history, then turns the app lock off. Files in your gallery and torrents saved in public folders are not touched. Nothing erased can be got back.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
     }
     setPin?.let { turningOn ->
-        uk.jj.swarm.SetPinDialog({ p ->
+        uk.jj.swarm.SetPinDialog({ p, isPassword ->
             setPin = null
-            working = if (turningOn) "Turning the lock on…" else "Changing the PIN…"
+            working = if (turningOn) "Turning the lock on…" else if (isPassword) "Changing the password…" else "Changing the PIN…"
             scope.launch {
-                val ok = withContext(Dispatchers.Default) { try { if (turningOn) uk.jj.swarm.AppLock.turnOn(p) else uk.jj.swarm.AppLock.changePin(p); true } catch (e: Exception) { false } }
+                val ok = withContext(Dispatchers.Default) { try { if (turningOn) uk.jj.swarm.AppLock.turnOn(p, isPassword) else uk.jj.swarm.AppLock.changePin(p, isPassword); true } catch (e: Exception) { false } }
                 working = null
                 if (!ok) Ui.say("That didn't work. Close other apps and try again.")
                 else if (turningOn) {
                     lock = true; Ui.say("App lock is on")
                     if (act != null && Prefs.lockBio && uk.jj.swarm.AppLock.strongBiometric(ctx)) uk.jj.swarm.AppLock.enrolBiometric(act) { bio = it }
-                } else Ui.say("PIN changed")
+                } else Ui.say(if (isPassword) "Password saved" else "PIN saved")
             }
         }, { setPin = null })
     }
