@@ -1,8 +1,9 @@
-Swarm Pro 1.2.3: lock it with a PIN or a password.
+Swarm Pro 1.3: plays every video type, all inside the app.
 
-- When you turn on the app lock you can now choose a PIN (4 to 12 numbers) or a password (6 to 64 characters, letters, numbers and symbols)
-- A password opens Swarm Pro and the vault just like a PIN, with the same protection (never stored, Argon2id, tied to your phone's security chip)
-- Settings, Change PIN or password lets you switch between the two at any time. Files in your vault stay put
-- Fingerprint unlock works with either
+- A second, all-formats player is now built in. WMV, RMVB, VOB, MPEG, M2TS, DivX, OGM, MXF and videos with unusual picture or sound formats all play
+- It switches over by itself when a video needs it, carrying on from the same place. Common types still open in the usual player
+- Everything stays inside Swarm Pro. Videos still downloading and videos in your vault are read privately by the app itself: nothing is copied, nothing goes to another app, and nothing is looked up online
+- The all-formats player has buttons for the sound track, subtitles, speed and picture size, and remembers where you stopped
+- Security: torrents sent by other apps or web pages now ask before they're added, notifications don't show download names while the app lock is on, nothing is copied when you move to a new phone, and casting only talks to your TV
 
 Installs over the earlier version and keeps everything.
