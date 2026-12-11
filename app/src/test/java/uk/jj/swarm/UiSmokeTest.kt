@@ -179,7 +179,7 @@ class UiSmokeTest {
             go("browser", "Browser"); back()
             go("help", "The basics, in two minutes"); see("Torznab and Jackett"); see("The DHT tab"); see("Swarm Pro extras")
             rule.onNodeWithText("How to add a website as a source").performScrollTo().performClick(); see("Results page address"); see("https://example.org/search?q=test"); shot("18-help"); back()
-            go("settings", "How to use Swarm Pro"); see("VPN guard"); see("App lock"); see("Disguise the icon"); see("Second speed limits"); back()
+            go("settings", "How to use Swarm Pro"); see("VPN guard"); see("App lock"); see("History and settings"); see("Second speed limits"); back()
             go("stats", "Last 12 months"); see("Downloaded"); back()
             see("Torrents (0)")
             println("ALL SCREENS OPENED")

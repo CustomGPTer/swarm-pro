@@ -95,8 +95,6 @@ object Prefs {
     val watchDir get() = getS("watchDir", File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Torrents").absolutePath)
     /** Swarm Pro: take a torrent off the list once it has finished seeding (files kept). */
     val autoRemove get() = getB("autoRemove", false)
-    /** Swarm Pro: shows as "Files" on the home screen. */
-    val disguise get() = getB("disguise", false)
     val safety get() = getB("safety", true)
     val adultFilter get() = getB("adultFilter", true)
 

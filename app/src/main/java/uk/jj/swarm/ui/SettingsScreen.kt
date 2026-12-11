@@ -381,7 +381,7 @@ fun TranslationSection() {
     }) { Text("This can take a while for a big index. It pauses during Battery Saver unless the phone is charging.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp)) }
 }
 
-/** Swarm Pro's privacy settings: lock to the VPN, leak check, SOCKS5 proxy, app lock and the disguised icon. All optional. */
+/** Swarm Pro's privacy settings: lock to the VPN, leak check, SOCKS5 proxy, app lock and the vault. All optional. */
 @Composable
 private fun ProPrivacySettings() {
     val ctx = LocalContext.current
@@ -477,12 +477,4 @@ private fun ProPrivacySettings() {
     ValueRow("History and settings", if (uk.jj.swarm.secure.DataKey.chipBacked) "Encrypted" else "Encrypted, not chip-sealed",
         "Your torrent list, search and play history, saved searches, feeds, search sites and settings are stored encrypted with a key sealed by this phone's security chip, so a copy taken off the phone can't be read.") {}
 
-    var disguise by remember { mutableStateOf(Prefs.disguise) }
-    Row(Modifier.fillMaxWidth().clickable { disguise = !disguise; uk.jj.swarm.Disguise.apply(ctx, disguise) }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text("Disguise the icon", fontSize = 16.sp)
-            Text("Optional. Shows Swarm Pro on your home screen as \"Files\" with a plain folder icon. Your phone may take a few seconds to update, and you may need to put the icon back on your home screen.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Switch(disguise, { on -> disguise = on; uk.jj.swarm.Disguise.apply(ctx, on) })
-    }
 }
