@@ -317,18 +317,6 @@ fun ConfirmItsYou(onOk: () -> Unit, onCancel: () -> Unit) {
     }, dismissButton = { TextButton(enabled = !checking, onClick = onCancel) { Text("Cancel") } })
 }
 
-/** Swarm Pro: shows the app on the home screen as "Files" with a plain folder icon, or as Swarm Pro. */
-object Disguise {
-    private const val NORMAL = "uk.jj.swarm.LauncherNormal"
-    private const val FILES = "uk.jj.swarm.LauncherFiles"
-
-    fun apply(ctx: Context, on: Boolean) {
-        val pm = ctx.packageManager
-        fun set(cls: String, enabled: Boolean) = pm.setComponentEnabledSetting(ComponentName(ctx.packageName, cls),
-            if (enabled) PackageManager.COMPONENT_ENABLED_STATE_ENABLED else PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP)
-        try { set(if (on) FILES else NORMAL, true); set(if (on) NORMAL else FILES, false); Prefs.setB("disguise", on) } catch (e: Exception) { }
-    }
-}
 
 /** Swarm Pro: what other people see. Asks ipinfo.io once, only when tapped. */
 object LeakCheck {

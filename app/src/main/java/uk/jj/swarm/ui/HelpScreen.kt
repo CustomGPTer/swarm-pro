@@ -513,7 +513,6 @@ object Help {
                 "Lock traffic to the VPN" to "Torrent traffic, and the seeder look-ups, only go through your VPN's own connection, so nothing can slip out on your normal one. With no VPN connected, nothing connects at all.",
                 "Check what others see" to "Shows the internet address other people would see right now. If it's your VPN's address, you're covered. It asks ipinfo.io once, only when you tap.",
                 "SOCKS5 proxy" to "For VPN services that give you a proxy address, port, username and password rather than an app.",
-                "Disguise the icon" to "Shows Swarm Pro on your home screen as Files with a plain folder icon. Your phone may take a few seconds to change it, and you may need to put the icon back on your home screen.",
             ),
             h("Downloading"),
             points(
