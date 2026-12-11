@@ -22,6 +22,8 @@ object VaultActions {
     fun seal(ctx: Context, file: File, hash: String?, index: Int, progress: (Long) -> Unit = {}): String? {
         if (!canSeal()) return "Turn on App lock in Settings first. The vault uses its PIN as the key."
         if (!file.isFile) return "This file has not finished downloading"
+        val free = try { ctx.filesDir.usableSpace.takeIf { it > 0 } ?: Long.MAX_VALUE } catch (e: Exception) { Long.MAX_VALUE }   // 0 means the phone didn't say
+        if (free < file.length() + 64L * 1024 * 1024) return "Not enough free space to seal it: sealing needs room for a second copy (${Fmt.size(file.length())}) while it works."
         val torrent = hash?.let { h -> Engine.registry().firstOrNull { it.hash == h }?.name } ?: ""
         return try {
             Vault.add(ctx, file, torrent, progress)
@@ -29,6 +31,10 @@ object VaultActions {
             if (left.isEmpty()) null else "Sealed into the vault, but the plain copy couldn't be deleted. Delete it in your Files app."
         } catch (e: Exception) { "Couldn't seal it: ${e.message ?: "please try again"}. The original is untouched." }
     }
+
+    /** Why a copy or move to the gallery failed, in plain words. */
+    fun outFailed(): String = if (!hasAllFiles()) "Swarm Pro needs All files access to put files in your gallery. Turn it on in Settings, Others, File access."
+        else "That didn't work. Check there's enough free space and try again."
 
     /** A normal copy in the gallery; Swarm Pro keeps its own. */
     fun copyOut(ctx: Context, file: File): File? = try {

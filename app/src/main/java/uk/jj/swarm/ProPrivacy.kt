@@ -130,7 +130,10 @@ object AppLock {
 
     /** Unlocks with a fingerprint: the match releases the vault key. */
     fun askBiometric(act: FragmentActivity, onOk: () -> Unit) {
-        val c = BioKey.unlockCipher(act) ?: return
+        val c = BioKey.unlockCipher(act) ?: run {
+            if (Prefs.lockBio) { Prefs.setB("lockBio", false); uk.jj.swarm.Ui.say("Fingerprint unlock was turned off because the phone's fingerprints changed. Use your PIN, then turn it on again in Settings.") }
+            return
+        }
         prompt(act, "Unlock Swarm Pro", null, "Use PIN", BiometricPrompt.CryptoObject(c), { r ->
             val ok = r.cryptoObject?.cipher?.let { BioKey.finishUnlock(act, it) } ?: false
             if (ok) { locked.value = false; onOk() } else uk.jj.swarm.Ui.say("Fingerprint didn't unlock it. Use your PIN.")
@@ -158,7 +161,7 @@ object AppLock {
     fun eraseAll() {
         val c = app
         try { Vault.wipe(c) } catch (e: Exception) { }
-        try { for (r in uk.jj.swarm.engine.Engine.registry()) if (uk.jj.swarm.engine.Engine.isPrivate(r.hash)) uk.jj.swarm.engine.Engine.remove(r.hash, true) } catch (e: Throwable) { }
+        try { uk.jj.swarm.engine.Engine.erasePrivate() } catch (e: Throwable) { }
         try { for (root in Store.privateRoots(c)) Store.wipe(c, root.listFiles()?.filter { it.name != ".nomedia" } ?: emptyList()) } catch (e: Throwable) { }
         try { Db.get(c).store.eraseHistory() } catch (e: Throwable) { }
         Keyring.destroy()

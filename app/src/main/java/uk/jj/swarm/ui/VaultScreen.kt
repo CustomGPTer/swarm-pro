@@ -135,7 +135,7 @@ fun RunVaultJob(j: VaultJob, onFinished: () -> Unit) {
                 if (j.kind == OutKind.MOVE) VaultActions.vaultMoveOut(ctx, j.item) { done = it } else VaultActions.vaultCopyOut(ctx, j.item) { done = it }
             }
             Ui.say(when {
-                f == null -> "That didn't work. Check there's enough free space and try again."
+                f == null -> VaultActions.outFailed()
                 j.kind == OutKind.MOVE -> "Moved out of the vault into ${VaultActions.where(f)}"
                 else -> "Copied to ${VaultActions.where(f)}. The sealed copy stays in the vault."
             })
@@ -175,8 +175,8 @@ fun RunFileJob(j: FileJob, onFinished: () -> Unit) {
             val msg = withContext(Dispatchers.IO) {
                 when (j.kind) {
                     OutKind.SEAL -> VaultActions.seal(ctx, j.file, j.hash, j.index) { done = it } ?: "Sealed into the vault"
-                    OutKind.COPY -> VaultActions.copyOut(ctx, j.file)?.let { "Copied to ${VaultActions.where(it)}. Swarm Pro keeps its private copy." } ?: "That didn't work. Check there's enough free space and try again."
-                    else -> VaultActions.moveOut(ctx, j.file, j.hash, j.index)?.let { "Moved out to ${VaultActions.where(it)}" + if (j.hash != null) ". It carries on seeding from there." else "" } ?: "That didn't work. Try again once it has finished downloading."
+                    OutKind.COPY -> VaultActions.copyOut(ctx, j.file)?.let { "Copied to ${VaultActions.where(it)}. Swarm Pro keeps its private copy." } ?: VaultActions.outFailed()
+                    else -> VaultActions.moveOut(ctx, j.file, j.hash, j.index)?.let { "Moved out to ${VaultActions.where(it)}" + if (j.hash != null) ". It carries on seeding from there." else "" } ?: VaultActions.outFailed()
                 }
             }
             Ui.say(msg); onFinished()

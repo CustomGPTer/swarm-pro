@@ -953,6 +953,29 @@ object Engine {
     /** True when a torrent is saved in Swarm Pro's private storage. */
     fun isPrivate(hash: String): Boolean = try { find(hash)?.savePath()?.let { uk.jj.swarm.Store.isPrivate(app, File(it)) } ?: false } catch (t: Throwable) { false }
 
+    /**
+     * Erases every private file of every torrent (after too many wrong PINs, with Erase turned on). Files in the gallery
+     * or a public folder are left alone: a torrent whose files are all private goes completely; one with some files in
+     * the gallery keeps those, and just stops fetching and sharing the private ones.
+     */
+    fun erasePrivate() {
+        for (row in reg.values.toList()) {
+            try {
+                val h = find(row.hash) ?: continue
+                val ti = h.torrentFile()
+                if (ti == null) { if (isPrivate(row.hash)) remove(row.hash, true); continue }
+                val fs = ti.files()
+                val real = (0 until fs.numFiles()).filter { !fs.padFileAt(it) }
+                val priv = real.filter { uk.jj.swarm.Store.isPrivate(app, abs(h, fs, it)) }
+                when {
+                    priv.isEmpty() -> {}
+                    priv.size == real.size -> remove(row.hash, true)
+                    else -> for (i in priv) { if (find(row.hash) == null) break; deleteFile(row.hash, i) }
+                }
+            } catch (t: Throwable) { Log.w(TAG, "erase", t) }
+        }
+    }
+
     /** How many torrents and loose files are still in the private folder 1.1.3 and earlier used (visible to a computer over USB). */
     fun oldPrivateCount(): Int {
         val old = uk.jj.swarm.Store.oldPrivateRoot(app)?.takeIf { it.isDirectory } ?: return 0
