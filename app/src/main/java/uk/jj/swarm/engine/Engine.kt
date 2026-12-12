@@ -780,7 +780,9 @@ object Engine {
         if (n % 300 == 299) saveState()
 
         // Swarm Pro: take finished, done-seeding torrents off the list (files kept), if switched on.
-        if (Prefs.autoRemove) for (r in reg.values.filter { it.completed && it.seedDone && !playing.containsKey(it.hash) }) { try { remove(r.hash, false) } catch (t: Throwable) { } }
+        // Swarm Pro 1.4: finished private downloads are sealed into the vault (AutoSeal); those are left on the list until sealed.
+        if (n % 10 == 3) try { uk.jj.swarm.AutoSeal.tick(app, reg.values.toList()) } catch (t: Throwable) { }
+        if (Prefs.autoRemove) for (r in reg.values.filter { it.completed && it.seedDone && !playing.containsKey(it.hash) && !uk.jj.swarm.AutoSeal.wants(app, it) }) { try { remove(r.hash, false) } catch (t: Throwable) { } }
         val need = reg.values.any { !it.userPaused && !(it.completed && it.seedDone) }
         if (need) hadWork = true
         TorrentService.sync(app, need || Crawler.running.value)
@@ -1252,6 +1254,8 @@ object Engine {
     private val playing = ConcurrentHashMap<String, Int>()
 
     fun isPlaying(hash: String) = playing.containsKey(hash)
+    /** True once every torrent has been put back into the session after a start. */
+    fun settled(): Boolean = restoring.isEmpty()
 
     /** A player has started reading [hash]. Resumes it if it was paused and takes it out of the queue. */
     fun playBegin(hash: String) {

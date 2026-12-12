@@ -435,7 +435,8 @@ private fun ProPrivacySettings() {
         Switch(lock, { on -> if (on) setPin = true else off() })
     }
     if (lock) {
-        if (uk.jj.swarm.AppLock.strongBiometric(ctx)) Row(Modifier.fillMaxWidth().clickable {
+        // Not offered while the fingerprint step is on: that step already asks for the fingerprint, with the PIN or password.
+        if (uk.jj.swarm.AppLock.strongBiometric(ctx) && !uk.jj.swarm.AppLock.presenceOn) Row(Modifier.fillMaxWidth().clickable {
             if (bio) { uk.jj.swarm.secure.BioKey.disable(ctx); Prefs.setB("lockBio", false); bio = false } else if (act != null) uk.jj.swarm.AppLock.enrolBiometric(act) { bio = it; if (it) Ui.say("Fingerprint unlock is on") }
         }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -445,6 +446,56 @@ private fun ProPrivacySettings() {
             Switch(bio, null)
         }
         ValueRow("Change PIN or password", if (uk.jj.swarm.AppLock.isPassword) "Password" else "PIN", "You can switch between a PIN and a password; the vault keeps its files") { setPin = false }
+        // 1.4: the optional fingerprint step, auto-seal, and a plain warning when the chip could not seal the lock.
+        var presence by remember { mutableStateOf(uk.jj.swarm.AppLock.presenceOn) }
+        var presenceAsk by remember { mutableStateOf(false) }
+        val chipBound = remember(lock, presence, working) { uk.jj.swarm.secure.Keyring.chipBound }
+        if (!chipBound) Column(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 10.dp)) {
+            Text("Not sealed by the security chip", fontSize = 16.sp, color = MaterialTheme.colorScheme.error)
+            Text("This phone's security chip could not be used, so the lock is protected by your ${uk.jj.swarm.AppLock.word} alone. If Swarm Pro's files were copied off the phone, guesses could be tried on a computer with no waiting." +
+                (if (uk.jj.swarm.AppLock.isPassword) " Keep the password long." else " A PIN is too easy to guess like that: change it to a long password above.") + " Swarm Pro tries the chip again every time you unlock.",
+                fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (chipBound) Row(Modifier.fillMaxWidth().clickable {
+            if (presence) { if (uk.jj.swarm.AppLock.turnOffPresence()) { presence = false; Ui.say("Fingerprint step is off") } else Ui.say("That didn't work. Lock and unlock Swarm Pro, then try again.") } else presenceAsk = true
+        }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Fingerprint step on unlock", fontSize = 16.sp)
+                Text("Optional. After you enter your ${uk.jj.swarm.AppLock.word}, the phone asks for your fingerprint, face or screen lock, and only then is the ${uk.jj.swarm.AppLock.word} tried. The phone's security chip enforces it, so nobody can try guesses without you.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(presence, null)
+        }
+        if (presenceAsk) ChoiceDialog("Turn on the fingerprint step?", "Cancel", "Turn on", { presenceAsk = false }, {
+            presenceAsk = false
+            if (act != null) uk.jj.swarm.AppLock.turnOnPresence(act) { err -> if (err == null) { presence = true; bio = false; Ui.say("Fingerprint step is on") } else Ui.say(err) }
+        }) {
+            Text("If this phone's screen lock is ever removed (set to None or Swipe), the phone deletes the key for this step. Swarm Pro's lock and vault could then never be opened again: the vault and your private downloads would be lost, because Swarm Pro has no backup or recovery code. Only turn this on if you will keep a screen lock on the phone.\n\nUnlocking with a fingerprint alone is turned off while this is on. You will be asked to confirm it's you twice now.",
+                fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
+        }
+        var sealWarn by remember { mutableStateOf<Int?>(null) }
+        var sealMode by remember { mutableIntStateOf(uk.jj.swarm.AutoSeal.mode) }
+        var sealOpen by remember { mutableStateOf(false) }
+        val sealNames = listOf("As soon as it finishes", "After seeding ends", "Off")
+        ValueRow("Seal downloads into the vault", sealNames[sealMode], "Finished private downloads are encrypted into the vault by themselves, even while Swarm Pro is locked. A sealed file can't seed, so by default a torrent stops sharing as soon as it finishes.") { sealOpen = true }
+        if (sealOpen) AlertDialog(onDismissRequest = { sealOpen = false }, title = { Text("Seal downloads into the vault") }, confirmButton = { TextButton(onClick = { sealOpen = false }) { Text("Close") } }, text = {
+            Column {
+                listOf("Each download is encrypted the moment it finishes, and its torrent stops sharing. Safest.",
+                    "Files stay unsealed while the torrent seeds, then are encrypted when seeding ends by your seeding settings.",
+                    "Nothing is sealed by itself. Finished downloads stay unsealed until you seal them by hand.").forEachIndexed { i, help ->
+                    Row(Modifier.fillMaxWidth().clickable { sealOpen = false; if (i == sealMode) return@clickable; if (i == 0) { Prefs.setI("autoSeal", 0); sealMode = 0 } else sealWarn = i }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(i == sealMode, null)
+                        Column(Modifier.padding(start = 10.dp)) { Text(sealNames[i], fontSize = 15.sp); Text(help, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    }
+                }
+            }
+        })
+        sealWarn?.let { m ->
+            ChoiceDialog(if (m == 1) "Seal only after seeding ends?" else "Turn auto-seal off?", "Cancel", if (m == 1) "Change" else "Turn off", { sealWarn = null }, { Prefs.setI("autoSeal", m); sealMode = m; sealWarn = null }) {
+                Text(if (m == 1) "Until a torrent has finished seeding, its files are ordinary files in Swarm Pro's storage. They are hidden from the gallery and other apps, but they are not encrypted, so your PIN or password is not what protects them. With Keep seeding chosen, they are never sealed."
+                    else "Finished downloads will stay as ordinary files in Swarm Pro's storage. They are hidden from the gallery and other apps, but they are not encrypted, so your PIN or password is not what protects them. You can still seal a file by hand.",
+                    fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
+            }
+        }
         Row(Modifier.fillMaxWidth().clickable { if (erase) { uk.jj.swarm.secure.Keyring.guard.setErase(false); erase = false } else eraseAsk = true }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Erase after 10 wrong tries", fontSize = 16.sp)
@@ -475,6 +526,7 @@ private fun ProPrivacySettings() {
     working?.let { w -> AlertDialog(onDismissRequest = {}, title = { Text(w) }, text = { LinearProgressIndicator(Modifier.fillMaxWidth()) }, confirmButton = {}) }
 
     ValueRow("History and settings", if (uk.jj.swarm.secure.DataKey.chipBacked) "Encrypted" else "Encrypted, not chip-sealed",
-        "Your torrent list, search and play history, saved searches, feeds, search sites and settings are stored encrypted with a key sealed by this phone's security chip, so a copy taken off the phone can't be read.") {}
+        if (uk.jj.swarm.secure.DataKey.chipBacked) "Your torrent list, saved searches, feeds, search sites and settings are stored encrypted with a key sealed by this phone's security chip, so a copy taken off the phone can't be read. With the app lock on, your search history, play positions and downloaded-before list are encrypted with the key your PIN or password opens."
+        else "This phone's security chip could not be used, so the key for these records is stored beside them and a copy taken off the phone could be read. Swarm Pro tries the chip again each time it starts. With the app lock on, your search history, play positions and downloaded-before list are still encrypted with the key your PIN or password opens.") {}
 
 }

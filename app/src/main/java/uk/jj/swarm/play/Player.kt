@@ -256,6 +256,8 @@ class PlayerActivity : ComponentActivity() {
         @Volatile private var lastStart = 0L
         @Volatile private var pending: String? = null     // asked to open, not on screen yet
         @Volatile private var showing: String? = null     // on screen now
+        /** True while [path] is open in the player or about to be (1.4: auto-seal leaves such a file alone). */
+        fun isShowing(path: String): Boolean = showing == path || pending == path
 
         /** Swarm Pro 1.2: plays a file sealed in the vault. */
         fun startVault(ctx: Context, item: uk.jj.swarm.secure.Vault.Item) {

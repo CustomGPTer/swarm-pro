@@ -18,8 +18,8 @@ android {
         applicationId = "uk.jj.swarmpro"
         minSdk = 29
         targetSdk = 34
-        versionCode = 10
-        versionName = "1.3"
+        versionCode = 11
+        versionName = "1.4"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
     signingConfigs {
@@ -104,6 +104,8 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jsoup:jsoup:1.21.1")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    // 1.4: the Password Checker app's strength engine uses zxcvbn (MIT) for the PIN and password strength meter.
+    implementation("com.nulab-inc:zxcvbn:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

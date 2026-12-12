@@ -80,6 +80,8 @@ object Prefs {
     /** Swarm Pro: app lock with a PIN, and fingerprint if the phone has one. */
     val lockOn get() = getB("lockOn", false)
     val lockBio get() = getB("lockBio", true)
+    /** 1.4: when finished private downloads are sealed into the vault. 0 as soon as they finish, 1 after seeding ends, 2 off. See AutoSeal. */
+    val autoSeal get() = getI("autoSeal", 0)
     /** Swarm Pro: a second set of speed limits, by schedule or by hand. Optional, off to start with. */
     val altOn get() = getB("altOn", false)
     val altDlKb get() = getI("altDlKb", 512)

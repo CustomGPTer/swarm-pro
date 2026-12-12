@@ -43,6 +43,8 @@ import kotlinx.coroutines.launch
 import uk.jj.swarm.secure.BioKey
 import uk.jj.swarm.secure.Guard
 import uk.jj.swarm.secure.Keyring
+import uk.jj.swarm.secure.PresenceKey
+import uk.jj.swarm.secure.SealBox
 import uk.jj.swarm.secure.Vault
 
 /**
@@ -65,6 +67,14 @@ object AppLock {
         Keyring.init(app)
         if (watching) return
         watching = true
+        // 1.4: records kept under the vault key are written just before it is wiped, and read back just after it is
+        // available again; files sealed while locked are listed, and the vault's sealing key is made if it is missing.
+        Keyring.beforeLock = { try { Db.get(app).store.lockSection() } catch (e: Throwable) { } }
+        Keyring.afterUnlock = {
+            try { Db.get(app).store.unlockSection() } catch (e: Throwable) { }
+            try { SealBox.ensure(app) } catch (e: Throwable) { }
+            try { val n = Vault.adopt(app); if (n > 0) Ui.say(if (n == 1) "1 download was sealed into the vault while Swarm Pro was locked" else "$n downloads were sealed into the vault while Swarm Pro was locked") } catch (e: Throwable) { }
+        }
         // A lock left on with no PIN record at all can't be opened: treat it as off.
         if (Prefs.lockOn && !Keyring.configured && Prefs.getS("lockHash", "").isEmpty()) Prefs.setB("lockOn", false)
         if (Prefs.lockOn) locked.value = true
@@ -88,7 +98,7 @@ object AppLock {
     }
 
     /** Tries a PIN on the lock screen. Slow on purpose (about a second): call it off the main thread. */
-    fun tryPin(pin: String): Keyring.Result {
+    fun tryPin(pin: String, layerKey: ByteArray? = null): Keyring.Result {
         if (!Keyring.configured) {
             val g = Keyring.guard
             val wait = g.remaining(); if (wait > 0) return Keyring.Result.Wait(wait)
@@ -98,7 +108,7 @@ object AppLock {
             locked.value = false
             return Keyring.Result.Ok
         }
-        val r = Keyring.unlock(pin) { eraseAll() }
+        val r = Keyring.unlock(pin, layerKey) { eraseAll() }
         if (r is Keyring.Result.Ok) locked.value = false
         return r
     }
@@ -119,12 +129,90 @@ object AppLock {
     /** Turns the lock off. Refused while the vault holds files, since the vault key goes with the PIN. */
     fun turnOff(): Boolean {
         if (Vault.count(app) > 0) return false
-        Keyring.destroy(); Prefs.setB("lockOn", false); Prefs.setS("lockHash", ""); Prefs.setS("lockSalt", ""); Prefs.setS("lockType", "pin"); locked.value = false
+        // 1.4: the search history, play positions and downloaded-before list go back into the main encrypted file first.
+        val store = try { Db.get(app).store } catch (e: Throwable) { null }
+        try { store?.leaveLockedMode() } catch (e: Throwable) { }
+        Keyring.destroy(); SealBox.wipe(app); try { store?.finishLeaving() } catch (e: Throwable) { }
+        Prefs.setB("lockOn", false); Prefs.setS("lockHash", ""); Prefs.setS("lockSalt", ""); Prefs.setS("lockType", "pin"); locked.value = false
         return true
     }
 
     /** A new PIN or password for the same vault key (it can switch between the two). */
     fun changePin(secret: String, password: Boolean = isPassword) { Keyring.changePin(secret); remember(secret, password) }
+
+    // ---- 1.4: the optional fingerprint step ----
+
+    const val PRESENCE_LOST = "This phone's screen lock was removed or reset, so the phone deleted the key for the fingerprint step. Swarm Pro's lock and vault can't be opened any more. The only way on is to erase Swarm Pro's private files and start again."
+
+    /** True when the phone asks for a fingerprint or its screen lock before the PIN or password is tried. */
+    val presenceOn: Boolean get() = try { Keyring.presenceRequired } catch (e: Throwable) { false }
+
+    private fun presenceAuthenticators(): Int =
+        if (android.os.Build.VERSION.SDK_INT >= 30) BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        else BiometricManager.Authenticators.BIOMETRIC_STRONG
+
+    /** The phone can run the fingerprint step: a screen lock on Android 11 and later, a fingerprint or face unlock on Android 10. */
+    fun presenceAvailable(ctx: Context): Boolean = try {
+        BiometricManager.from(ctx).canAuthenticate(presenceAuthenticators()) == BiometricManager.BIOMETRIC_SUCCESS
+    } catch (e: Exception) { false }
+
+    private fun promptPresence(act: FragmentActivity, title: String, sub: String, cipher: javax.crypto.Cipher, onOk: (javax.crypto.Cipher) -> Unit, onNo: (String?) -> Unit) {
+        try {
+            val p = BiometricPrompt(act, ContextCompat.getMainExecutor(act), object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) { val c = result.cryptoObject?.cipher; if (c != null) onOk(c) else onNo("The phone did not release the key") }
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    val quiet = errorCode == BiometricPrompt.ERROR_USER_CANCELED || errorCode == BiometricPrompt.ERROR_CANCELED || errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON
+                    onNo(if (quiet) null else errString.toString())
+                }
+            })
+            val b = BiometricPrompt.PromptInfo.Builder().setTitle(title).setSubtitle(sub).setAllowedAuthenticators(presenceAuthenticators())
+            if (android.os.Build.VERSION.SDK_INT < 30) b.setNegativeButtonText("Cancel")
+            p.authenticate(b.build(), BiometricPrompt.CryptoObject(cipher))
+        } catch (e: Exception) { onNo(e.message ?: "The phone could not ask") }
+    }
+
+    /** Asks the phone to release the fingerprint step's key. [onFail] gets a message (null when cancelled) and whether the key has gone for good. */
+    fun askPresence(act: FragmentActivity, onKey: (ByteArray) -> Unit, onFail: (String?, Boolean) -> Unit) {
+        val wrapped = try { Keyring.presenceWrapped() } catch (e: Exception) { onFail("The lock record could not be read. Try again.", false); return }
+        when (val o = PresenceKey.openCipher(wrapped)) {
+            is PresenceKey.Opening.Lost -> onFail(PRESENCE_LOST, true)
+            is PresenceKey.Opening.Failed -> onFail(if (!presenceAvailable(act)) PRESENCE_LOST else "The fingerprint step is unavailable: ${o.message}", !presenceAvailable(act))
+            is PresenceKey.Opening.Ready -> promptPresence(act, "Unlock Swarm Pro", "Confirm it's you before your $word is tried", o.cipher, { c ->
+                try { onKey(c.doFinal(wrapped.copyOfRange(12, wrapped.size))) } catch (e: Exception) { onFail("The phone could not release the key. Try again.", false) }
+            }, { msg -> onFail(msg, false) })
+        }
+    }
+
+    /**
+     * Turns the fingerprint step on (Swarm Pro must be unlocked). Asks twice: once to lock the new layer key with the
+     * chip key, once to prove it opens again. Nothing changes unless both work. [onDone] gets null when it is on.
+     */
+    fun turnOnPresence(act: FragmentActivity, onDone: (String?) -> Unit) {
+        if (!presenceAvailable(act)) { onDone(if (android.os.Build.VERSION.SDK_INT >= 30) "Set a screen lock (PIN, pattern or password) on this phone first. A fingerprint is optional." else "Set up a fingerprint or face unlock on this phone first."); return }
+        if (!Keyring.chipBound) { onDone("The lock is not sealed by this phone's security chip, so the fingerprint step can't be used."); return }
+        val layer = uk.jj.swarm.secure.Crypto.random(32)
+        fun fail(msg: String?) { layer.fill(0); if (!presenceOn) PresenceKey.delete(); onDone(msg ?: "The fingerprint step was not turned on") }
+        val lockCipher = try { PresenceKey.enrolCipher() } catch (e: Exception) { fail("This phone could not make the key for the fingerprint step."); return }
+        promptPresence(act, "Turn on the fingerprint step", "Step 1 of 2: lock the extra key", lockCipher, { c ->
+            val wrapped = try { c.iv + c.doFinal(layer) } catch (e: Exception) { fail("The phone could not lock the key"); return@promptPresence }
+            when (val o = PresenceKey.openCipher(wrapped)) {
+                is PresenceKey.Opening.Ready -> promptPresence(act, "Turn on the fingerprint step", "Step 2 of 2: check it opens again", o.cipher, { c2 ->
+                    try {
+                        val back = c2.doFinal(wrapped.copyOfRange(12, wrapped.size))
+                        val same = back.contentEquals(layer); back.fill(0)
+                        check(same) { "The phone did not return the key" }
+                        Keyring.enablePresence(wrapped, layer); layer.fill(0)
+                        Prefs.setB("lockBio", false)
+                        onDone(null)
+                    } catch (e: Exception) { fail(e.message) }
+                }, { msg -> fail(msg) })
+                else -> fail("The phone could not reopen the key")
+            }
+        }, { msg -> fail(msg) })
+    }
+
+    /** Turns the fingerprint step off (Swarm Pro must be unlocked). */
+    fun turnOffPresence(): Boolean = try { Keyring.disablePresence(); true } catch (e: Exception) { false }
 
     /** The phone has a fingerprint or face unlock strong enough to release the vault key. */
     fun strongBiometric(ctx: Context): Boolean = try {
@@ -176,6 +264,7 @@ object AppLock {
     fun eraseAll() {
         val c = app
         try { Vault.wipe(c) } catch (e: Exception) { }
+        try { SealBox.wipe(c) } catch (e: Exception) { }
         try { uk.jj.swarm.engine.Engine.erasePrivate() } catch (e: Throwable) { }
         try { for (root in Store.privateRoots(c)) Store.wipe(c, root.listFiles()?.filter { it.name != ".nomedia" } ?: emptyList()) } catch (e: Throwable) { }
         try { Db.get(c).store.eraseHistory() } catch (e: Throwable) { }
@@ -192,6 +281,7 @@ object AppLock {
         is Keyring.Result.Wait -> "Too many wrong ${w}s. Try again in ${Guard.describe(r.waitMs)}."
         is Keyring.Result.Erased -> "Too many wrong ${w}s. Swarm Pro has erased its private files."
         is Keyring.Result.NoMemory -> "Not enough free memory to check the $w. Close other apps and try again."
+        is Keyring.Result.NeedPresence -> "Confirm with your fingerprint or screen lock first, then your $w is tried."
     } }
 }
 
@@ -213,11 +303,20 @@ fun LockScreen() {
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     LaunchedEffect(waitUntil) { while (SystemClock.elapsedRealtime() < waitUntil) { now = SystemClock.elapsedRealtime(); kotlinx.coroutines.delay(500) }; now = SystemClock.elapsedRealtime() }
     val waiting = now < waitUntil
-    fun tryPin(p: String) {
+    var keyLost by remember { mutableStateOf(false) }
+    var eraseAsk by remember { mutableStateOf(false) }
+    fun tryPin(p: String, layerKey: ByteArray? = null) {
         if (p.length < len || checking) return
+        // 1.4 fingerprint step: the phone releases the lock's extra key first, and only then is the PIN or password tried.
+        if (layerKey == null && AppLock.presenceOn) {
+            if (act == null) { note = "The fingerprint step can't run here. Open Swarm Pro from its icon."; return }
+            checking = true
+            AppLock.askPresence(act, { k -> checking = false; tryPin(p, k) }, { msg, lost -> checking = false; pin = ""; note = msg ?: ""; keyLost = lost })
+            return
+        }
         checking = true
         scope.launch {
-            val r = withContext(Dispatchers.Default) { AppLock.tryPin(p) }
+            val r = withContext(Dispatchers.Default) { try { AppLock.tryPin(p, layerKey) } finally { layerKey?.fill(0) } }
             checking = false; pin = ""
             note = AppLock.describe(r)
             when (r) {
@@ -288,7 +387,39 @@ fun LockScreen() {
                 }
             }
             }
+            if (AppLock.presenceOn && !keyLost) Text("Fingerprint step is on: the phone asks for your fingerprint or screen lock, then your ${AppLock.word} is tried.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.padding(top = 12.dp))
+            if (keyLost) OutlinedButton(onClick = { eraseAsk = true }, modifier = Modifier.padding(top = 12.dp)) { Text("Erase and start again") }
             Text("Downloads carry on while Swarm Pro is locked.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 16.dp))
+        }
+    }
+    if (eraseAsk) uk.jj.swarm.ui.ChoiceDialog("Erase and start again?", "Cancel", "Erase", { eraseAsk = false }, { eraseAsk = false; scope.launch { withContext(Dispatchers.Default) { AppLock.eraseAll() } } }) {
+        Text("Swarm Pro erases the vault, your private downloads (with their torrents) and your search and play history, then turns the app lock off. Files in your gallery and torrents saved in public folders are not touched. Nothing erased can be got back.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
+    }
+}
+
+/**
+ * 1.4: how long the PIN or password being typed would hold: a coloured bar, the rating and two crack times, from the
+ * Password Checker app's engine. It informs and never blocks a choice.
+ */
+@Composable
+fun StrengthLine(secret: String) {
+    val ctx = LocalContext.current
+    var reading by remember { mutableStateOf<uk.jj.swarm.check.StrengthMeter.Reading?>(null) }
+    LaunchedEffect(secret) {
+        if (secret.isEmpty()) { reading = null; return@LaunchedEffect }
+        kotlinx.coroutines.delay(150)
+        reading = withContext(Dispatchers.Default) { uk.jj.swarm.check.StrengthMeter.read(ctx.applicationContext, secret) }
+    }
+    val r = reading
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp).semantics { contentDescription = if (r == null) "Strength: not rated yet" else "Strength: ${r.label}" }) {
+        LinearProgressIndicator(progress = { r?.fraction ?: 0f }, modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+            color = if (r == null) MaterialTheme.colorScheme.outlineVariant else androidx.compose.ui.graphics.Color(uk.jj.swarm.check.StrengthMeter.colour(r.score)))
+        if (r == null) Text("Type it to see how long it would hold.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+        else {
+            Text(r.label, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 4.dp))
+            Text("Thief with your phone: ${r.onPhone}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Guessing on a computer: ${r.copiedFile}", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (r.advice.isNotBlank()) Text(r.advice, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -296,7 +427,9 @@ fun LockScreen() {
 /** Choosing a PIN or a password: typed twice. [onDone] gets it and whether it is a password. */
 @Composable
 fun SetPinDialog(onDone: (String, Boolean) -> Unit, onCancel: () -> Unit) {
-    var password by remember { mutableStateOf(AppLock.isPassword && Prefs.lockOn) }
+    // 1.4: on a phone whose security chip can't seal the lock record, only a password is offered, because nothing but its strength protects the lock there.
+    val chipOk = remember { Keyring.chipWorks() }
+    var password by remember { mutableStateOf(!chipOk || (AppLock.isPassword && Prefs.lockOn)) }
     var first by remember { mutableStateOf("") }
     var second by remember { mutableStateOf("") }
     var shown by remember { mutableStateOf(false) }
@@ -306,16 +439,19 @@ fun SetPinDialog(onDone: (String, Boolean) -> Unit, onCancel: () -> Unit) {
     val vt = if (shown) androidx.compose.ui.text.input.VisualTransformation.None else androidx.compose.ui.text.input.PasswordVisualTransformation()
     AlertDialog(onDismissRequest = onCancel, title = { Text(if (password) "Choose a password" else "Choose a PIN") }, text = {
         Column {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (chipOk) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(!password, { if (password) { password = false; first = ""; second = ""; err = "" } }, label = { Text("PIN") })
                 FilterChip(password, { if (!password) { password = true; first = ""; second = ""; err = "" } }, label = { Text("Password") })
             }
+            else Text("This phone's security chip could not be used, so the lock is protected by the password alone. A PIN would be too easy to guess here, so only a password can be set. Make it long. Swarm Pro tries the chip again every time you unlock.",
+                fontSize = 13.sp, color = MaterialTheme.colorScheme.error)
             Text((if (password) "6 to 64 characters: letters, numbers, spaces or symbols. Longer is safer." else "4 to 12 numbers; 6 or more is safer.") +
                 " It is also the key to your vault. There's no way to get it back if you forget it: only clearing Swarm Pro's data in Android Settings, which deletes the vault and your private downloads. Pick one you'll remember.",
                 fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
             OutlinedTextField(first, { if (ok(it)) first = it; err = "" }, label = { Text(if (password) "Password" else "PIN") }, singleLine = true,
                 visualTransformation = vt, keyboardOptions = kb, modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
                 trailingIcon = { IconButton(onClick = { shown = !shown }) { Icon(if (shown) Icons.Filled.VisibilityOff else Icons.Filled.Visibility, if (shown) "Hide" else "Show") } })
+            StrengthLine(first)
             OutlinedTextField(second, { if (ok(it)) second = it; err = "" }, label = { Text(if (password) "Same password again" else "Same PIN again") }, singleLine = true,
                 visualTransformation = vt, keyboardOptions = kb, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
             if (err.isNotEmpty()) Text(err, color = MaterialTheme.colorScheme.error, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))

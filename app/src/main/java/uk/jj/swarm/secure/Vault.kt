@@ -33,37 +33,71 @@ import javax.crypto.spec.GCMParameterSpec
  *  - Fingerprint unlock keeps a second copy of the vault key, wrapped by a chip key that only opens after a strong
  *    fingerprint or face match ([BioKey]).
  *
+ * 1.4:
+ *  - The sealed record has a new form ("SWPIDS02") with its kind authenticated inside the seal. A lock in that form
+ *    expects the wrong-PIN record to exist: if the record is deleted, the longest wait applies instead of the count
+ *    starting again. Locks made by earlier versions are re-sealed in this form on their next correct unlock.
+ *  - On Android 15 and later the seal uses a key that also works only while the phone is unlocked.
+ *  - The optional fingerprint step ("SWPIDP01") puts the sealed record inside one more layer whose key is wrapped
+ *    by a chip key that needs a fingerprint, face or the phone's screen lock for every use ([PresenceKey]). The PIN
+ *    or password can then only be tried after the phone has confirmed it's you.
+ *  - If the security chip can't be used the record is stored unsealed, as before, but that is now reported
+ *    ([chipBound], [chipWorks]) and sealing is tried again at every unlock.
+ *
  * The vault key is in memory only while Swarm Pro is unlocked, and is wiped when it locks.
  */
 object Keyring {
     private val MAGIC = "SWPID001".toByteArray(Charsets.US_ASCII)
     private val SEALED = "SWPIDS01".toByteArray(Charsets.US_ASCII)
+    private val BOUND = "SWPIDS02".toByteArray(Charsets.US_ASCII)
+    private val PRESENCE = "SWPIDP01".toByteArray(Charsets.US_ASCII)
+    private const val BOUND_CONTEXT = "swarmpro-identity-v2"
+    private const val PRESENCE_CONTEXT = "swarmpro-identity-p1"
+    private const val LAYER_AAD = "swarmpro-presence-layer"
     private val PROOF = "Swarm Pro vault v1".toByteArray(Charsets.UTF_8)
     private const val HEADER = 36           // magic 8, salt 16, memory/passes/lanes 12
     val KDF_CHOICES = listOf(Argon2.Params(65536, 3, 1), Argon2.Params(32768, 4, 1))
 
     @Volatile private var master: ByteArray? = null
+    /** The fingerprint step's layer key, in memory only while Swarm Pro is unlocked. */
+    @Volatile private var layer: ByteArray? = null
     @Volatile var epoch = 0L; private set
     private lateinit var app: Context
     lateinit var guard: Guard; private set
     /** Lighter Argon2id settings for the PC tests only, which make many keys. */
     @Volatile var testKdf: List<Argon2.Params>? = null
+    /** Runs just before the vault key is wiped (so records kept under it can be written), and just after it is available. */
+    @Volatile var beforeLock: (() -> Unit)? = null
+    @Volatile var afterUnlock: (() -> Unit)? = null
 
     @Synchronized fun init(ctx: Context) {
         if (::app.isInitialized && app === ctx.applicationContext) return
-        master?.fill(0); master = null
+        master?.fill(0); master = null; layer?.fill(0); layer = null
         app = ctx.applicationContext
         guard = Guard(File(app.filesDir, "secure/guard"), { SystemClock.elapsedRealtime() },
             { try { Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT, -1).toLong() } catch (e: Exception) { -1L } })
+        guard.enforced = { enforcedIdentity() }
     }
 
     private fun idFile() = File(app.filesDir, "secure/identity")
-    private fun seal() = Crypto.seal(app, "swarmpro-lock-v1")
+    private fun seal() = Crypto.seal(app, "swarmpro-lock-v1", "swarmpro-lock-v2")
+    private fun has(b: ByteArray, m: ByteArray) = b.size > m.size + 28 && b.copyOfRange(0, m.size).contentEquals(m)
+    private fun head(): ByteArray = try { val f = idFile(); if (!f.isFile) ByteArray(0) else f.inputStream().use { i -> val b = ByteArray(8); if (i.read(b) == 8) b else ByteArray(0) } } catch (e: Exception) { ByteArray(0) }
+    /** True when the stored record is one that requires the wrong-PIN record to exist. */
+    private fun enforcedIdentity(): Boolean = head().let { it.contentEquals(BOUND) || it.contentEquals(PRESENCE) }
 
     val configured: Boolean get() = idFile().isFile
     val unlocked: Boolean get() = master != null
     /** True when the PIN record is sealed by the security chip (false only if the chip could not be used). */
-    val chipBound: Boolean get() = try { idFile().readBytes().copyOfRange(0, 8).contentEquals(SEALED) } catch (e: Exception) { false }
+    val chipBound: Boolean get() = head().let { it.contentEquals(SEALED) || it.contentEquals(BOUND) || it.contentEquals(PRESENCE) }
+    /** True when unlocking needs the phone's fingerprint or screen lock before the PIN or password is tried. */
+    val presenceRequired: Boolean get() = head().contentEquals(PRESENCE)
+
+    /** Whether this phone's security chip can seal the lock record. Tried with a throwaway record; nothing is kept. */
+    fun chipWorks(): Boolean = try {
+        val s = seal(); val probe = Crypto.random(24)
+        s.openBound(s.sealBound(probe, "swarmpro-probe"), "swarmpro-probe").contentEquals(probe)
+    } catch (e: Exception) { false }
 
     sealed class Result {
         object Ok : Result()
@@ -71,8 +105,11 @@ object Keyring {
         class Wait(val waitMs: Long) : Result()
         object Erased : Result()
         object NoMemory : Result()
+        /** The fingerprint step is on and the phone has not released its key: nothing was tried or counted. */
+        object NeedPresence : Result()
     }
     class NotEnoughMemory : IOException("Not enough free memory to check it. Close other apps and try again.")
+    class PresenceNeeded : IOException("Confirm with your fingerprint or screen lock first")
 
     private fun argon(pin: String, salt: ByteArray, p: Argon2.Params): ByteArray {
         val pw = pin.toByteArray(Charsets.UTF_8)
@@ -95,18 +132,37 @@ object Keyring {
     }
     private fun aad(header: ByteArray) = "swarmpro-key-wrap-v1:" + header.joinToString("") { "%02x".format(it) }
 
+    private fun wrappedLayer(b: ByteArray): ByteArray {
+        require(has(b, PRESENCE)) { "The fingerprint step is not on" }
+        val n = ((b[8].toInt() and 255) shl 8) or (b[9].toInt() and 255)
+        require(n in 29..512 && b.size > 10 + n + 28) { "The PIN record is damaged" }
+        return b.copyOfRange(10, 10 + n)
+    }
+    private fun withLayer(wrapped: ByteArray, l: ByteArray, portable: ByteArray): ByteArray =
+        PRESENCE + byteArrayOf((wrapped.size ushr 8).toByte(), wrapped.size.toByte()) + wrapped + Crypto.gcmEncrypt(seal().sealBound(portable, PRESENCE_CONTEXT), l, LAYER_AAD)
+
+    /** The form to keep: inside the fingerprint step's layer when that is on, otherwise sealed by the chip, or unsealed if the chip can't be used. */
     private fun store(portable: ByteArray) {
-        val bytes = try { SEALED + seal().seal(portable) } catch (e: Exception) { portable }
+        val current = try { if (idFile().isFile) idFile().readBytes() else null } catch (e: Exception) { null }
+        val bytes = if (current != null && has(current, PRESENCE)) {
+            val l = layer ?: throw PresenceNeeded()
+            guard.ensure(); withLayer(wrappedLayer(current), l, portable)
+        } else try { guard.ensure(); BOUND + seal().sealBound(portable, BOUND_CONTEXT) } catch (e: Exception) { portable }
         Crypto.atomicWrite(idFile(), bytes)
     }
-    private fun portable(): ByteArray {
+    private fun portable(l: ByteArray? = layer): ByteArray {
         val b = idFile().readBytes()
-        return if (b.size > 8 && b.copyOfRange(0, 8).contentEquals(SEALED)) seal().open(b.copyOfRange(8, b.size)) else b
+        return when {
+            has(b, PRESENCE) -> { val key = l ?: throw PresenceNeeded(); val n = wrappedLayer(b).size; seal().openBound(Crypto.gcmDecrypt(b.copyOfRange(10 + n, b.size), key, LAYER_AAD), PRESENCE_CONTEXT) }
+            has(b, BOUND) -> seal().openBound(b.copyOfRange(8, b.size), BOUND_CONTEXT)
+            has(b, SEALED) -> seal().open(b.copyOfRange(8, b.size))
+            else -> b
+        }
     }
 
-    /** Opens the vault key with [pin]; throws on a wrong PIN. Does not touch the wrong-PIN count. */
-    private fun open(pin: String): ByteArray {
-        val b = portable()
+    /** Opens the vault key with [pin]; throws on a wrong PIN. Does not touch the wrong-PIN count. Also gives the password-only record. */
+    private fun open(pin: String, l: ByteArray? = layer): Pair<ByteArray, ByteArray> {
+        val b = portable(l)
         require(b.size >= HEADER + 60 + 28 && b.copyOfRange(0, 8).contentEquals(MAGIC)) { "The PIN record is damaged" }
         val bb = ByteBuffer.wrap(b, 24, 12)
         val p = Argon2.Params(bb.int, bb.int, bb.int)
@@ -116,7 +172,7 @@ object Keyring {
         try {
             val k = Crypto.gcmDecrypt(b.copyOfRange(HEADER, HEADER + 60), wrap, aad(header))
             proof(b, k)
-            return k
+            return k to b
         } finally { wrap.fill(0) }
     }
     private fun proof(b: ByteArray, k: ByteArray) {
@@ -124,30 +180,46 @@ object Keyring {
     }
 
     /** Sets up the lock with a new vault key (turning the app lock on). */
-    @Synchronized fun create(pin: String) {
-        val k = Crypto.random(32)
-        store(build(k, pin))
-        guard.succeeded()
-        BioKey.disable(app)
-        master?.fill(0); master = k; epoch++
+    fun create(pin: String) {
+        synchronized(this) {
+            val k = Crypto.random(32)
+            idFile().delete(); layer?.fill(0); layer = null
+            store(build(k, pin))
+            guard.succeeded()
+            BioKey.disable(app); PresenceKey.delete()
+            master?.fill(0); master = k; epoch++
+        }
+        try { afterUnlock?.invoke() } catch (e: Exception) { }
     }
 
-    /** Tries a PIN. On success the vault key is in memory until [lockNow]. */
-    fun unlock(pin: String, erase: (() -> Unit)? = null): Result {
+    /** Tries a PIN. On success the vault key is in memory until [lockNow]. [layerKey] is the fingerprint step's key, when that is on. */
+    fun unlock(pin: String, layerKey: ByteArray? = null, erase: (() -> Unit)? = null): Result {
+        if (presenceRequired && layerKey == null) return Result.NeedPresence
         val wait = guard.remaining(); if (wait > 0) return Result.Wait(wait)
-        val k = try { open(pin) } catch (e: NotEnoughMemory) { return Result.NoMemory } catch (e: Exception) {
+        val (k, record) = try { open(pin, layerKey) } catch (e: NotEnoughMemory) { return Result.NoMemory } catch (e: PresenceNeeded) { return Result.NeedPresence } catch (e: Exception) {
             if (guard.failed()) { erase?.invoke(); guard.resetAfterErase(); return Result.Erased }
             return Result.Wrong(guard.remaining())
         }
         guard.succeeded()
-        synchronized(this) { master?.fill(0); master = k; epoch++ }
+        synchronized(this) {
+            master?.fill(0); master = k; epoch++
+            layer?.fill(0); layer = if (presenceRequired) layerKey?.clone() else null
+            // A record sealed the earlier way, or one the chip could not seal before, is stored again in the current form.
+            val h = head()
+            if (!h.contentEquals(BOUND) && !h.contentEquals(PRESENCE)) try {
+                guard.ensure()
+                val sealed = BOUND + seal().sealBound(record, BOUND_CONTEXT)
+                check(seal().openBound(sealed.copyOfRange(8, sealed.size), BOUND_CONTEXT).contentEquals(record))
+                Crypto.atomicWrite(idFile(), sealed)
+            } catch (e: Exception) { }
+        }
+        try { afterUnlock?.invoke() } catch (e: Exception) { }
         return Result.Ok
     }
-
     /** Checks a PIN without unlocking anything new (to confirm it's you). Counts as a try. */
     fun verify(pin: String, erase: (() -> Unit)? = null): Result {
         val wait = guard.remaining(); if (wait > 0) return Result.Wait(wait)
-        return try { open(pin).fill(0); guard.succeeded(); Result.Ok } catch (e: NotEnoughMemory) { Result.NoMemory } catch (e: Exception) {
+        return try { open(pin).first.fill(0); guard.succeeded(); Result.Ok } catch (e: NotEnoughMemory) { Result.NoMemory } catch (e: PresenceNeeded) { Result.NeedPresence } catch (e: Exception) {
             if (guard.failed()) { erase?.invoke(); guard.resetAfterErase(); Result.Erased } else Result.Wrong(guard.remaining())
         }
     }
@@ -155,23 +227,111 @@ object Keyring {
     /** A new PIN for the same vault key. Needs Swarm Pro unlocked. */
     @Synchronized fun changePin(pin: String) { val k = master ?: error("Locked"); store(build(k, pin)) }
 
-    /** Unlocks with a vault key released by a fingerprint. */
-    @Synchronized fun unlockWith(k: ByteArray): Boolean {
-        return try { proof(portable(), k); master?.fill(0); master = k.clone(); epoch++; guard.succeeded(); true } catch (e: Exception) { false } finally { k.fill(0) }
+    /** Unlocks with a vault key released by a fingerprint. Not available while the fingerprint step is on, which makes the PIN compulsory. */
+    fun unlockWith(k: ByteArray): Boolean {
+        val ok = synchronized(this) {
+            try { check(!presenceRequired); proof(portable(), k); master?.fill(0); master = k.clone(); epoch++; guard.succeeded(); true } catch (e: Exception) { false } finally { k.fill(0) }
+        }
+        if (ok) try { afterUnlock?.invoke() } catch (e: Exception) { }
+        return ok
     }
 
-    @Synchronized fun lockNow() { master?.fill(0); master = null; epoch++ }
+    /** The fingerprint step's layer key as wrapped by the phone's authentication-bound chip key. */
+    fun presenceWrapped(): ByteArray = wrappedLayer(idFile().readBytes())
+
+    /**
+     * Turns the fingerprint step on. [wrapped] is [l] as encrypted by the phone's authentication-bound chip key.
+     * Needs Swarm Pro unlocked and the record sealed by the chip. Fingerprint-only unlock is turned off.
+     */
+    @Synchronized fun enablePresence(wrapped: ByteArray, l: ByteArray) {
+        val k = master ?: error("Unlock Swarm Pro first")
+        require(l.size == 32 && wrapped.size in 29..512)
+        check(!presenceRequired) { "The fingerprint step is already on" }
+        val p = portable(); proof(p, k)
+        guard.ensure()
+        val out = withLayer(wrapped, l, p)
+        val n = wrappedLayer(out).size
+        check(seal().openBound(Crypto.gcmDecrypt(out.copyOfRange(10 + n, out.size), l, LAYER_AAD), PRESENCE_CONTEXT).contentEquals(p)) { "The fingerprint step could not be verified" }
+        Crypto.atomicWrite(idFile(), out)
+        layer?.fill(0); layer = l.clone()
+        BioKey.disable(app)
+    }
+
+    /** Turns the fingerprint step off again. Needs Swarm Pro unlocked. */
+    @Synchronized fun disablePresence() {
+        val k = master ?: error("Unlock Swarm Pro first")
+        if (!presenceRequired) return
+        val p = portable(); proof(p, k)
+        val sealed = BOUND + seal().sealBound(p, BOUND_CONTEXT)
+        Crypto.atomicWrite(idFile(), sealed)
+        layer?.fill(0); layer = null
+        PresenceKey.delete()
+    }
+
+    fun lockNow() {
+        // Outside the monitor: the hook writes records with the vault key, on a path that can also be waiting for this monitor.
+        if (master != null) try { beforeLock?.invoke() } catch (e: Exception) { }
+        synchronized(this) { master?.fill(0); master = null; layer?.fill(0); layer = null; epoch++ }
+    }
 
     /** A copy of the vault key for one job; the caller wipes it. Throws when locked. */
     @Synchronized fun key(): ByteArray = master?.clone() ?: throw IllegalStateException("Swarm Pro is locked")
 
-    /** Removes the PIN record and the fingerprint key (app lock turned off, or erased). */
-    @Synchronized fun destroy() {
+    /** Removes the PIN record and the fingerprint keys (app lock turned off, or erased). */
+    fun destroy() {
         lockNow()
-        idFile().delete()
-        BioKey.disable(app)
-        if (!Crypto.testRun) (seal() as? ChipSeal)?.delete()
+        synchronized(this) {
+            idFile().delete()
+            BioKey.disable(app); PresenceKey.delete()
+            if (!Crypto.testRun) (seal() as? ChipSeal)?.delete()
+        }
     }
+}
+
+/**
+ * 1.4: the chip key behind the optional fingerprint step. It can only be used straight after a fingerprint, face
+ * match or the phone's own screen lock (on Android 10, a fingerprint or face match only), so with the step on the
+ * phone itself decides whether a PIN or password may be tried at all. If the phone's screen lock is removed,
+ * Android deletes the key and the lock can no longer be opened.
+ */
+object PresenceKey {
+    private const val ALIAS = "swarmpro-presence-v1"
+    private fun store() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    fun delete() { if (!Crypto.testRun) try { store().deleteEntry(ALIAS) } catch (e: Exception) { } }
+
+    /** Makes the key and returns a cipher for the prompt, to wrap the layer key. */
+    fun enrolCipher(): Cipher {
+        delete()
+        fun spec(strongBox: Boolean): KeyGenParameterSpec {
+            val b = KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setKeySize(256)
+                .setUserAuthenticationRequired(true)
+                // Adding a fingerprint needs the phone's screen lock anyway, so it does not have to destroy this key (Android 11 and later).
+                .setInvalidatedByBiometricEnrollment(Build.VERSION.SDK_INT < 30)
+                .setIsStrongBoxBacked(strongBox)
+            if (Build.VERSION.SDK_INT >= 30) b.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG or KeyProperties.AUTH_DEVICE_CREDENTIAL)
+            else @Suppress("DEPRECATION") b.setUserAuthenticationValidityDurationSeconds(-1)
+            return b.build()
+        }
+        val g = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        val key = try { g.init(spec(true)); g.generateKey() } catch (e: Exception) { delete(); g.init(spec(false)); g.generateKey() }
+        return Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key) }
+    }
+
+    /** What happened when the key was asked for. */
+    sealed class Opening {
+        class Ready(val cipher: Cipher) : Opening()
+        /** The key has gone for good: the phone's screen lock was removed or reset. */
+        object Lost : Opening()
+        class Failed(val message: String) : Opening()
+    }
+
+    /** A cipher for the prompt, to release the layer key from [wrapped] (nonce then ciphertext). */
+    fun openCipher(wrapped: ByteArray): Opening = try {
+        val key = try { store().getKey(ALIAS, null) as? SecretKey } catch (e: java.security.UnrecoverableKeyException) { null } catch (e: java.security.KeyStoreException) { null }
+        if (key == null) Opening.Lost
+        else Opening.Ready(Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, wrapped.copyOfRange(0, 12))) })
+    } catch (e: KeyPermanentlyInvalidatedException) { Opening.Lost } catch (e: Exception) { Opening.Failed(e.message ?: "try again") }
 }
 
 /** Fingerprint or face unlock that releases the vault key, through a chip key that needs a strong match each time. */
@@ -217,10 +377,14 @@ object BioKey {
 object Vault {
     const val BLOCK = 1024 * 1024
     private const val REC = 4 + BLOCK + 28
-    data class Item(val id: String, val name: String, val size: Long, val added: Long, val torrent: String)
+    /** [fileKey] is set for a file sealed by itself (1.4 auto-seal): its own key, kept inside the encrypted record. */
+    class Item(val id: String, val name: String, val size: Long, val added: Long, val torrent: String, val fileKey: ByteArray? = null)
 
     fun root(ctx: Context) = File(ctx.applicationContext.filesDir, "vault").apply { mkdirs() }
-    fun count(ctx: Context): Int = root(ctx).listFiles { f -> f.name.endsWith(".meta") }?.size ?: 0
+    /** Sealed files, including ones sealed while locked that are waiting for the next unlock to be listed. */
+    fun count(ctx: Context): Int = root(ctx).listFiles { f -> f.name.endsWith(".meta") || f.name.endsWith(".box") }?.size ?: 0
+    /** How many were sealed while Swarm Pro was locked and will appear at the next unlock. */
+    fun waiting(ctx: Context): Int = root(ctx).listFiles { f -> f.name.endsWith(".box") }?.size ?: 0
 
     private fun bodyAad(id: String, block: Long, n: Int) = "$id/body/$block/$n"
 
@@ -231,7 +395,8 @@ object Vault {
                 val id = m.name.removeSuffix(".meta")
                 try {
                     val o = JSONObject(String(Crypto.gcmDecrypt(m.readBytes(), k, "$id/meta"), Charsets.UTF_8))
-                    if (File(root(ctx), "$id.data").isFile) Item(id, o.getString("name"), o.getLong("size"), o.optLong("added"), o.optString("torrent")) else null
+                    val fk = o.optString("fk").takeIf { it.isNotEmpty() }?.let { android.util.Base64.decode(it, android.util.Base64.NO_WRAP) }
+                    if (File(root(ctx), "$id.data").isFile) Item(id, o.getString("name"), o.getLong("size"), o.optLong("added"), o.optString("torrent"), fk) else null
                 } catch (e: Exception) { null }
             }.sortedByDescending { it.added }
         } finally { k.fill(0) }
@@ -285,6 +450,76 @@ object Vault {
         }
     }
 
+    /**
+     * 1.4: seals [src] without needing the vault key, so a download can be sealed while Swarm Pro is locked.
+     * The file gets its own random key; that key and the file's details are locked into "<id>.box" with the vault's
+     * public key ([SealBox]), which only the vault key can open. At the next unlock [adopt] turns each box into an
+     * ordinary vault record. As with [add], the sealed copy is read back and checked before this returns.
+     */
+    fun addBoxed(ctx: Context, src: File, torrent: String = "", progress: (Long) -> Unit = {}): String {
+        require(src.isFile) { "That file isn't there" }
+        val pub = SealBox.publicKey(ctx) ?: throw IOException("The vault isn't ready to seal files yet. Unlock Swarm Pro once.")
+        val k = Crypto.random(32)
+        val id = UUID.randomUUID().toString()
+        val dir = root(ctx)
+        val body = File(dir, "$id.data"); val box = File(dir, "$id.box"); val part = File(dir, "$id.partial")
+        var ok = false
+        try {
+            val want = MessageDigest.getInstance("SHA-256")
+            var total = 0L
+            DataOutputStream(part.outputStream().buffered(1 shl 20)).use { out ->
+                src.inputStream().buffered(1 shl 20).use { input ->
+                    val buf = ByteArray(BLOCK); var block = 0L
+                    try {
+                        while (true) {
+                            var n = 0
+                            while (n < BLOCK) { val r = input.read(buf, n, BLOCK - n); if (r < 0) break; n += r }
+                            out.writeInt(n)
+                            val chunk = buf.copyOf(n)
+                            want.update(chunk)
+                            out.write(Crypto.gcmEncrypt(chunk, k, bodyAad(id, block, n))); chunk.fill(0)
+                            total += n; block++; progress(total)
+                            if (n == 0) break
+                        }
+                    } finally { buf.fill(0) }
+                }
+            }
+            require(total == src.length()) { "The file changed while it was being sealed" }
+            val got = MessageDigest.getInstance("SHA-256")
+            Reader(part, id, k.clone(), Keyring.epoch, false).use { r -> val b = ByteArray(1 shl 16); var pos = 0L; while (pos < total) { val n = r.read(pos, b, 0, b.size); if (n <= 0) break; got.update(b, 0, n); pos += n } }
+            require(MessageDigest.isEqual(want.digest(), got.digest())) { "The sealed copy didn't match. The original is untouched." }
+            val o = JSONObject().put("name", src.name).put("size", total).put("added", System.currentTimeMillis()).put("torrent", torrent)
+                .put("fk", android.util.Base64.encodeToString(k, android.util.Base64.NO_WRAP))
+            Crypto.atomicWrite(box, SealBox.seal(pub, o.toString().toByteArray(Charsets.UTF_8), id))
+            if (!part.renameTo(body)) throw IOException("Could not finish sealing")
+            ok = true
+            return id
+        } finally {
+            part.delete()
+            if (!ok) { body.delete(); box.delete() }
+            k.fill(0)
+        }
+    }
+
+    /** Turns files sealed while locked into ordinary vault records. Needs Swarm Pro unlocked. Returns how many. */
+    fun adopt(ctx: Context): Int {
+        val boxes = root(ctx).listFiles { f -> f.name.endsWith(".box") }.orEmpty()
+        if (boxes.isEmpty()) return 0
+        val k = Keyring.key()
+        var n = 0
+        try {
+            for (b in boxes) try {
+                val id = b.name.removeSuffix(".box")
+                if (!File(root(ctx), "$id.data").isFile) { b.delete(); continue }
+                val clear = SealBox.open(ctx, k, b.readBytes(), id)
+                JSONObject(String(clear, Charsets.UTF_8)).getString("name")       // must parse before it replaces the box
+                Crypto.atomicWrite(File(root(ctx), "$id.meta"), Crypto.gcmEncrypt(clear, k, "$id/meta"))
+                clear.fill(0); b.delete(); n++
+            } catch (e: Exception) { android.util.Log.w("SwarmPro", "vault box", e) }
+        } finally { k.fill(0) }
+        return n
+    }
+
     /** Puts a normal copy of [item] in [dir], under a free name. Returns the new file. */
     fun export(ctx: Context, item: Item, dir: File, progress: (Long) -> Unit = {}): File {
         dir.mkdirs()
@@ -292,7 +527,7 @@ object Vault {
         val part = File(dir, ".${out.name}.swarm-part")
         val k = Keyring.key()
         try {
-            reader(File(root(ctx), "${item.id}.data"), item.id, k.clone()).use { r ->
+            reader(File(root(ctx), "${item.id}.data"), item.id, item.fileKey?.clone() ?: k.clone()).use { r ->
                 part.outputStream().buffered(1 shl 20).use { o ->
                     val b = ByteArray(1 shl 20); var pos = 0L
                     while (pos < item.size) { val n = r.read(pos, b, 0, b.size); if (n <= 0) break; o.write(b, 0, n); pos += n; progress(pos) }
@@ -308,26 +543,26 @@ object Vault {
     /** Deletes an item from the vault. */
     fun remove(ctx: Context, item: Item): Boolean {
         val d = File(root(ctx), "${item.id}.data"); val m = File(root(ctx), "${item.id}.meta")
-        d.delete(); m.delete()
+        d.delete(); m.delete(); File(root(ctx), "${item.id}.box").delete()
         return !d.exists() && !m.exists()
     }
 
     /** Everything in the vault goes (after too many wrong PINs, with Erase turned on). */
     fun wipe(ctx: Context) { root(ctx).listFiles()?.forEach { it.delete() } }
 
-    fun reader(ctx: Context, item: Item): Reader = reader(File(root(ctx), "${item.id}.data"), item.id, Keyring.key())
+    fun reader(ctx: Context, item: Item): Reader { val k = Keyring.key(); return reader(File(root(ctx), "${item.id}.data"), item.id, item.fileKey?.clone()?.also { k.fill(0) } ?: k) }
     private fun reader(f: File, id: String, key: ByteArray) = Reader(f, id, key, Keyring.epoch)
 
     /**
      * Reads a sealed file from any point, a block at a time. Stops working as soon as Swarm Pro locks (the vault key
      * changes epoch), so a sealed video can't keep playing behind the lock screen.
      */
-    class Reader(file: File, private val id: String, private val key: ByteArray, private val epoch: Long) : AutoCloseable {
+    class Reader(file: File, private val id: String, private val key: ByteArray, private val epoch: Long, private val stopOnLock: Boolean = true) : AutoCloseable {
         private val raf = RandomAccessFile(file, "r")
         private var cached = -1L
         private var clear = ByteArray(0)
         fun read(pos: Long, buf: ByteArray, off: Int, len: Int): Int {
-            if (Keyring.epoch != epoch) throw IOException("Swarm Pro locked")
+            if (stopOnLock && Keyring.epoch != epoch) throw IOException("Swarm Pro locked")
             val block = pos / BLOCK
             if (block != cached) load(block)
             val at = (pos - block * BLOCK).toInt()

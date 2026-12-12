@@ -22,6 +22,9 @@ import javax.crypto.spec.SecretKeySpec
 interface DeviceSeal {
     fun seal(data: ByteArray): ByteArray
     fun open(sealed: ByteArray): ByteArray
+    /** 1.4: seals with [context] bound in, so a sealed record can't be relabelled as an older, laxer kind. */
+    fun sealBound(data: ByteArray, context: String): ByteArray = seal(data)
+    fun openBound(sealed: ByteArray, context: String): ByteArray = open(sealed)
 }
 
 /**
@@ -29,16 +32,51 @@ interface DeviceSeal {
  * trusted execution environment. It can't be exported and needs no fingerprint or PIN, so Swarm Pro can keep
  * downloading while locked. It is lost only with Swarm Pro's data or a factory reset. (As in Torus File Manager.)
  */
-class ChipSeal(private val alias: String) : DeviceSeal {
+class ChipSeal(private val alias: String, private val unlockedAlias: String? = null) : DeviceSeal {
     private fun store() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+    @Volatile private var unlockedUsable: Boolean? = null
+    private fun generate(name: String, unlockedOnly: Boolean): SecretKey {
+        fun spec(strongBox: Boolean) = KeyGenParameterSpec.Builder(name, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setKeySize(256)
+            .setRandomizedEncryptionRequired(true).setIsStrongBoxBacked(strongBox).apply { if (unlockedOnly) setUnlockedDeviceRequired(true) }.build()
+        val g = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        return try { g.init(spec(true)); g.generateKey() } catch (_: StrongBoxUnavailableException) { g.init(spec(false)); g.generateKey() }
+    }
     private fun key(create: Boolean): SecretKey {
         (store().getKey(alias, null) as? SecretKey)?.let { return it }
         check(create) { "The security chip's key for Swarm Pro is not available" }
-        fun spec(strongBox: Boolean) = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setKeySize(256)
-            .setRandomizedEncryptionRequired(true).setIsStrongBoxBacked(strongBox).build()
-        val g = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        return try { g.init(spec(true)); g.generateKey() } catch (_: StrongBoxUnavailableException) { g.init(spec(false)); g.generateKey() }
+        return generate(alias, false)
+    }
+    /**
+     * 1.4: on Android 15 and later the app lock's record is sealed by a key that also works only while the phone is
+     * unlocked. Earlier Android versions can't make or use such a key without a screen lock and delete it when the
+     * screen lock is removed, so they keep the ordinary key. The key is made and tried once before it is relied on.
+     * The data key ([DataKey]) never uses this, so downloads carry on while the phone is locked.
+     */
+    private fun unlockedKey(create: Boolean): SecretKey? {
+        val name = unlockedAlias ?: return null
+        if (Build.VERSION.SDK_INT < 35) return null
+        (store().getKey(name, null) as? SecretKey)?.let { return it }
+        if (!create || unlockedUsable == false) return null
+        return try {
+            val k = generate(name, true); val probe = ByteArray(16) { it.toByte() }
+            val c = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, k) }; val sealed = c.doFinal(probe)
+            val back = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, k, GCMParameterSpec(128, c.iv)) }.doFinal(sealed)
+            check(back.contentEquals(probe)); unlockedUsable = true; k
+        } catch (e: Exception) { unlockedUsable = false; try { store().deleteEntry(name) } catch (_: Exception) { }; null }
+    }
+    /** Layout: key number (1 or 2), nonce (12), ciphertext and tag. The context and key number are authenticated. */
+    override fun sealBound(data: ByteArray, context: String): ByteArray {
+        val strict = unlockedKey(true); val id: Byte = if (strict != null) 2 else 1
+        val c = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, strict ?: key(true)); updateAAD(context.toByteArray(Charsets.UTF_8) + id) }
+        val iv = c.iv; require(iv.size == 12); return byteArrayOf(id) + iv + c.doFinal(data)
+    }
+    override fun openBound(sealed: ByteArray, context: String): ByteArray {
+        require(sealed.size > 29) { "Sealed record is damaged" }
+        val id = sealed[0]
+        val k = when (id.toInt()) { 1 -> key(false); 2 -> unlockedKey(false) ?: error("The security chip's key for Swarm Pro is not available"); else -> error("Sealed record is damaged") }
+        val c = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, k, GCMParameterSpec(128, sealed.copyOfRange(1, 13))); updateAAD(context.toByteArray(Charsets.UTF_8) + id) }
+        return c.doFinal(sealed.copyOfRange(13, sealed.size))
     }
     override fun seal(data: ByteArray): ByteArray {
         val c = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key(true)) }
@@ -49,14 +87,16 @@ class ChipSeal(private val alias: String) : DeviceSeal {
         val c = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, key(false), GCMParameterSpec(128, sealed.copyOfRange(0, 12))) }
         return c.doFinal(sealed.copyOfRange(12, sealed.size))
     }
-    fun delete() { try { store().deleteEntry(alias) } catch (_: Exception) { } }
+    fun delete() { try { store().deleteEntry(alias) } catch (_: Exception) { }; if (unlockedAlias != null) try { store().deleteEntry(unlockedAlias) } catch (_: Exception) { } }
 }
 
 /** Only for the PC test run, where there is no Keystore: a key kept in a file beside the data. Never used on a phone. */
 class TestSeal(private val file: File) : DeviceSeal {
     private fun key(): ByteArray { if (!file.isFile) { file.parentFile?.mkdirs(); file.writeBytes(Crypto.random(32)) }; return file.readBytes() }
-    override fun seal(data: ByteArray): ByteArray = Crypto.gcmEncrypt(data, key(), "test-seal")
+    override fun seal(data: ByteArray): ByteArray { check(!Crypto.testChipBroken) { "chip unavailable" }; return Crypto.gcmEncrypt(data, key(), "test-seal") }
     override fun open(sealed: ByteArray): ByteArray = Crypto.gcmDecrypt(sealed, key(), "test-seal")
+    override fun sealBound(data: ByteArray, context: String): ByteArray { check(!Crypto.testChipBroken) { "chip unavailable" }; return byteArrayOf(1) + Crypto.gcmEncrypt(data, key(), "test-seal:$context") }
+    override fun openBound(sealed: ByteArray, context: String): ByteArray = Crypto.gcmDecrypt(sealed.copyOfRange(1, sealed.size), key(), "test-seal:$context")
 }
 
 object Crypto {
@@ -66,7 +106,10 @@ object Crypto {
     /** True in the PC test run (Robolectric). */
     val testRun: Boolean get() = Build.FINGERPRINT == "robolectric"
 
-    fun seal(ctx: Context, alias: String): DeviceSeal = if (testRun) TestSeal(File(ctx.filesDir, "secure/test-$alias.key")) else ChipSeal(alias)
+    fun seal(ctx: Context, alias: String, unlockedAlias: String? = null): DeviceSeal = if (testRun) TestSeal(File(ctx.filesDir, "secure/test-$alias.key")) else ChipSeal(alias, unlockedAlias)
+
+    /** PC tests only: makes the next seals fail, to stand in for a phone whose security chip can't be used. */
+    @Volatile var testChipBroken = false
 
     /** AES-256-GCM: iv (12) + ciphertext + tag (16). The [aad] binds the data to what it is, so records can't be swapped. */
     fun gcmEncrypt(data: ByteArray, key: ByteArray, aad: String): ByteArray {
@@ -113,7 +156,10 @@ object DataKey {
             val k = try {
                 when {
                     b.size > 8 && b.copyOfRange(0, 8).contentEquals(MAGIC) -> seal.open(b.copyOfRange(8, b.size)).also { chipBacked = true }
-                    b.size == 40 && b.copyOfRange(0, 8).contentEquals(PLAIN) -> b.copyOfRange(8, 40).also { chipBacked = false }
+                    b.size == 40 && b.copyOfRange(0, 8).contentEquals(PLAIN) -> b.copyOfRange(8, 40).also { k ->
+                        // 1.4: a key that could not be chip-sealed before is tried again each time Swarm Pro starts.
+                        chipBacked = try { check(!Crypto.testChipBroken); Crypto.atomicWrite(f, MAGIC + seal.seal(k)); true } catch (e: Exception) { false }
+                    }
                     else -> null
                 }
             } catch (e: Exception) { android.util.Log.w("SwarmPro", "data key", e); null }
@@ -123,7 +169,7 @@ object DataKey {
             f.renameTo(File(f.parentFile, "data.key.lost-" + System.currentTimeMillis()))
         }
         val k = Crypto.random(32)
-        val stored = try { MAGIC + seal.seal(k) } catch (e: Exception) { chipBacked = false; PLAIN + k }
+        val stored = try { check(!Crypto.testChipBroken); MAGIC + seal.seal(k) } catch (e: Exception) { chipBacked = false; PLAIN + k }
         Crypto.atomicWrite(f, stored)
         key = k; return k
     }

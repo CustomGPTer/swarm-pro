@@ -15,6 +15,11 @@ import java.util.UUID
  * private storage, outside the vault folder, so it is not part of backups.
  */
 class Guard(private val file:File,private val elapsed:()->Long,private val bootId:()->Long) {
+    /**
+     * 1.4: true when the lock record says this record must exist. A missing record then counts as the longest
+     * wait, so deleting the record cannot hand back unlimited tries. Set by [Keyring].
+     */
+    @Volatile var enforced:()->Boolean={false}
     class LockedOut(val remainingMs:Long):IllegalStateException("Too many wrong PINs. Try again in ${describe(remainingMs)}.")
     class Erased:IllegalStateException("Too many wrong PINs. Swarm Pro has erased its private files, as set in its options.")
     companion object {
@@ -39,7 +44,10 @@ class Guard(private val file:File,private val elapsed:()->Long,private val bootI
     private data class State(val failures:Int,val waitMs:Long,val start:Long,val boot:Long,val erase:Boolean)
     private fun read():State=runCatching{val m=file.readLines(Charsets.UTF_8).filter{'=' in it}.associate{it.substringBefore('=') to it.substringAfter('=')};require(m["v"]=="1");State(m.getValue("failures").toInt(),m.getValue("waitMs").toLong(),m.getValue("start").toLong(),m.getValue("boot").toLong(),m.getValue("erase").toBoolean())}.getOrElse{
         // A damaged record must never unlock the limits: treat it as the longest wait.
-        if(file.exists())State(ERASE_AFTER-1,waitFor(ERASE_AFTER),elapsed(),bootId(),false).also{runCatching{write(it)}} else State(0,0,0,-1,false)}
+        // So must a record that has gone missing while the lock expects one (1.4).
+        if(file.exists()||runCatching{enforced()}.getOrDefault(true))State(ERASE_AFTER-1,waitFor(ERASE_AFTER),elapsed(),bootId(),false).also{runCatching{write(it)}} else State(0,0,0,-1,false)}
+    /** Makes sure the record exists before the lock starts to depend on it. Never resets an existing record. */
+    @Synchronized fun ensure(){if(!file.exists())write(State(0,0,0,-1,false));check(file.isFile){"The wrong-PIN record could not be saved"}}
     private fun write(s:State){file.parentFile?.mkdirs();val part=File(file.parentFile,"${file.name}-${UUID.randomUUID()}.partial");try{FileOutputStream(part).use{it.write("v=1\nfailures=${s.failures}\nwaitMs=${s.waitMs}\nstart=${s.start}\nboot=${s.boot}\nerase=${s.erase}\n".toByteArray(Charsets.UTF_8));it.fd.sync()};Files.move(part.toPath(),file.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)}finally{part.delete()}}
     @get:Synchronized val failures:Int get()=read().failures
     @get:Synchronized val eraseEnabled:Boolean get()=read().erase
