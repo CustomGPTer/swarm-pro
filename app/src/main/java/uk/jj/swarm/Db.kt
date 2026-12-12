@@ -296,6 +296,14 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
     fun forgetOrigin(hash: String, idx: Int) { store.change { moved.remove("$hash/$idx") } }
     fun forgetOrigins(hash: String) { store.change { moved.keys.removeAll { it.startsWith("$hash/") } } }
 
+    // ---- 1.5: files of a torrent that were sealed into the vault or deleted (kept beside the moved records, with an
+    // empty "now" so they are never taken for a moved file). The Files tab shows them, and Download all leaves them out.
+    fun markGone(hash: String, idx: Int, why: String) { store.change { moved["$hash/$idx"] = uk.jj.swarm.secure.PrivateStore.Moved(hash, idx, "#$why", "") } }
+    fun goneFiles(hash: String): Map<Int, String> = store.read {
+        moved.values.filter { it.hash == hash && it.now.isEmpty() && it.orig.startsWith("#") }.associate { it.idx to it.orig.removePrefix("#") }
+    }
+    fun forgetGone(hash: String, idx: Collection<Int>) { store.change { idx.forEach { i -> moved["$hash/$i"]?.takeIf { it.now.isEmpty() && it.orig.startsWith("#") }?.let { moved.remove("$hash/$i") } } } }
+
     /** A file moved: its play position goes with it. */
     fun movePath(from: String, to: String) { store.change { positions.remove(from)?.let { positions[to] = it } } }
     /** Files deleted: Swarm forgets everything it knew about them. */

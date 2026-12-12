@@ -73,7 +73,7 @@ private fun granted(ctx: Context, video: Boolean): Boolean {
 }
 
 /** Finished files of the torrents in the list (and loose ones in Swarm's folders) that [want] picks out. */
-private fun swarmFiles(ctx: Context, want: (String) -> Boolean): List<SwVideo> {
+internal fun swarmFiles(ctx: Context, want: (String) -> Boolean): List<SwVideo> {
     val out = LinkedHashMap<String, SwVideo>()
     val db = Db.get(ctx)
     try {

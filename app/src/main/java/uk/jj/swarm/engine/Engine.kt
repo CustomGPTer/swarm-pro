@@ -63,7 +63,8 @@ data class TItem(
 }
 
 data class Global(val dl: Long = 0, val ul: Long = 0, val dhtNodes: Long = 0, val downloading: Int = 0, val seeding: Int = 0)
-data class TFile(val index: Int, val path: String, val size: Long, val done: Long, val priority: Int)
+/** One file of a torrent. [gone] is "sealed" or "deleted" for a file taken out of the torrent that way (1.5), else null. */
+data class TFile(val index: Int, val path: String, val size: Long, val done: Long, val priority: Int, val gone: String? = null)
 data class PeerRow(val ip: String, val client: String, val dl: Int, val ul: Int, val progress: Float)
 data class Meta(val name: String, val size: Long, val files: List<Pair<String, Long>>, val seeds: Int = -1, val peers: Int = -1)
 data class StreamInfo(val hash: String, val fileIndex: Int, val file: File, val size: Long, val fileOffset: Long, val pieceLength: Int, val numPieces: Int) {
@@ -915,7 +916,7 @@ object Engine {
      * Deletes one file of a torrent and leaves no trace of it. The torrent stops fetching it and stops sharing (it can't
      * share a file that is gone). If nothing else of the torrent is wanted, the whole torrent goes, as with Delete.
      */
-    fun deleteFile(hash: String, index: Int): List<File> {
+    fun deleteFile(hash: String, index: Int, why: String = "deleted"): List<File> {
         val h = find(hash) ?: return emptyList()
         val ti = h.torrentFile() ?: return emptyList()
         val fs = ti.files()
@@ -925,6 +926,7 @@ object Engine {
         h.filePriority(index, Priority.IGNORE)
         reg[hash]?.let { if (it.completed) { it.seedDone = true; it.forceSeed = false; db.saveTorrent(it) } }
         db.forgetOrigin(hash, index); renamed[hash]?.remove(index)
+        db.markGone(hash, index, why)   // 1.5: the Files tab says "In vault" or "Deleted", and Download all leaves it out
         return uk.jj.swarm.Store.wipe(app, listOf(f))
     }
 
@@ -1188,13 +1190,32 @@ object Engine {
         val fs = ti.files()
         val prog = try { h.fileProgress() } catch (t: Throwable) { LongArray(0) }
         val prios = try { h.filePriorities() } catch (t: Throwable) { emptyArray<Priority>() }
+        val gone = try { db.goneFiles(hash) } catch (t: Throwable) { emptyMap() }
         return (0 until fs.numFiles()).filter { !fs.padFileAt(it) }.map { i ->
-            TFile(i, fs.filePath(i), fs.fileSize(i), prog.getOrElse(i) { 0 }, prios.getOrNull(i)?.swig()?.toInt() ?: 4)
+            val p = prios.getOrNull(i)?.swig()?.toInt() ?: 4
+            TFile(i, fs.filePath(i), fs.fileSize(i), prog.getOrElse(i) { 0 }, p, if (p == 0) gone[i] else null)
         }
     }
 
     fun setFilePriority(hash: String, index: Int, wanted: Boolean, high: Boolean = false) {
         find(hash)?.filePriority(index, if (!wanted) Priority.IGNORE else if (high) Priority.TOP_PRIORITY else Priority.DEFAULT)
+        if (wanted) db.forgetGone(hash, listOf(index))
+    }
+
+    /**
+     * 1.5: sets many files at once (Download all, Skip all, and the Select bar), in one change to the torrent.
+     * Returns how many files changed.
+     */
+    fun setFilePriorities(hash: String, indexes: Collection<Int>, wanted: Boolean, high: Boolean = false): Int {
+        val h = find(hash) ?: return 0
+        val cur = try { h.filePriorities() } catch (t: Throwable) { return 0 }
+        val to = if (!wanted) Priority.IGNORE else if (high) Priority.TOP_PRIORITY else Priority.DEFAULT
+        val next = cur.copyOf()
+        var n = 0
+        for (i in indexes) if (i in next.indices && next[i] != to) { next[i] = to; n++ }
+        if (n > 0) try { h.prioritizeFiles(next) } catch (t: Throwable) { return 0 }
+        if (wanted) db.forgetGone(hash, indexes)
+        return n
     }
 
     fun peers(hash: String): List<PeerRow> = try {

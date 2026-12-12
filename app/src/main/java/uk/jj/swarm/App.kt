@@ -63,8 +63,20 @@ class App : Application() {
     }
 }
 
-/** A picture to show inside Swarm Pro: a private file, or one sealed in the vault. */
-data class ImageToView(val file: File?, val item: uk.jj.swarm.secure.Vault.Item?)
+/**
+ * A picture Swarm Pro can show inside itself: a file on the phone (with the torrent it belongs to, when it has one,
+ * so an unfinished one can say how far along it is), or one sealed in the vault (decrypted in memory only).
+ */
+data class Pic(val file: File?, val item: uk.jj.swarm.secure.Vault.Item?, val hash: String? = null, val index: Int = -1) {
+    val name: String get() = file?.name ?: item?.name ?: ""
+    /** Names it for the in-memory previews: the vault item, or the file with its size and time (so a changed file is new). */
+    val key: String get() = item?.let { "vault:" + it.id } ?: file?.let { it.absolutePath + ":" + it.length() + ":" + it.lastModified() } ?: ""
+}
+
+/** Pictures to show inside Swarm Pro (1.5: swipe between them), starting at [start]. */
+data class ImageToView(val pics: List<Pic>, val start: Int = 0) {
+    constructor(file: File?, item: uk.jj.swarm.secure.Vault.Item?) : this(listOf(Pic(file, item)), 0)
+}
 
 /** Small pieces of UI state shared between screens. */
 object Ui {

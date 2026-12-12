@@ -18,9 +18,10 @@ android {
         applicationId = "uk.jj.swarmpro"
         minSdk = 29
         targetSdk = 34
-        versionCode = 11
-        versionName = "1.4"
-        ndk { abiFilters += listOf("arm64-v8a") }
+        versionCode = 12
+        versionName = "1.5"
+        // -Pemu builds a copy for a PC's Android emulator (x86_64) to check screens on. Releases are arm64 only.
+        ndk { abiFilters += if (project.hasProperty("emu")) listOf("x86_64") else listOf("arm64-v8a") }
     }
     signingConfigs {
         create("release") {
@@ -101,6 +102,7 @@ dependencies {
     implementation("org.videolan.android:libvlc-all:3.7.8")
     implementation("org.libtorrent4j:libtorrent4j:2.1.0-39")
     implementation("org.libtorrent4j:libtorrent4j-android-arm64:2.1.0-39")
+    if (project.hasProperty("emu")) implementation("org.libtorrent4j:libtorrent4j-android-x86_64:2.1.0-39")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jsoup:jsoup:1.21.1")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")

@@ -144,6 +144,8 @@ fun Root() {
             composable("browser") { BrowserScreen(nav) }
             composable("help") { uk.jj.swarm.ui.HelpScreen(nav) }
             composable("vault") { uk.jj.swarm.ui.VaultScreen(nav) }
+            composable("pictures") { uk.jj.swarm.ui.PicturesScreen(nav, null) }
+            composable("pictures/{hash}") { e -> uk.jj.swarm.ui.PicturesScreen(nav, e.arguments?.getString("hash")) }
         }
         uk.jj.swarm.ui.ImageViewerHost()
         SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 86.dp))
@@ -188,6 +190,7 @@ fun Home(nav: NavHostController) {
                     icon = { Icon(icon, null) }, label = { Text(label) }, selected = false,
                     onClick = { scope.launch { drawer.close() }; nav.navigate(route) }, modifier = Modifier.padding(horizontal = 12.dp))
                 item(Icons.Filled.Settings, "Settings", "settings")
+                item(Icons.Filled.PhotoLibrary, "Pictures", "pictures")
                 item(Icons.Filled.EnhancedEncryption, "Vault", "vault")
                 item(Icons.Filled.Dns, "Search sources", "sources")
                 item(Icons.Filled.RssFeed, "RSS feeds", "rss")

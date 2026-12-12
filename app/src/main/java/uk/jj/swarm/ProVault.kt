@@ -27,7 +27,7 @@ object VaultActions {
         val torrent = hash?.let { h -> Engine.registry().firstOrNull { it.hash == h }?.name } ?: ""
         return try {
             Vault.add(ctx, file, torrent, progress)
-            val left = if (hash != null && index >= 0) Engine.deleteFile(hash, index) else Store.wipe(ctx, listOf(file))
+            val left = if (hash != null && index >= 0) Engine.deleteFile(hash, index, "sealed") else Store.wipe(ctx, listOf(file))
             if (left.isEmpty()) null else "Sealed into the vault, but the plain copy couldn't be deleted. Delete it in your Files app."
         } catch (e: Exception) { "Couldn't seal it: ${e.message ?: "please try again"}. The original is untouched." }
     }

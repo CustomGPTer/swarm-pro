@@ -84,7 +84,7 @@ object AutoSeal {
             if (Engine.isPlaying(row.hash) || uk.jj.swarm.play.PlayerActivity.isShowing(file.absolutePath)) { retryAt[row.hash] = System.currentTimeMillis() + 60_000L; break }
             if (!roomFor(ctx, file)) { retryAt[row.hash] = System.currentTimeMillis() + RETRY_MS; break }
             Vault.addBoxed(ctx, file, row.name)
-            Engine.deleteFile(row.hash, f.index)
+            Engine.deleteFile(row.hash, f.index, "sealed")
             sealed++
         }
         finish(ctx, sealed)

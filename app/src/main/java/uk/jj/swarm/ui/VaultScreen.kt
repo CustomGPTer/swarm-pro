@@ -65,9 +65,11 @@ fun VaultScreen(nav: NavHostController) {
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 16.dp)) {
             items(items, key = { it.id }) { v ->
                 var menu by remember { mutableStateOf(false) }
-                Row(Modifier.fillMaxWidth().clickable { openSealed(ctx, v) }.padding(start = 22.dp, end = 6.dp, top = 9.dp, bottom = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)), contentAlignment = Alignment.Center) {
-                        Icon(when { Kind.isVideo(v.name) -> Icons.Filled.Movie; Kind.isAudio(v.name) -> Icons.Filled.MusicNote; Kind.ext(v.name) in Kind.IMAGE -> Icons.Filled.Image; else -> Icons.Filled.Description }, null, tint = Color.White)
+                Row(Modifier.fillMaxWidth().clickable { openSealed(ctx, v, items) }.padding(start = 22.dp, end = 6.dp, top = 9.dp, bottom = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+                    // 1.5: a sealed picture shows a preview, decrypted into memory only and wiped when Swarm Pro locks
+                    if (Kind.ext(v.name) in Kind.IMAGE) PicThumb(uk.jj.swarm.Pic(null, v), Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)), 24)
+                    else Box(Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)), contentAlignment = Alignment.Center) {
+                        Icon(when { Kind.isVideo(v.name) -> Icons.Filled.Movie; Kind.isAudio(v.name) -> Icons.Filled.MusicNote; else -> Icons.Filled.Description }, null, tint = Color.White)
                     }
                     Column(Modifier.weight(1f).padding(start = 14.dp)) {
                         Text(v.name, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, lineHeight = 19.sp)
@@ -79,7 +81,7 @@ fun VaultScreen(nav: NavHostController) {
                     Box {
                         IconButton(onClick = { menu = true }, enabled = job == null) { Icon(Icons.Filled.MoreVert, "Options for this file") }
                         DropdownMenu(menu, { menu = false }) {
-                            if (playable(v.name)) DropdownMenuItem({ Text("Open") }, { menu = false; openSealed(ctx, v) }, leadingIcon = { Icon(Icons.Filled.PlayArrow, null) })
+                            if (playable(v.name)) DropdownMenuItem({ Text("Open") }, { menu = false; openSealed(ctx, v, items) }, leadingIcon = { Icon(Icons.Filled.PlayArrow, null) })
                             DropdownMenuItem({ Text("Copy out to Gallery") }, { menu = false; job = VaultJob(OutKind.COPY, v) }, leadingIcon = { Icon(Icons.Filled.ContentCopy, null) })
                             DropdownMenuItem({ Text("Move out to Gallery") }, { menu = false; job = VaultJob(OutKind.MOVE, v) }, leadingIcon = { Icon(Icons.Filled.Output, null) })
                             DropdownMenuItem({ Text("Delete") }, { menu = false; job = VaultJob(OutKind.DELETE, v) }, leadingIcon = { Icon(Icons.Filled.Delete, null) })
@@ -94,9 +96,10 @@ fun VaultScreen(nav: NavHostController) {
 
 private fun playable(name: String) = Kind.isVideo(name) || Kind.isAudio(name) || Kind.ext(name) in Kind.IMAGE
 
-private fun openSealed(ctx: android.content.Context, v: Vault.Item) = when {
+private fun openSealed(ctx: android.content.Context, v: Vault.Item, all: List<Vault.Item>) = when {
     Kind.isVideo(v.name) || Kind.isAudio(v.name) -> PlayerActivity.startVault(ctx, v)
-    Kind.ext(v.name) in Kind.IMAGE -> Ui.viewImage.value = ImageToView(null, v)
+    // 1.5: opens the viewer on every sealed picture, so you can swipe between them
+    Kind.ext(v.name) in Kind.IMAGE -> { val pics = all.filter { Kind.ext(it.name) in Kind.IMAGE }; Ui.viewImage.value = ImageToView(pics.map { uk.jj.swarm.Pic(null, it) }, pics.indexOf(v).coerceAtLeast(0)) }
     else -> Ui.say("Swarm Pro can't show this kind of file. Use Copy out to open it in another app.")
 }
 
@@ -183,40 +186,4 @@ fun RunFileJob(j: FileJob, onFinished: () -> Unit) {
         }
     }
     Working(when (j.kind) { OutKind.SEAL -> "Sealing…"; OutKind.MOVE -> "Moving out…"; else -> "Copying out…" }, done, size)
-}
-
-/** A picture shown inside Swarm Pro: a private download, or one sealed in the vault (decrypted in memory only). */
-@Composable
-fun ImageViewerHost() {
-    val ctx = LocalContext.current
-    val v by Ui.viewImage.collectAsState()
-    val target = v ?: return
-    var bmp by remember(target) { mutableStateOf<android.graphics.Bitmap?>(null) }
-    var failed by remember(target) { mutableStateOf(false) }
-    val locked by uk.jj.swarm.AppLock.locked.collectAsState()
-    LaunchedEffect(locked) { if (locked) Ui.viewImage.value = null }
-    LaunchedEffect(target) {
-        bmp = withContext(Dispatchers.IO) {
-            try {
-                val bytes = target.file?.readBytes() ?: target.item?.let { item ->
-                    require(item.size < 200L * 1024 * 1024)
-                    Vault.reader(ctx, item).use { r -> val out = ByteArray(item.size.toInt()); var p = 0; while (p < out.size) { val n = r.read(p.toLong(), out, p, out.size - p); if (n <= 0) break; p += n }; out }
-                } ?: return@withContext null
-                val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }; BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
-                var s = 1; while (o.outWidth / s > 2400 || o.outHeight / s > 2400) s *= 2
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = s }).also { bytes.fill(0) }
-            } catch (e: Throwable) { null }
-        }
-        failed = bmp == null
-    }
-    Dialog(onDismissRequest = { Ui.viewImage.value = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Box(Modifier.fillMaxSize().background(Color.Black).clickable { Ui.viewImage.value = null }, contentAlignment = Alignment.Center) {
-            val b = bmp
-            when {
-                b != null -> Image(b.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-                failed -> Text("Swarm Pro can't show this picture. Use Copy out to open it in another app.", color = Color.White, modifier = Modifier.padding(32.dp))
-                else -> CircularProgressIndicator()
-            }
-        }
-    }
 }

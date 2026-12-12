@@ -69,7 +69,7 @@ object AppLock {
         watching = true
         // 1.4: records kept under the vault key are written just before it is wiped, and read back just after it is
         // available again; files sealed while locked are listed, and the vault's sealing key is made if it is missing.
-        Keyring.beforeLock = { try { Db.get(app).store.lockSection() } catch (e: Throwable) { } }
+        Keyring.beforeLock = { try { Db.get(app).store.lockSection() } catch (e: Throwable) { }; try { uk.jj.swarm.ui.Pictures.wipe() } catch (e: Throwable) { } }
         Keyring.afterUnlock = {
             try { Db.get(app).store.unlockSection() } catch (e: Throwable) { }
             try { SealBox.ensure(app) } catch (e: Throwable) { }
@@ -87,7 +87,7 @@ object AppLock {
     }
 
     /** Locks now and wipes the vault key from memory. */
-    fun lock() { if (Prefs.lockOn) { Keyring.lockNow(); locked.value = true } }
+    fun lock() { if (Prefs.lockOn) { Keyring.lockNow(); locked.value = true; uk.jj.swarm.ui.Pictures.wipe() } }
 
     /** Swarm Pro 1.1.3 and earlier kept a quick SHA-256 hash of the PIN. It is checked once, then replaced. */
     private fun legacyHash(pin: String, salt: String): String =
