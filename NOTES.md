@@ -1,12 +1,13 @@
-Swarm Pro 1.4: finished downloads lock themselves away.
+Swarm Pro 1.5: find and change a torrent's files, and see pictures privately.
 
-- With the app lock on, each finished private download is now sealed into the vault by itself, even while Swarm Pro is locked. Until now a private download was hidden but only encrypted once you sealed it by hand
-- A sealed file can't seed, so by default a torrent stops sharing as soon as it finishes. To keep seeding first, or to turn this off, go to Settings, Pro, Seal downloads into the vault. Files stay unencrypted until they are sealed
-- Downloads you already have are sealed too. Files sealed while Swarm Pro was locked appear in the vault the next time you unlock
-- Your search history, play positions and downloaded-before list are now encrypted with the key your PIN or password opens
-- New optional fingerprint step: after you enter your PIN or password, the phone asks for your fingerprint or screen lock, and only then is it tried. Only use it if you keep a screen lock on the phone: if the screen lock is removed, the vault can't be opened again
-- A strength meter shows how long a new PIN or password would hold, using the same checker as Password Checker
-- If the record of wrong tries is ever deleted, the longest wait applies instead of the count starting again
-- If a phone's security chip can't be used, Swarm Pro now says so plainly and asks for a password instead of a PIN
+- A torrent's Files tab now filters by status (Downloading, Done, Skipped, Not started) and by type (Video, Music, Pictures, Books, Archives, Other), with a search box. Each filter shows how many files it holds
+- Sort by torrent order, name, size, % downloaded or type, and tap again to reverse. Names sort the way you read them: Episode 2 before Episode 10
+- Download all and Skip all change every file the list is showing: the whole torrent with no filter on, or just the filtered files
+- Select picks files by hand, then Download, Skip or First
+- Files sealed into the vault or deleted say so, and Download all leaves them out
+- Pictures open in Swarm Pro's own viewer: pinch or double-tap to zoom, swipe between pictures. Nothing is copied or shown to your gallery, and with the app lock on, screenshots of it are blocked
+- Pictures show previews in the Files tab and the vault, kept in memory only and wiped the moment Swarm Pro locks
+- A grid of a torrent's pictures from its Files tab, and a new Pictures screen in the menu with every picture you downloaded
+- A picture still downloading says how far along it is, with a Download first button
 
-Installs over the earlier version and keeps everything. Once updated, earlier versions can't open the app lock.
+Installs over the earlier version and keeps everything.
