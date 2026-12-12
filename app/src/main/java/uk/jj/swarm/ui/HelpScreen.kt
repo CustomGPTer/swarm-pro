@@ -247,7 +247,7 @@ object Help {
             go("Open Settings", "settings"),
         )),
 
-        HelpTopic("sources", Icons.Filled.Dns, "Search sources: where Search looks", "The built-in sources, what a source is, and the health dots", listOf(
+        HelpTopic("sources", Icons.Filled.Dns, "Search sources: where Search looks", "The built-in sources, the health dots, and saving your sources to a file", listOf(
             p("Swarm Pro does not hold a list of torrents itself. When you search, it asks each of your sources and puts the answers together. A source is simply a website or service that lists torrents."),
             h("Built in"),
             points(
@@ -269,6 +269,18 @@ object Help {
             points(
                 "A website" to "The easy one. You show Swarm Pro the site's search results page and it reads that page for you.",
                 "A Torznab or Jackett address" to "For people who run a program called Jackett or Prowlarr on a computer. More setting up, but it can search many sites at once.",
+            ),
+            h("Saving your sources for a new install"),
+            p("Your own sources can be saved to a CSV file, so after a new install (or on another phone) you load the file instead of typing them all again."),
+            steps(
+                "Open the side menu and tap Search sources.",
+                "Under Back up your sources, tap Save as CSV and pick where to keep the file, for example Downloads or Google Drive.",
+                "On the new install, open Search sources and tap Load a CSV, then pick that file.",
+            ),
+            p("Sources you already have are not added twice, and each source keeps its on or off switch. The file works in both Swarm and Swarm Pro."),
+            points(
+                "Making the file yourself" to "It opens in Excel or Google Sheets. The columns are name, type (website or torznab), address, api_key and on (yes or no). A file with just one address per line also works: a website address that has the word test in it is turned into a search address, the same as when you add one by hand.",
+                "API keys" to "Torznab / Jackett API keys are saved in the file, so keep it somewhere private.",
             ),
             tip("Any source you add is your choice. Many sites list things that are not free to share. Only download what you have the right to."),
             go("Open Search sources", "sources"),

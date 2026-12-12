@@ -71,6 +71,27 @@ fun SourcesScreen(nav: NavHostController) {
     var reload by remember { mutableIntStateOf(0) }
     var add by remember { mutableStateOf(false) }
     LaunchedEffect(reload) { rows = withContext(Dispatchers.IO) { Db.get(ctx).sources() } }
+    var csvReport by remember { mutableStateOf<Pair<String, List<String>>?>(null) }
+    // Sources backup as a CSV file (1.5.x): save on one phone, load on a new install. The same file works in Swarm and Swarm Pro.
+    val saveCsv = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { u ->
+        if (u != null) scope.launch(Dispatchers.IO) {
+            val n = Db.get(ctx).sources().size
+            try { ctx.contentResolver.openOutputStream(u, "wt")?.use { it.write(uk.jj.swarm.search.SourcesCsv.write(Db.get(ctx).sources()).toByteArray()) } ?: error("no stream"); Ui.say(if (n == 1) "Saved 1 source to the CSV file" else "Saved $n sources to the CSV file") }
+            catch (e: Exception) { Ui.say("Could not save the CSV file") }
+        }
+    }
+    val loadCsv = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
+        if (u != null) scope.launch(Dispatchers.IO) {
+            val text = try { ctx.contentResolver.openInputStream(u)?.use { it.readBytes().take(2_000_000).toByteArray().decodeToString() } } catch (e: Exception) { null }
+            if (text == null) { Ui.say("Could not read that file"); return@launch }
+            val parsed = uk.jj.swarm.search.SourcesCsv.parse(text)
+            val db = Db.get(ctx)
+            val (fresh, already) = uk.jj.swarm.search.SourcesCsv.newOnly(parsed.entries, db.sources())
+            fresh.forEach { e -> db.addSource(e.type, e.name, e.url, e.apikey); if (!e.enabled) db.sources().lastOrNull { it.url == e.url }?.let { db.setSourceEnabled(it.id, false) } }
+            val msg = uk.jj.swarm.search.SourcesCsv.summary(fresh.size, already, parsed.skipped)
+            withContext(Dispatchers.Main) { reload++; if (parsed.skipped.isNotEmpty() || (fresh.isEmpty() && already == 0)) csvReport = msg to parsed.skipped else Ui.say(msg) }
+        }
+    }
     val checks by SourceHealth.checks.collectAsState()
     LaunchedEffect(Unit) { withContext(Dispatchers.IO) { SourceHealth.init(ctx) } }
 
@@ -95,9 +116,23 @@ fun SourcesScreen(nav: NavHostController) {
                 }
             }
             Button(onClick = { add = true }, modifier = Modifier.padding(horizontal = 22.dp, vertical = 14.dp), shape = RoundedCornerShape(24.dp)) { Icon(Icons.Filled.Add, null); Spacer(Modifier.width(6.dp)); Text("Add a source") }
+            SectionTitle(Icons.Filled.ImportExport, "Back up your sources")
+            Text("Save your sources to a CSV file, then load it on a new install or another phone so you don't have to type them in again. The file works in Swarm and Swarm Pro, and opens in any spreadsheet. It includes any Jackett API keys, so keep it somewhere private.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 22.dp, vertical = 4.dp))
+            Row(Modifier.padding(horizontal = 22.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(enabled = rows.isNotEmpty(), onClick = { saveCsv.launch("swarm-pro-sources.csv") }, shape = RoundedCornerShape(24.dp)) { Icon(Icons.Filled.FileDownload, null); Spacer(Modifier.width(6.dp)); Text("Save as CSV") }
+                OutlinedButton(onClick = { loadCsv.launch(arrayOf("text/csv", "text/comma-separated-values", "application/csv", "text/plain", "*/*")) }, shape = RoundedCornerShape(24.dp)) { Icon(Icons.Filled.FileUpload, null); Spacer(Modifier.width(6.dp)); Text("Load a CSV") }
+            }
         }
     }
     if (add) AddSourceDialog({ add = false }) { add = false; reload++ }
+    csvReport?.let { (msg, skipped) ->
+        AlertDialog(onDismissRequest = { csvReport = null }, title = { Text(msg) }, text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (skipped.isEmpty()) Text("Nothing in that file looked like a source. Each line needs an address starting with http:// or https://.", fontSize = 14.sp)
+                else { Text("These lines were left out:", fontSize = 14.sp); skipped.take(30).forEach { Text("• $it", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp)) }; if (skipped.size > 30) Text("…and ${skipped.size - 30} more", fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp)) }
+            }
+        }, confirmButton = { TextButton(onClick = { csvReport = null }) { Text("OK") } })
+    }
 }
 
 
