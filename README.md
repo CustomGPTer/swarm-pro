@@ -12,7 +12,43 @@
 
 Everything in Swarm, plus a pause on every download and seed if your VPN drops, lock to the VPN, app lock, a player for every video type, casting to a TV, health checks for your sources, a second set of speed limits and stats.
 
-> **Please read before you download:** Some uses of Swarm Pro can break the law. [What the law says](https://torusapps.com/law/#swarm-pro).
+### Only in Swarm Pro
+
+- **Pause if the VPN drops:** Every download and seed stops the moment your VPN disconnects, with a notification, and carries on when it's back.
+- **Lock traffic to the VPN:** Optional. Torrent traffic only goes through your VPN's own connection, so nothing can slip out on your normal one.
+- **Check what others see:** One tap shows the internet address other people see, so you know your VPN is working.
+- **App lock:** Optional. A PIN, a password or your fingerprint to open Swarm Pro, as strong as Torus File Manager's vault: neither is ever stored, it's checked with Argon2id and tied to your phone's security chip. Wrong tries wait longer each time, with an optional erase after 10. A strength meter shows how long a new PIN or password would hold, and an optional fingerprint step asks for your fingerprint or screen lock before each try.
+- **Vault:** With the app lock on, each finished private download is sealed into the vault by itself, even while Swarm Pro is locked, encrypted with a key only your PIN, password or fingerprint opens. A sealed file can't seed, so you can let it seed first, or switch this off, in Settings. Sealed videos, music and pictures play inside Swarm Pro.
+- **Private picture viewer:** Pictures open inside Swarm Pro only: pinch or double-tap to zoom, swipe to the next one. Previews are kept in memory only and wiped the moment Swarm Pro locks, and with the app lock on, screenshots are blocked. A Pictures screen in the menu shows every picture you downloaded.
+- **SOCKS5 proxy:** Optional. For VPN services that give you a proxy address rather than an app.
+- **Health dots for your sources:** Green, amber or red for every search source. Dead ones are left out of searches until they work again.
+- **Second speed limits:** Optional. Slow in the day, full speed overnight, or switch with one tap on the Torrents tab.
+- **Storage guard, duplicates and a watch folder:** Pauses before the phone fills up, says when you've downloaded something before, and adds .torrent files saved in a folder by themselves.
+- **Drag to reorder the queue:** Put the one you want first at the top of the Downloading tab.
+- **Plays every video type:** Two players built in. Common types open in the main one; WMV, RMVB, VOB, MPEG, M2TS, DivX, OGM, MXF and unusual picture or sound formats switch by themselves to the all-formats player. Both run inside Swarm Pro, so private and vault videos never leave the app.
+- **Cast to TV:** Send a downloaded video to a Chromecast or Cast-enabled TV on your Wi-Fi.
+- **Album covers and stats:** Covers in the Music tab, and your totals, ratio and a 12-month chart.
+
+### Finding
+
+- **Search built in:** The Internet Archive and Linux Tracker out of the box, with your own Torznab or Jackett sources if you add them.
+- **Your sources in a file:** Save the search sources you've added to a CSV file and load it on a new install or another phone, so you never type them in twice. It opens in any spreadsheet, and the same file works in Swarm.
+- **The DHT tab:** Swarm Pro quietly learns which torrents exist on the DHT network and builds a searchable index on your phone.
+- **Filters:** Video, Audio, Images, Books, Software, Games or Archives, plus size, age, seeders, video quality and words to leave out, on both Search and the DHT tab.
+- **English titles:** Russian, Chinese and Japanese names shown in English, translated on your phone.
+- **Magnets, files and QR codes:** Open a magnet link or a .torrent file from anywhere, or scan one.
+
+### Downloading
+
+- **A full torrent client:** Choose files before you start, set the order, pause and resume, limit speed and connections, seed to a ratio or for a set time.
+- **Find and change files fast:** Filter a torrent's files by status and type, search them, and sort by name, size or % downloaded. Download all or Skip all change the files showing; Select picks them by hand.
+- **Wi-Fi only if you like:** Nothing downloaded or uploaded on mobile data unless you say so, with an optional monthly data limit.
+- **Keeps going:** Downloads carry on in the background, with a home-screen widget.
+
+### Playing
+
+- **Private until you share:** Downloads stay in Swarm Pro's own storage, out of your gallery, other apps and USB, and open only inside Swarm Pro until you copy or move one out. Your torrent list, history and settings are stored encrypted. Delete leaves nothing behind.
+- **Play while downloading:** A built-in player with subtitles, audio-track choice, speed and picture-in-picture.
 
 ## Download the Swarm Pro APK
 
