@@ -1,4 +1,4 @@
-@file:OptIn(ExperimentalMaterial3Api::class)
+@file:OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 
 package uk.jj.swarm.ui
 
@@ -6,6 +6,12 @@ import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.activity.compose.BackHandler
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -17,6 +23,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -43,7 +50,11 @@ import uk.jj.swarm.secure.Keyring
 import uk.jj.swarm.secure.Vault
 import java.io.File
 
-/** Swarm Pro 1.2: the vault, a list of files sealed inside Swarm Pro. */
+/**
+ * Swarm Pro 1.2: the vault, a list of files sealed inside Swarm Pro.
+ * 1.6: press and hold a file to start selecting; tap others to add them; Select all picks every file showing (after the
+ * folder and type filters). A bar docked at the bottom then deletes, moves out, sorts into a folder or shares them.
+ */
 @Composable
 fun VaultScreen(nav: NavHostController) {
     val ctx = LocalContext.current
@@ -51,21 +62,66 @@ fun VaultScreen(nav: NavHostController) {
     var loaded by remember { mutableStateOf(false) }
     var reload by remember { mutableIntStateOf(0) }
     var job by remember { mutableStateOf<VaultJob?>(null) }
+    var bulk by remember { mutableStateOf<BulkJob?>(null) }
+    var folder by rememberSaveable { mutableStateOf<String?>(null) }     // null: all folders
+    var type by rememberSaveable { mutableStateOf<String?>(null) }       // null: all types
+    var selecting by remember { mutableStateOf(false) }
+    var chosen by remember { mutableStateOf(setOf<String>()) }
     val ready = Prefs.lockOn && Keyring.unlocked
     LaunchedEffect(reload, ready) { items = if (ready) withContext(Dispatchers.IO) { try { Vault.list(ctx) } catch (e: Exception) { emptyList() } } else emptyList(); loaded = true }
 
-    BackPage("Vault", { nav.popBackStack() }) {
+    val folders = Vault.folders(items)
+    if (folder != null && folder !in folders) folder = null
+    val inFolder = if (folder == null) items else items.filter { it.folder == folder }
+    val types = VaultFilter.types(inFolder)
+    if (type != null && type !in types) type = null
+    val shown = if (type == null) inFolder else inFolder.filter { VaultFilter.typeOf(it.name) == type }
+    if (chosen.any { id -> items.none { it.id == id } }) chosen = chosen.filterTo(HashSet()) { id -> items.any { it.id == id } }
+    val picked = items.filter { it.id in chosen }
+    fun stopSelecting() { selecting = false; chosen = emptySet() }
+    BackHandler(selecting) { stopSelecting() }
+
+    BackPage(if (selecting) "${chosen.size} selected" else "Vault", { if (selecting) stopSelecting() else nav.popBackStack() }, actions = {
+        if (selecting) {
+            val all = shown.isNotEmpty() && shown.all { it.id in chosen }
+            TextButton(onClick = { chosen = if (all) chosen - shown.map { it.id }.toSet() else chosen + shown.map { it.id } }, enabled = shown.isNotEmpty()) {
+                Text(if (all) "Clear" else if (shown.size < items.size) "Select all showing" else "Select all")
+            }
+        } else if (items.isNotEmpty()) IconButton(onClick = { selecting = true }) { Icon(Icons.Filled.Checklist, "Select files") }
+    }) {
         if (!Prefs.lockOn) {
             EmptyState("The vault needs the app lock.", "Its PIN or password is the vault's key. Turn on App lock in Settings, then seal files from the Video tab or a torrent's Files tab.", "Open Settings") { nav.navigate("settings") }
             return@BackPage
         }
-        Text("Files here are encrypted with a key only your PIN, password or fingerprint opens, tied to this phone's security chip. They open only inside Swarm Pro, and don't seed. Use Copy out or Move out to put one in your gallery.",
+        if (!selecting) Text("Files here are encrypted with a key only your PIN, password or fingerprint opens, tied to this phone's security chip. They open only inside Swarm Pro, and don't seed. Press and hold a file to pick several at once.",
             fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 22.dp, vertical = 10.dp))
         if (loaded && items.isEmpty()) { EmptyState("Nothing sealed yet.", "Use ⋮ on a private video, or press and hold a file in a torrent's Files tab, then Seal into vault."); return@BackPage }
+
+        // Folders, then types. Select all picks what these leave showing.
+        if (folders.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(folder == null, { folder = null }, { Text("All ${items.size}") })
+            for (f in folders) FilterChip(folder == f, { folder = if (folder == f) null else f }, { Text("$f ${items.count { it.folder == f }}") }, leadingIcon = { Icon(Icons.Filled.Folder, null, Modifier.size(16.dp)) })
+        }
+        if (types.size > 1) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(type == null, { type = null }, { Text("All types") })
+            for (t in types) FilterChip(type == t, { type = if (type == t) null else t }, { Text("$t ${inFolder.count { VaultFilter.typeOf(it.name) == t }}") })
+        }
+        Text(if (selecting) "${chosen.size} of ${shown.size} picked · ${Fmt.size(picked.sumOf { it.size })}" else "${shown.size} ${if (shown.size == 1) "file" else "files"} · ${Fmt.size(shown.sumOf { it.size })}",
+            fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 22.dp, top = 6.dp, bottom = 4.dp))
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
         LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 16.dp)) {
-            items(items, key = { it.id }) { v ->
+            items(shown, key = { it.id }) { v ->
                 var menu by remember { mutableStateOf(false) }
-                Row(Modifier.fillMaxWidth().clickable { openSealed(ctx, v, items) }.padding(start = 22.dp, end = 6.dp, top = 9.dp, bottom = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+                val isChosen = v.id in chosen
+                fun toggle() { chosen = if (isChosen) chosen - v.id else chosen + v.id }
+                Row(Modifier.fillMaxWidth()
+                    .background(if (isChosen) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f) else Color.Transparent)
+                    .combinedClickable(
+                        onClick = { if (selecting) toggle() else openSealed(ctx, v, shown) },
+                        onLongClick = { if (job == null && bulk == null) { if (!selecting) { selecting = true; chosen = setOf(v.id) } else toggle() } },
+                    ).padding(start = if (selecting) 8.dp else 22.dp, end = 6.dp, top = 9.dp, bottom = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (selecting) Checkbox(isChosen, { toggle() })
                     // 1.5: a sealed picture shows a preview, decrypted into memory only and wiped when Swarm Pro locks
                     if (Kind.ext(v.name) in Kind.IMAGE) PicThumb(uk.jj.swarm.Pic(null, v), Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)), 24)
                     else Box(Modifier.size(52.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)), contentAlignment = Alignment.Center) {
@@ -75,23 +131,168 @@ fun VaultScreen(nav: NavHostController) {
                         Text(v.name, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, lineHeight = 19.sp)
                         Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Filled.EnhancedEncryption, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text("  " + Fmt.size(v.size) + " · Sealed", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("  " + Fmt.size(v.size) + " · Sealed" + (if (v.folder.isNotBlank() && folder == null) " · ${v.folder}" else ""), fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
-                    Box {
+                    if (!selecting) Box {
                         IconButton(onClick = { menu = true }, enabled = job == null) { Icon(Icons.Filled.MoreVert, "Options for this file") }
                         DropdownMenu(menu, { menu = false }) {
-                            if (playable(v.name)) DropdownMenuItem({ Text("Open") }, { menu = false; openSealed(ctx, v, items) }, leadingIcon = { Icon(Icons.Filled.PlayArrow, null) })
+                            if (playable(v.name)) DropdownMenuItem({ Text("Open") }, { menu = false; openSealed(ctx, v, shown) }, leadingIcon = { Icon(Icons.Filled.PlayArrow, null) })
                             DropdownMenuItem({ Text("Copy out to Gallery") }, { menu = false; job = VaultJob(OutKind.COPY, v) }, leadingIcon = { Icon(Icons.Filled.ContentCopy, null) })
                             DropdownMenuItem({ Text("Move out to Gallery") }, { menu = false; job = VaultJob(OutKind.MOVE, v) }, leadingIcon = { Icon(Icons.Filled.Output, null) })
-                            DropdownMenuItem({ Text("Delete") }, { menu = false; job = VaultJob(OutKind.DELETE, v) }, leadingIcon = { Icon(Icons.Filled.Delete, null) })
+                            DropdownMenuItem({ Text("Move to folder") }, { menu = false; bulk = BulkJob(BulkKind.FOLDER, listOf(v)) }, leadingIcon = { Icon(Icons.Filled.DriveFileMove, null) })
+                            DropdownMenuItem({ Text("Share") }, { menu = false; bulk = BulkJob(BulkKind.SHARE, listOf(v)) }, leadingIcon = { Icon(Icons.Filled.Share, null) })
+                            DropdownMenuItem({ Text("Delete") }, { menu = false; bulk = BulkJob(BulkKind.DELETE, listOf(v)) }, leadingIcon = { Icon(Icons.Filled.Delete, null) })
                         }
                     }
                 }
             }
         }
+
+        // What to do with the files picked. Docked to the bottom of the screen.
+        if (selecting) Surface(color = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 2.dp) {
+            Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 4.dp, vertical = 4.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                @Composable fun act(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, k: BulkKind) =
+                    TextButton(onClick = { bulk = BulkJob(k, picked) }, enabled = picked.isNotEmpty() && bulk == null, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) { Icon(icon, null, Modifier.size(20.dp)); Text(label, fontSize = 12.sp) }
+                    }
+                act(Icons.Filled.Delete, "Delete", BulkKind.DELETE)
+                act(Icons.Filled.Output, "Move out", BulkKind.MOVE_OUT)
+                act(Icons.Filled.DriveFileMove, "To folder", BulkKind.FOLDER)
+                act(Icons.Filled.Share, "Share", BulkKind.SHARE)
+            }
+        }
     }
     job?.let { j -> RunVaultJob(j) { job = null; reload++ } }
+    bulk?.let { b -> RunBulkJob(b, folders, { bulk = null }) { bulk = null; stopSelecting(); reload++ } }
+}
+
+/**
+ * 1.6: shown once, the first time a download is sealed into the vault (by hand or by itself), so it's clear where it
+ * went and how to get it out again.
+ */
+@Composable
+fun SealNoticeHost() {
+    val show by Ui.sealNotice.collectAsState()
+    if (!show || !Keyring.unlocked) return
+    fun seen() { Prefs.setB("sealNoticeSeen", true); Ui.sealNotice.value = false }
+    AlertDialog(onDismissRequest = { seen() }, icon = { Icon(Icons.Filled.EnhancedEncryption, null) }, title = { Text("Your download is in the vault") }, text = {
+        Text("Swarm Pro has sealed it into its encrypted vault. It's locked with a key that only your PIN, password or fingerprint opens, " +
+            "tied to this phone's security chip, so nothing else on the phone can see or open it, and it doesn't show in your gallery.\n\n" +
+            "Find it in the menu under Vault. Play it there, or use Move out to put it in your gallery. Press and hold a file in the vault to pick several at once.",
+            fontSize = 14.sp)
+    }, confirmButton = { TextButton(onClick = { seen(); Ui.go.value = "vault" }) { Text("Open the vault") } }, dismissButton = { TextButton(onClick = { seen() }) { Text("OK") } })
+}
+
+/** 1.6: the vault's type filter. */
+object VaultFilter {
+    private val ORDER = listOf("Video", "Music", "Pictures", "Other")
+    fun typeOf(name: String) = when { Kind.isVideo(name) -> "Video"; Kind.isAudio(name) -> "Music"; Kind.ext(name) in Kind.IMAGE -> "Pictures"; else -> "Other" }
+    fun types(items: List<Vault.Item>): List<String> { val have = items.map { typeOf(it.name) }.toSet(); return ORDER.filter { it in have } }
+}
+
+enum class BulkKind { DELETE, MOVE_OUT, FOLDER, SHARE }
+data class BulkJob(val kind: BulkKind, val items: List<Vault.Item>)
+
+private fun files(n: Int) = if (n == 1) "1 file" else "$n files"
+
+/**
+ * 1.6: deletes, moves out, sorts or shares several sealed files. Each asks once first, with how many and how big;
+ * then a progress box shows while it works, and a message says what happened.
+ */
+@Composable
+private fun RunBulkJob(b: BulkJob, folders: List<String>, onCancel: () -> Unit, onFinished: () -> Unit) {
+    val ctx = LocalContext.current
+    var go by remember { mutableStateOf(false) }
+    var target by remember { mutableStateOf("") }
+    var done by remember { mutableLongStateOf(0L) }
+    val total = b.items.sumOf { it.size }
+    val n = b.items.size
+    if (!go) {
+        when (b.kind) {
+            BulkKind.DELETE -> {
+                val withTorrent = remember(b) { b.items.count { VaultActions.torrentOf(it) != null } }
+                ChoiceDialog("Delete ${files(n)}?", "Cancel", "Delete", onCancel, { go = true }) {
+                    Text(Fmt.size(total), fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 8.dp))
+                    Text("They're wiped and deleted from this phone. There's no copy anywhere else, and they can't be got back." +
+                        (if (withTorrent > 0) " The torrents they came from come off your Torrents list too. One still downloading other files keeps going." else ""),
+                        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
+                }
+            }
+            BulkKind.MOVE_OUT -> ChoiceDialog("Move ${files(n)} out of the vault?", "Cancel", "Move out", onCancel, { go = true }) {
+                Text(Fmt.size(total), fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 8.dp))
+                Text("They go into your gallery (Movies, Music, Pictures or Download) as normal files that other apps can see, and leave the vault.",
+                    fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
+            }
+            BulkKind.SHARE -> ChoiceDialog("Share ${files(n)}?", "Cancel", "Share", onCancel, { go = true }) {
+                Text(Fmt.size(total), fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 8.dp))
+                Text("A normal copy of each is opened for the app you pick, then deleted within 30 minutes. The sealed copies stay in the vault.",
+                    fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
+            }
+            BulkKind.FOLDER -> FolderPicker(n, folders, b.items.map { it.folder }.distinct().singleOrNull() ?: "", onCancel) { target = it; go = true }
+        }
+        return
+    }
+    LaunchedEffect(Unit) {
+        val msg = withContext(Dispatchers.IO) {
+            when (b.kind) {
+                BulkKind.DELETE -> VaultActions.deleteMany(ctx, b.items) { done = it }.let { r ->
+                    buildString {
+                        append(if (r.failed == 0) "Deleted ${files(r.ok)} from the vault" else "Deleted ${files(r.ok)}. ${files(r.failed)} couldn't be deleted. Try again.")
+                        if (r.torrentsRemoved > 0) append(if (r.torrentsRemoved == 1) ". 1 torrent came off your list" else ". ${r.torrentsRemoved} torrents came off your list")
+                        if (r.torrentsKept > 0) append(if (r.torrentsKept == 1) ". 1 torrent is still downloading other files, so it stays" else ". ${r.torrentsKept} torrents are still downloading other files, so they stay")
+                    }
+                }
+                BulkKind.MOVE_OUT -> VaultActions.moveOutMany(ctx, b.items) { done = it }.let { (r, last) ->
+                    when { r.ok == 0 -> VaultActions.outFailed()
+                        r.failed > 0 -> "Moved ${files(r.ok)} out. ${files(r.failed)} couldn't be moved: ${VaultActions.outFailed()}"
+                        else -> "Moved ${files(r.ok)} out of the vault" + (last?.let { " into ${VaultActions.where(it)}" + if (n > 1) " and the other gallery folders" else "" } ?: "") }
+                }
+                BulkKind.FOLDER -> VaultActions.toFolder(ctx, b.items, target).let { r ->
+                    if (r.failed > 0) "Moved ${files(r.ok)}. ${files(r.failed)} couldn't be moved. Try again."
+                    else if (target.isBlank()) "Took ${files(r.ok)} out of their folder" else "Moved ${files(r.ok)} to $target"
+                }
+                BulkKind.SHARE -> VaultActions.shareMany(ctx, b.items) { done = it }
+            }
+        }
+        msg?.let { Ui.say(it) }
+        onFinished()
+    }
+    if (b.kind != BulkKind.FOLDER) Working(when (b.kind) { BulkKind.DELETE -> "Deleting…"; BulkKind.MOVE_OUT -> "Moving out…"; else -> "Getting them ready…" }, done, total)
+}
+
+/** 1.6: pick a vault folder, make a new one, or take files out of their folder. */
+@Composable
+private fun FolderPicker(n: Int, folders: List<String>, current: String, onCancel: () -> Unit, onPick: (String) -> Unit) {
+    var choice by remember { mutableStateOf(current) }
+    var fresh by remember { mutableStateOf("") }
+    var naming by remember { mutableStateOf(false) }
+    val name = fresh.trim().ifEmpty { choice }
+    val bad = fresh.isNotBlank() && (fresh.trim().length > 40 || fresh.any { it == '/' || it == '\\' || it.isISOControl() })
+    AlertDialog(onDismissRequest = onCancel, title = { Text("Move ${files(n)} to a folder") }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState())) {
+            Text("Folders only sort the vault: files stay sealed wherever they are.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = 6.dp))
+            @Composable fun opt(label: String, value: String, icon: androidx.compose.ui.graphics.vector.ImageVector) =
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { choice = value; fresh = "" }.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(fresh.isBlank() && choice == value, { choice = value; fresh = "" })
+                    Icon(icon, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(label, fontSize = 15.sp, modifier = Modifier.padding(start = 10.dp))
+                }
+            opt("No folder", "", Icons.Filled.FolderOff)
+            for (f in folders) opt(f, f, Icons.Filled.Folder)
+            // The name box only shows once asked for, so the keyboard doesn't cover the list when the box opens.
+            if (!naming) Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { naming = true }.padding(vertical = 10.dp, horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.CreateNewFolder, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                Text("New folder…", fontSize = 15.sp, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(start = 10.dp))
+            } else {
+                val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+                OutlinedTextField(fresh, { fresh = it.take(41) }, label = { Text("New folder name") }, singleLine = true, isError = bad,
+                    supportingText = { if (bad) Text("Up to 40 letters, with no / or \\") }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp).focusRequester(focus))
+                LaunchedEffect(Unit) { focus.requestFocus() }
+            }
+        }
+    }, confirmButton = { TextButton(onClick = { onPick(name) }, enabled = !bad) { Text("Move") } }, dismissButton = { TextButton(onClick = onCancel) { Text("Cancel") } })
 }
 
 private fun playable(name: String) = Kind.isVideo(name) || Kind.isAudio(name) || Kind.ext(name) in Kind.IMAGE

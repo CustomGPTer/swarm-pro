@@ -88,6 +88,7 @@ object Ui {
     @Volatile var browserUrl: String? = null          // page the browser should open next, instead of its start page
     @Volatile var hit: Hit? = null                    // search result being viewed
     val viewImage = MutableStateFlow<ImageToView?>(null)   // Swarm Pro 1.2: a picture shown inside Swarm Pro (private or sealed)
+    val sealNotice = MutableStateFlow(false)          // Swarm Pro 1.6: the one-time "your download is in the vault" notice
     @Volatile var hitEnglish: String? = null          // its English title, when it has been translated
     fun say(s: String) { message.value = s }
     @Volatile var messageOpens: String? = null        // torrent the current message's View button opens

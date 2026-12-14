@@ -148,6 +148,7 @@ fun Root() {
             composable("pictures/{hash}") { e -> uk.jj.swarm.ui.PicturesScreen(nav, e.arguments?.getString("hash")) }
         }
         uk.jj.swarm.ui.ImageViewerHost()
+        uk.jj.swarm.ui.SealNoticeHost()
         SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 86.dp))
     }
     if (!onboarded) Onboarding { Prefs.setB("onboarded", true); onboarded = true }

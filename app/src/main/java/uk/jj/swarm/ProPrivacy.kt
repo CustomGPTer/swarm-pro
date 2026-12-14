@@ -70,9 +70,13 @@ object AppLock {
         // 1.4: records kept under the vault key are written just before it is wiped, and read back just after it is
         // available again; files sealed while locked are listed, and the vault's sealing key is made if it is missing.
         Keyring.beforeLock = { try { Db.get(app).store.lockSection() } catch (e: Throwable) { }; try { uk.jj.swarm.ui.Pictures.wipe() } catch (e: Throwable) { } }
+        // 1.6: files opened for sharing are deleted when Swarm Pro starts, when you come back to it, and 30 minutes after
+        // sharing. Not at lock: Swarm Pro locks 5 seconds after you leave it, before the other app may have read them.
+        VaultActions.clearShared(app)
         Keyring.afterUnlock = {
             try { Db.get(app).store.unlockSection() } catch (e: Throwable) { }
             try { SealBox.ensure(app) } catch (e: Throwable) { }
+            VaultActions.clearShared(app)
             try { val n = Vault.adopt(app); if (n > 0) Ui.say(if (n == 1) "1 download was sealed into the vault while Swarm Pro was locked" else "$n downloads were sealed into the vault while Swarm Pro was locked") } catch (e: Throwable) { }
         }
         // A lock left on with no PIN record at all can't be opened: treat it as off.

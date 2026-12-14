@@ -416,7 +416,16 @@ object Help {
             ),
             p("Private downloads, and the vault, are deleted if you uninstall Swarm Pro, so copy or move out anything you want to keep first. To keep downloads in a public folder instead, turn off Keep downloads private in Settings."),
             h("The vault"),
-            p("Open it from the menu. Sealed files are encrypted with a key that only your app lock PIN, password or fingerprint opens, tied to this phone's security chip, so a copy taken off the phone is useless. Videos, music and pictures open inside Swarm Pro; nothing plain is written while they play. Use ⋮ on a file to copy it out, move it out or delete it. The app lock can't be turned off while the vault has files in it."),
+            p("Open it from the menu. Sealed files are encrypted with a key that only your app lock PIN, password or fingerprint opens, tied to this phone's security chip, so a copy taken off the phone is useless. Videos, music and pictures open inside Swarm Pro; nothing plain is written while they play. Use ⋮ on a file to copy it out, move it out, put it in a folder, share it or delete it. The app lock can't be turned off while the vault has files in it."),
+            h("Many vault files at once"),
+            p("Press and hold a file in the vault to start picking. Tap more files to add them, or tap Select all at the top. Select all picks every file showing, so pick a folder or a type first (for example Video) to select just those. A bar at the bottom then does one of four things, after asking once and saying how many files and how much space:"),
+            points(
+                "Delete" to "Wipes the files and deletes them from the phone for good. The torrents they came from come off your Torrents list, so nothing downloads them again. A torrent still downloading other files keeps going.",
+                "Move out" to "Puts them in your gallery (Movies, Music, Pictures or Download) as normal files, and takes them out of the vault. Other apps can see them there.",
+                "To folder" to "Sorts them into a vault folder, or a new one you name. Folders only tidy the vault: the files stay sealed. Tap a folder at the top to see just its files. A folder goes when nothing is left in it.",
+                "Share" to "Sends them to another app, such as WhatsApp. A normal copy of each is opened for that app and deleted again within 30 minutes; the sealed copies stay in the vault.",
+            ),
+            p("Press the back button, or the arrow at the top, to stop picking."),
             points(
                 "Video player" to "Tap the screen for the controls. It remembers where you stopped.",
                 "Every video type" to "Swarm Pro has two players built in. Common types (MP4, MKV, WebM, MOV, AVI, TS and more) open in the main one. Anything it can't play, such as WMV, RMVB, VOB, MPEG, M2TS, DivX or an unusual sound or picture format, switches by itself to the all-formats player, carrying on from the same place. Both run inside Swarm Pro: no other app is used, private and vault files never leave the app, and the all-formats player has its own buttons for sound track, subtitles, speed and picture size.",

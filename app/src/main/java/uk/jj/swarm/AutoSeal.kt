@@ -83,7 +83,7 @@ object AutoSeal {
             if (!file.isFile || !Store.isPrivate(ctx, file) || f.done < f.size) continue
             if (Engine.isPlaying(row.hash) || uk.jj.swarm.play.PlayerActivity.isShowing(file.absolutePath)) { retryAt[row.hash] = System.currentTimeMillis() + 60_000L; break }
             if (!roomFor(ctx, file)) { retryAt[row.hash] = System.currentTimeMillis() + RETRY_MS; break }
-            Vault.addBoxed(ctx, file, row.name)
+            Vault.addBoxed(ctx, file, row.name, hash = row.hash, index = f.index)
             Engine.deleteFile(row.hash, f.index, "sealed")
             sealed++
         }
@@ -119,6 +119,7 @@ object AutoSeal {
 
     private fun finish(ctx: Context, sealed: Int) {
         if (sealed == 0) return
+        VaultActions.firstSealed()
         val unlocked = try { Keyring.unlocked } catch (e: Throwable) { false }
         if (unlocked) { try { Vault.adopt(ctx) } catch (e: Throwable) { }; Ui.say(if (sealed == 1) "Sealed 1 file into the vault" else "Sealed $sealed files into the vault") }
     }

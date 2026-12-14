@@ -377,8 +377,13 @@ object BioKey {
 object Vault {
     const val BLOCK = 1024 * 1024
     private const val REC = 4 + BLOCK + 28
-    /** [fileKey] is set for a file sealed by itself (1.4 auto-seal): its own key, kept inside the encrypted record. */
-    class Item(val id: String, val name: String, val size: Long, val added: Long, val torrent: String, val fileKey: ByteArray? = null)
+    /**
+     * [fileKey] is set for a file sealed by itself (1.4 auto-seal): its own key, kept inside the encrypted record.
+     * 1.6: [folder] is the vault folder it is sorted into ("" for none); [hash] and [index] say which torrent file it
+     * was (set for files sealed from 1.6 on; older ones only know the torrent's name, in [torrent]).
+     */
+    class Item(val id: String, val name: String, val size: Long, val added: Long, val torrent: String, val fileKey: ByteArray? = null,
+               val folder: String = "", val hash: String = "", val index: Int = -1)
 
     fun root(ctx: Context) = File(ctx.applicationContext.filesDir, "vault").apply { mkdirs() }
     /** Sealed files, including ones sealed while locked that are waiting for the next unlock to be listed. */
@@ -396,7 +401,8 @@ object Vault {
                 try {
                     val o = JSONObject(String(Crypto.gcmDecrypt(m.readBytes(), k, "$id/meta"), Charsets.UTF_8))
                     val fk = o.optString("fk").takeIf { it.isNotEmpty() }?.let { android.util.Base64.decode(it, android.util.Base64.NO_WRAP) }
-                    if (File(root(ctx), "$id.data").isFile) Item(id, o.getString("name"), o.getLong("size"), o.optLong("added"), o.optString("torrent"), fk) else null
+                    if (File(root(ctx), "$id.data").isFile) Item(id, o.getString("name"), o.getLong("size"), o.optLong("added"), o.optString("torrent"), fk,
+                        o.optString("folder"), o.optString("hash"), o.optInt("index", -1)) else null
                 } catch (e: Exception) { null }
             }.sortedByDescending { it.added }
         } finally { k.fill(0) }
@@ -406,7 +412,7 @@ object Vault {
      * Seals [src] into the vault. Every block is read back and checked against the original before this returns,
      * so the original can then be deleted safely. [progress] gets the bytes done so far.
      */
-    fun add(ctx: Context, src: File, torrent: String = "", progress: (Long) -> Unit = {}): Item {
+    fun add(ctx: Context, src: File, torrent: String = "", progress: (Long) -> Unit = {}, hash: String = "", index: Int = -1): Item {
         require(src.isFile) { "That file isn't there" }
         val k = Keyring.key()
         val id = UUID.randomUUID().toString()
@@ -439,10 +445,11 @@ object Vault {
             reader(part, id, k.clone()).use { r -> val b = ByteArray(1 shl 16); var pos = 0L; while (pos < total) { val n = r.read(pos, b, 0, b.size); if (n <= 0) break; got.update(b, 0, n); pos += n } }
             require(MessageDigest.isEqual(want.digest(), got.digest())) { "The sealed copy didn't match. The original is untouched." }
             val o = JSONObject().put("name", src.name).put("size", total).put("added", System.currentTimeMillis()).put("torrent", torrent)
+            if (hash.isNotEmpty()) o.put("hash", hash).put("index", index)
             Crypto.atomicWrite(meta, Crypto.gcmEncrypt(o.toString().toByteArray(Charsets.UTF_8), k, "$id/meta"))
             if (!part.renameTo(body)) throw IOException("Could not finish sealing")
             ok = true
-            return Item(id, src.name, total, o.getLong("added"), torrent)
+            return Item(id, src.name, total, o.getLong("added"), torrent, null, "", hash, index)
         } finally {
             part.delete()
             if (!ok) { body.delete(); meta.delete() }
@@ -456,7 +463,7 @@ object Vault {
      * public key ([SealBox]), which only the vault key can open. At the next unlock [adopt] turns each box into an
      * ordinary vault record. As with [add], the sealed copy is read back and checked before this returns.
      */
-    fun addBoxed(ctx: Context, src: File, torrent: String = "", progress: (Long) -> Unit = {}): String {
+    fun addBoxed(ctx: Context, src: File, torrent: String = "", progress: (Long) -> Unit = {}, hash: String = "", index: Int = -1): String {
         require(src.isFile) { "That file isn't there" }
         val pub = SealBox.publicKey(ctx) ?: throw IOException("The vault isn't ready to seal files yet. Unlock Swarm Pro once.")
         val k = Crypto.random(32)
@@ -489,7 +496,8 @@ object Vault {
             Reader(part, id, k.clone(), Keyring.epoch, false).use { r -> val b = ByteArray(1 shl 16); var pos = 0L; while (pos < total) { val n = r.read(pos, b, 0, b.size); if (n <= 0) break; got.update(b, 0, n); pos += n } }
             require(MessageDigest.isEqual(want.digest(), got.digest())) { "The sealed copy didn't match. The original is untouched." }
             val o = JSONObject().put("name", src.name).put("size", total).put("added", System.currentTimeMillis()).put("torrent", torrent)
-                .put("fk", android.util.Base64.encodeToString(k, android.util.Base64.NO_WRAP))
+            if (hash.isNotEmpty()) o.put("hash", hash).put("index", index)
+            o.put("fk", android.util.Base64.encodeToString(k, android.util.Base64.NO_WRAP))
             Crypto.atomicWrite(box, SealBox.seal(pub, o.toString().toByteArray(Charsets.UTF_8), id))
             if (!part.renameTo(body)) throw IOException("Could not finish sealing")
             ok = true
@@ -540,12 +548,55 @@ object Vault {
         } finally { part.delete(); k.fill(0) }
     }
 
-    /** Deletes an item from the vault. */
-    fun remove(ctx: Context, item: Item): Boolean {
-        val d = File(root(ctx), "${item.id}.data"); val m = File(root(ctx), "${item.id}.meta")
-        d.delete(); m.delete(); File(root(ctx), "${item.id}.box").delete()
+    /**
+     * Deletes an item from the vault. 1.6: the record is overwritten before it is deleted. Its details (and, for a file
+     * sealed by itself, its own key) are overwritten with random bytes, and with [wipeBody] the encrypted file itself
+     * is overwritten with zeros, so nothing of it can be read back from the phone's storage afterwards.
+     * [progress] gets the bytes overwritten so far.
+     */
+    fun remove(ctx: Context, item: Item, wipeBody: Boolean = false, progress: (Long) -> Unit = {}): Boolean {
+        val d = File(root(ctx), "${item.id}.data"); val m = File(root(ctx), "${item.id}.meta"); val b = File(root(ctx), "${item.id}.box")
+        for (f in listOf(m, b)) overwrite(f, true) {}
+        if (wipeBody) overwrite(d, false, progress)
+        d.delete(); m.delete(); b.delete()
         return !d.exists() && !m.exists()
     }
+
+    /** Writes over [f] in place (random bytes, or zeros for big files), then flushes it to storage. */
+    private fun overwrite(f: File, random: Boolean, progress: (Long) -> Unit) {
+        if (!f.isFile) return
+        try {
+            java.io.RandomAccessFile(f, "rw").use { raf ->
+                val len = raf.length(); val buf = ByteArray(1 shl 20); var pos = 0L
+                while (pos < len) {
+                    val n = minOf(buf.size.toLong(), len - pos).toInt()
+                    if (random) java.security.SecureRandom().nextBytes(buf)
+                    raf.write(buf, 0, n); pos += n; progress(pos)
+                }
+                raf.fd.sync()
+            }
+        } catch (e: Exception) { }
+    }
+
+    /**
+     * 1.6: puts [item] in vault folder [folder] ("" takes it out of any folder). Only its encrypted details change;
+     * the file itself is not touched. Returns false if it couldn't be done.
+     */
+    fun setFolder(ctx: Context, item: Item, folder: String): Boolean {
+        val m = File(root(ctx), "${item.id}.meta")
+        if (!m.isFile) return false
+        val k = Keyring.key()
+        return try {
+            val clear = Crypto.gcmDecrypt(m.readBytes(), k, "${item.id}/meta")
+            val o = JSONObject(String(clear, Charsets.UTF_8)); clear.fill(0)
+            if (folder.isBlank()) o.remove("folder") else o.put("folder", folder.trim())
+            Crypto.atomicWrite(m, Crypto.gcmEncrypt(o.toString().toByteArray(Charsets.UTF_8), k, "${item.id}/meta"))
+            true
+        } catch (e: Exception) { false } finally { k.fill(0) }
+    }
+
+    /** 1.6: the vault's folders, in name order. A folder exists while something is in it. */
+    fun folders(items: List<Item>): List<String> = items.map { it.folder }.filter { it.isNotBlank() }.distinct().sortedWith(String.CASE_INSENSITIVE_ORDER)
 
     /** Everything in the vault goes (after too many wrong PINs, with Erase turned on). */
     fun wipe(ctx: Context) { root(ctx).listFiles()?.forEach { it.delete() } }
