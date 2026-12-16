@@ -121,3 +121,22 @@ object Store {
         return true
     }
 }
+
+/** 1.7: the watch folder's leftovers. */
+object WatchFolder {
+    /**
+     * 1.7: up to 1.6 each added .torrent was left in the watch folder as "<name>.torrent.added". Those copies listed
+     * everything added, in a public folder, so they are deleted once, the first time 1.7 starts.
+     */
+    fun tidy(c: Context) {
+        if (Prefs.getB("watchTidied17", false)) return
+        try {
+            val dir = File(Prefs.watchDir)
+            val old = dir.listFiles { f -> f.isFile && f.name.endsWith(".torrent.added", true) }.orEmpty()
+            for (f in old) f.delete()
+            Store.unindex(c, old.map { it.absolutePath })
+        } catch (e: Exception) { }
+        Prefs.setBQuiet("watchTidied17", true)
+    }
+
+}

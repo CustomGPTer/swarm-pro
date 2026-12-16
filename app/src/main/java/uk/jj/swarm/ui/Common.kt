@@ -222,6 +222,20 @@ fun Banner(text: String, color: Color = MaterialTheme.colorScheme.primaryContain
     }
 }
 
+/** 1.7: a banner with its message on top and up to two buttons underneath, for messages that need a choice. */
+@Composable
+fun Banner2(text: String, color: Color, onColor: Color, first: String, onFirst: () -> Unit, second: String? = null, onSecond: () -> Unit = {}) {
+    Surface(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp), shape = RoundedCornerShape(12.dp), color = color) {
+        Column(Modifier.padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 2.dp)) {
+            Text(text, color = onColor, fontSize = 13.sp)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                if (second != null) TextButton(onClick = onSecond, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(second, fontSize = 13.sp) }
+                TextButton(onClick = onFirst, contentPadding = PaddingValues(horizontal = 8.dp)) { Text(first, fontSize = 13.sp) }
+            }
+        }
+    }
+}
+
 @Composable
 fun Pill(text: String, color: Color = MaterialTheme.colorScheme.surfaceVariant, onColor: Color = MaterialTheme.colorScheme.onSurfaceVariant) {
     Box(Modifier.clip(RoundedCornerShape(8.dp)).background(color).padding(horizontal = 7.dp, vertical = 2.dp)) { Text(text, fontSize = 11.sp, color = onColor, maxLines = 1) }

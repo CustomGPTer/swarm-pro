@@ -145,11 +145,16 @@ object VaultActions {
             catch (e: Exception) { clearShared(ctx); "No app here can receive these files." }
     }
 
-    private fun shareDir(ctx: Context): File? = ctx.applicationContext.getExternalFilesDir(null)?.let { File(it, ".share") }?.apply { mkdirs(); File(this, ".nomedia").createNewFile() }
+    /**
+     * 1.7: the copies opened for sharing are made in Swarm Pro's internal cache, which other apps and a computer
+     * plugged in by USB can't see. (Up to 1.6 they were in Android/data/uk.jj.swarmpro/files/.share.)
+     */
+    private fun shareDir(ctx: Context): File? = File(ctx.applicationContext.cacheDir, "share").apply { mkdirs() }
 
-    /** Empties the sharing folder (see [shareMany]). */
+    /** Empties the sharing folder (see [shareMany]), and the old one in Android/data that 1.6 used. */
     fun clearShared(ctx: Context) {
-        try { shareDir(ctx)?.listFiles()?.forEach { if (it.name != ".nomedia") it.deleteRecursively() } } catch (e: Throwable) { }
+        try { shareDir(ctx)?.listFiles()?.forEach { it.deleteRecursively() } } catch (e: Throwable) { }
+        try { ctx.applicationContext.getExternalFilesDir(null)?.let { File(it, ".share") }?.takeIf { it.exists() }?.deleteRecursively() } catch (e: Throwable) { }
     }
 
     /** Where a file went, in plain words: "Movies/Swarm Pro". */

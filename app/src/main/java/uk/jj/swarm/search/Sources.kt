@@ -23,7 +23,17 @@ import java.util.concurrent.TimeUnit
 
 object Http {
     const val UA = "Mozilla/5.0 (Linux; Android 14; SM-S911B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-    val client: OkHttpClient = OkHttpClient.Builder().connectTimeout(12, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).callTimeout(40, TimeUnit.SECONDS).build()
+    private val pool = okhttp3.ConnectionPool()
+    /**
+     * 1.7: every search, feed, .torrent and source check goes through the SOCKS5 proxy when one is set, and is refused
+     * while the VPN guard says nothing may go out (see WebGate).
+     */
+    val client: OkHttpClient = OkHttpClient.Builder().connectionPool(pool).proxySelector(uk.jj.swarm.engine.WebGate.selector)
+        .addInterceptor(uk.jj.swarm.engine.WebGate.interceptor { pool })
+        .connectTimeout(12, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).callTimeout(40, TimeUnit.SECONDS).build()
+    /** 1.7: the "Check what others see" look-up, which must work whatever the VPN guard says. Uses the proxy when set. */
+    val open: OkHttpClient = OkHttpClient.Builder().connectionPool(okhttp3.ConnectionPool()).proxySelector(uk.jj.swarm.engine.WebGate.selector)
+        .connectTimeout(12, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).callTimeout(40, TimeUnit.SECONDS).build()
     /** Swarm Pro: shorter limits for source health checks, so one silent site can't hold the queue. */
     val quick: OkHttpClient = client.newBuilder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(12, TimeUnit.SECONDS).callTimeout(15, TimeUnit.SECONDS).build()
     private val noRedirect: OkHttpClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()

@@ -18,8 +18,8 @@ android {
         applicationId = "uk.jj.swarmpro"
         minSdk = 29
         targetSdk = 34
-        versionCode = 14
-        versionName = "1.6"
+        versionCode = 15
+        versionName = "1.7"
         // -Pemu builds a copy for a PC's Android emulator (x86_64) to check screens on. Releases are arm64 only.
         ndk { abiFilters += if (project.hasProperty("emu")) listOf("x86_64") else listOf("arm64-v8a") }
     }
@@ -88,6 +88,8 @@ dependencies {
     implementation("sh.calvin.reorderable:reorderable:2.4.3")
     implementation("com.google.android.gms:play-services-cast-framework:22.1.0")
     implementation("androidx.mediarouter:mediarouter:1.7.0")
+    // 1.7: points the built-in browser and the hidden page loader at the SOCKS5 proxy (ProxyController).
+    implementation("androidx.webkit:webkit:1.14.0")
     implementation("androidx.fragment:fragment-ktx:1.8.8")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.1")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.1")

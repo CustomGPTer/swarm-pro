@@ -520,7 +520,7 @@ object LeakCheck {
     data class Result(val ip: String, val place: String, val provider: String, val vpn: Boolean)
 
     suspend fun run(): Result? = withContext(Dispatchers.IO) {
-        val body = Http.text("https://ipinfo.io/json") ?: return@withContext null
+        val body = try { Http.open.newCall(okhttp3.Request.Builder().url("https://ipinfo.io/json").header("User-Agent", Http.UA).build()).execute().use { if (it.isSuccessful) it.body?.string() else null } } catch (e: Exception) { null } ?: return@withContext null
         try {
             val o = JSONObject(body)
             val place = listOf(o.optString("city"), o.optString("country")).filter { it.isNotBlank() }.joinToString(", ")

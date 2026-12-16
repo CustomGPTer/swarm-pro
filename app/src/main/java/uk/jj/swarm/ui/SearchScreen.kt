@@ -60,6 +60,8 @@ object SearchState {
     var live by mutableStateOf<Map<String, Scrape.SL>>(emptyMap())
     var loading by mutableStateOf(false)
     var progress by mutableStateOf("")
+    /** 1.7: why the last search couldn't be sent (the VPN guard), or null. */
+    var paused by mutableStateOf<String?>(null)
     var searched by mutableStateOf(false)
     var sort by mutableIntStateOf(0)       // 0 seeders, 1 newest, 2 biggest, 3 smallest
     var filter by mutableStateOf(Filter())
@@ -76,10 +78,13 @@ object SearchState {
 
     fun run(ctx: android.content.Context, q: String) {
         job?.cancel()
-        query = q; searched = true; loading = true; hits = emptyList(); live = emptyMap(); progress = ""
+        query = q; searched = true; loading = true; hits = emptyList(); live = emptyMap(); progress = ""; paused = null
         synchronized(asked) { asked.clear() }; english = emptyMap()
         val app = ctx.applicationContext
         job = scope.launch {
+            // 1.7: searching follows the VPN guard, like downloads. Nothing is sent, and the words aren't kept.
+            val why = withContext(Dispatchers.IO) { uk.jj.swarm.engine.WebGate.message("Searching is") }
+            if (why != null) { paused = why; loading = false; return@launch }
             if (q.isNotBlank()) withContext(Dispatchers.IO) { Db.get(app).addHistory(q.trim()) }
             val all = Search.all(app, q) { partial, done, total -> hits = partial; progress = "$done of $total sources answered"; translate(app, partial) }
             hits = all; loading = false
@@ -167,7 +172,9 @@ fun SearchScreen(nav: NavHostController, openMenu: () -> Unit) {
                 }
             }
             if (s.loading) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 22.dp).height(2.dp))
-            if (shown.isEmpty() && !s.loading && s.hits.isNotEmpty()) EmptyState("Nothing matches your filters.", "${s.hits.size} result${if (s.hits.size == 1) " is" else "s are"} hidden.", "Clear filters") { s.useFilter(Filter()) }
+            if (s.paused != null && !s.loading) EmptyState("Search is paused", s.paused!!, if (uk.jj.swarm.engine.VpnGuard.holding.value) "Carry on without VPN" else null) {
+                uk.jj.swarm.engine.VpnGuard.carryOn(); Ui.say("Carrying on without a VPN until your VPN is next connected"); s.run(ctx, s.query) }
+            else if (shown.isEmpty() && !s.loading && s.hits.isNotEmpty()) EmptyState("Nothing matches your filters.", "${s.hits.size} result${if (s.hits.size == 1) " is" else "s are"} hidden.", "Clear filters") { s.useFilter(Filter()) }
             else if (shown.isEmpty() && !s.loading) EmptyState(if (sourceCount == 0) "No search sources are switched on." else "Nothing found.", if (sourceCount == 0) "Add one in Search sources." else "Try fewer words, or the DHT tab.", if (sourceCount == 0) "Search sources" else null) { nav.navigate("sources") }
             else LazyColumn(Modifier.weight(1f), state = listState, contentPadding = PaddingValues(bottom = 16.dp)) {
                 items(shown, key = { it.key }) { h ->
@@ -323,11 +330,14 @@ fun ResultScreen(nav: NavHostController) {
     val magnet = h.magnet ?: h.hash?.let { Magnet.build(it, h.title) }
     LaunchedEffect(h.key) { if (english == null && Prefs.translate) english = withContext(Dispatchers.IO) { try { Translator.titles(ctx, listOf(h.title))[h.title] } catch (e: Exception) { null } } }
 
-    LaunchedEffect(h.key) {
+    // 1.7: fetching the file list joins the torrent's swarm for a few seconds, so without a VPN it asks first.
+    var askPeek by remember { mutableStateOf(files == null && Prefs.vpnMode != 0 && !uk.jj.swarm.engine.Net.vpn && !Prefs.peekNoticeOff) }
+    var dontAsk by remember { mutableStateOf(false) }
+    LaunchedEffect(h.key, askPeek) {
         if (magnet != null && h.hash != null && Engine.ready.value && Engine.blocked.value == null && Engine.networkAllowed()) {
             launch(Dispatchers.IO) { if (sl == null) sl = try { Scrape.scrape(listOf(h.hash), Prefs.trackerList())[h.hash] } catch (e: Exception) { null } }
             launch(Dispatchers.IO) { dhtPeers = Engine.dhtPeers(h.hash, 12) }
-            if (files == null) {
+            if (files == null && !askPeek) {
                 peeking = true
                 val meta = withContext(Dispatchers.IO) { Engine.peek(magnet, 35, withTrackers = true) }
                 peeking = false
@@ -397,6 +407,13 @@ fun ResultScreen(nav: NavHostController) {
                 }
                 peeking -> Row(Modifier.padding(horizontal = 20.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)); Text("Asking the swarm for the file list…", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 h.pageOnly -> Text("This source keeps the download link on the result's own page. Tap Download and Swarm Pro fetches it, or opens the page for you to tap the link.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 20.dp))
+                askPeek && magnet != null && engineReady && engineBlocked == null -> Column(Modifier.padding(horizontal = 20.dp)) {
+                    Text("To show the file list, Swarm Pro joins this torrent's swarm for a few seconds, so other people in it can see your IP address. Turn on your VPN first, or show it anyway.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
+                        Checkbox(dontAsk, { dontAsk = it }); Text("Don't show this again", fontSize = 13.sp, modifier = Modifier.weight(1f).clickable { dontAsk = !dontAsk })
+                        TextButton(onClick = { if (dontAsk) Prefs.setB("peekNoticeOff", true); askPeek = false }) { Text("Show anyway") }
+                    }
+                }
                 peekFailed -> Text("No peer answered in time, so the file list is not known. It will appear after you download.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 20.dp))
                 else -> Text(when {
                     magnet == null -> "This source only gives a .torrent file, so the file list shows once the download has started."

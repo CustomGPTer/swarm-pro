@@ -134,7 +134,10 @@ class PieceCache(val hash: String, private val numPieces: Int) {
 object Net {
     @Volatile var connected = false
     @Volatile var metered = false
+    /** A VPN that hides your address is on. 1.7: one that doesn't ([VpnCheck]) counts as no VPN. */
     @Volatile var vpn = false
+    /** 1.7: any VPN-type app is on, including ad blockers and firewalls that don't hide your address. */
+    @Volatile var vpnRaw = false
     /** Swarm Pro: the VPN's network interface (tun0 and the like), for Lock traffic to the VPN. */
     @Volatile var vpnIface: String? = null
     private var cm: ConnectivityManager? = null
@@ -143,6 +146,7 @@ object Net {
         if (cm != null) return
         val c = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         cm = c
+        VpnCheck.attach(ctx)
         refresh()
         try {
             c.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
@@ -153,17 +157,22 @@ object Net {
         } catch (e: Exception) { Log.w("Swarm Pro", "net callback", e) }
     }
 
-    fun refresh() {
+    @Synchronized fun refresh() {
         val c = cm ?: return
         try {
             val n = c.activeNetwork
             val caps = if (n != null) c.getNetworkCapabilities(n) else null
             connected = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            val wasMetered = metered
             metered = connected && c.isActiveNetworkMetered
             val was = vpn
-            vpn = caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            vpnRaw = caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            VpnCheck.seen(c, vpnRaw, n, connected)
+            vpn = vpnRaw && !VpnCheck.leaky
             val name = if (vpn && n != null) try { c.getLinkProperties(n)?.interfaceName } catch (e: Exception) { null } else null
             if (name != vpnIface) { vpnIface = name; if (Prefs.vpnBind) Prefs.tick.value++ }   // re-applies the engine settings
+            // 1.7: opening a port on the router and local discovery depend on the VPN and the kind of network.
+            if ((was != vpn || wasMetered != metered) && Prefs.portBoost) Prefs.tick.value++
             // Swarm Pro: act on a dropped VPN at once, not on the next once-a-second check.
             if (was && !vpn) Engine.onVpnLost()
         } catch (e: Exception) { Log.w("Swarm Pro", "net refresh", e) }
@@ -172,37 +181,58 @@ object Net {
 
 /**
  * Swarm Pro: pauses everything when a VPN that was on disconnects, and carries on when it is back.
- * The hold survives Swarm Pro being closed and reopened. "Carry on without VPN" lifts it until the next drop.
+ * The hold survives Swarm Pro being closed and reopened. "Carry on without VPN" lifts it until a VPN is next seen.
+ *
+ * 1.7: Swarm Pro remembers that you use a VPN (the first time a VPN that hides your address is seen). From then on it
+ * also waits for the VPN whenever it starts, or the phone restarts, without one: nothing connects until it's on.
+ * "I don't use a VPN any more" forgets it.
  */
 object VpnGuard {
     val holding = MutableStateFlow(false)
+    /** True while waiting for the VPN you normally use (rather than paused after a drop). */
+    @Volatile var waiting = false; private set
     @Volatile private var last: Boolean? = null
     @Volatile private var loaded = false
+    /** "Carry on without VPN" was tapped: no hold until a VPN is next seen. */
+    @Volatile private var skip = false
     private const val ID = 7701
 
-    fun update(ctx: Context) {
-        if (!loaded) { loaded = true; holding.value = Prefs.getB("vpnHold", false) }
+    @Synchronized fun update(ctx: Context) {
+        if (!loaded) { loaded = true; holding.value = Prefs.getB("vpnHold", false); waiting = Prefs.getB("vpnHoldWait", false) }
         val v = Net.vpn
         val prev = last
         last = v
+        if (v) { skip = false; if (!Prefs.vpnUser && VpnCheck.trusted) Prefs.setBQuiet("vpnUser", true) }
         val active = Prefs.vpnMode != 0 && Prefs.vpnPauseOnDrop
-        if (!active) { if (holding.value) set(false); return }
-        if (prev == true && !v && !holding.value) {
-            set(true)
-            Notify.alert(ctx, ID, "VPN disconnected: Swarm Pro has paused", "Every download and seed is paused so your IP address isn't shown to other peers. They carry on by themselves when your VPN is back.", Notify.CH_VPN)
+        if (!active) { if (holding.value) set(false, false); return }
+        if (prev == true && !v && !holding.value && !skip) {
+            set(true, false)
+            Notify.alert(ctx, ID, "VPN disconnected: Swarm Pro has paused", "Every download and seed is paused so your IP address isn't shown to other peers. Searching is paused too. They carry on by themselves when your VPN is back.", Notify.CH_VPN)
+        } else if (!v && !holding.value && !skip && Prefs.vpnUser) {
+            set(true, true)
+            Notify.alert(ctx, ID, "Waiting for your VPN", "You normally use a VPN, so Swarm Pro won't connect or search until it's on. Open Swarm Pro to carry on without it, or to tell it you don't use a VPN any more.", Notify.CH_VPN)
         } else if (v && holding.value) {
-            set(false)
-            Notify.alert(ctx, ID, "VPN back: Swarm Pro has carried on", "Your VPN is connected again, so downloads and seeding have started again.", Notify.CH_VPN)
+            set(false, false)
+            Notify.alert(ctx, ID, "VPN connected: Swarm Pro has carried on", "Your VPN is connected, so downloads, seeding and searching have started again.", Notify.CH_VPN)
         }
     }
 
-    /** True when the VPN settings say nothing should go out right now (Strict mode, Lock to the VPN, or a drop). */
+    /** True when the VPN settings say nothing should go out right now (Strict mode, Lock to the VPN, a drop, or waiting). */
     fun blocking(): Boolean = (Prefs.vpnMode == 2 && !Net.vpn) || (Prefs.vpnBind && Net.vpnIface == null) || holding.value
 
-    /** Lifts the hold without a VPN, until the next time a VPN drops. */
-    fun carryOn() { set(false) }
+    /** Lifts the hold without a VPN, until a VPN is next seen. */
+    fun carryOn() { skip = true; set(false, false) }
 
-    private fun set(on: Boolean) { holding.value = on; try { Prefs.setBQuiet("vpnHold", on) } catch (e: Exception) { } }
+    /** For the PC tests: as if Swarm Pro had just started. */
+    internal fun restartForTest() { last = null; loaded = false; skip = false }
+
+    /** 1.7: forgets that you use a VPN, so Swarm Pro no longer waits for one when it starts. */
+    fun noVpnAnyMore() { Prefs.setB("vpnUser", false); skip = true; set(false, false) }
+
+    private fun set(on: Boolean, wait: Boolean) {
+        holding.value = on; waiting = on && wait
+        try { Prefs.setBQuiet("vpnHold", on); Prefs.setBQuiet("vpnHoldWait", on && wait) } catch (e: Exception) { }
+    }
 }
 
 /** Swarm Pro: whether the second speed limits apply right now. Kept outside [Engine] so it can be checked without the torrent library. */
@@ -350,9 +380,13 @@ object Engine {
             sp.setInteger(settings_pack.int_types.proxy_type.swigValue(), settings_pack.proxy_type_t.none.swigValue())
         }
         sp.setEnableDht(true)
-        sp.setEnableLsd(true)
-        sp.setBoolean(settings_pack.bool_types.enable_upnp.swigValue(), true)
-        sp.setBoolean(settings_pack.bool_types.enable_natpmp.swigValue(), true)
+        // 1.7: local discovery tells everyone on the same Wi-Fi which torrents are running, and UPnP / NAT-PMP ask the
+        // router to open a port on your real address. All three are off unless "Faster connections on home Wi-Fi" is
+        // on, and even then only on Wi-Fi with no VPN, no proxy and the engine not locked to a VPN.
+        val boost = Prefs.portBoost && Net.connected && !Net.metered && !Net.vpnRaw && !Prefs.vpnBind && !Prefs.proxyOn
+        sp.setEnableLsd(boost)
+        sp.setBoolean(settings_pack.bool_types.enable_upnp.swigValue(), boost)
+        sp.setBoolean(settings_pack.bool_types.enable_natpmp.swigValue(), boost)
         val alt = altActive()
         altApplied = alt
         sp.downloadRateLimit((if (alt) Prefs.altDlKb else Prefs.dlLimitKb) * 1024)
@@ -628,7 +662,10 @@ object Engine {
             try {
                 val bytes = f.readBytes()
                 val h = addTorrentBytes(bytes, "Watch folder")
-                f.renameTo(File(dir, f.name + (if (h != null) ".added" else ".invalid")))
+                // 1.7: an added .torrent is deleted (Swarm Pro keeps its own encrypted copy), so the public folder doesn't
+                // build up a list of everything you've added. One that couldn't be added is kept as .invalid to look at.
+                if (h != null) { if (!f.delete()) f.renameTo(File(dir, f.name + ".added")) else uk.jj.swarm.Store.unindex(app, listOf(f.absolutePath)) }
+                else f.renameTo(File(dir, f.name + ".invalid"))
                 if (h != null) uk.jj.swarm.Ui.say("Added from your watch folder: ${f.nameWithoutExtension}")
             } catch (t: Throwable) { Log.w(TAG, "watch folder", t) }
         }
@@ -646,7 +683,7 @@ object Engine {
         VpnGuard.update(app)
         if (Prefs.vpnMode == 2 && !Net.vpn) { reason = "Strict mode: nothing connects until a VPN is on"; netBlock = true }
         else if (Prefs.vpnBind && Net.vpnIface == null) { reason = "Locked to the VPN: waiting for a VPN to connect"; netBlock = true }
-        else if (VpnGuard.holding.value) { reason = VPN_HOLD; netBlock = true }
+        else if (VpnGuard.holding.value) { reason = if (VpnGuard.waiting) VPN_WAIT else VPN_HOLD; netBlock = true }
         else if (Net.connected && Prefs.wifiOnly && Net.metered) { reason = "Waiting for Wi-Fi"; netBlock = true }
         else if (Net.connected && Net.metered && DataCap.reached()) { reason = "Mobile data limit reached for this month"; netBlock = true }
         else {
@@ -669,13 +706,15 @@ object Engine {
     }
 
     const val VPN_HOLD = "Paused: your VPN disconnected. Everything carries on when it's back."
+    /** 1.7: waiting at start for the VPN you normally use. */
+    const val VPN_WAIT = "Waiting for your VPN. You normally use one, so nothing connects until it's on."
 
     /** Swarm Pro: called the moment the VPN goes. Pauses everything straight away; the next check takes it from there. */
     fun onVpnLost() {
         if (!isStarted) return
         try {
             VpnGuard.update(app)
-            if (VpnGuard.holding.value && sm.isRunning) { blocked.value = VPN_HOLD; sm.pause(); if (sm.isDhtRunning) sm.stopDht() }
+            if (VpnGuard.holding.value && sm.isRunning) { blocked.value = if (VpnGuard.waiting) VPN_WAIT else VPN_HOLD; sm.pause(); if (sm.isDhtRunning) sm.stopDht() }
         } catch (t: Throwable) { Log.w(TAG, "vpn lost", t) }
     }
 

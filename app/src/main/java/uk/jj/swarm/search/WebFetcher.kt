@@ -21,6 +21,9 @@ object WebFetcher {
 
     fun html(ctx: Context, url: String, timeoutSec: Long = 25, ready: ((String) -> Boolean)? = null): String? {
         if (Looper.myLooper() == Looper.getMainLooper()) return null
+        // 1.7: follows the VPN guard, and the SOCKS5 proxy (stays off with a proxy it can't use).
+        if (uk.jj.swarm.engine.WebGate.reason() != null || !uk.jj.swarm.engine.WebProxy.usable()) return null
+        uk.jj.swarm.engine.WebProxy.applyAndWait()
         if (!views.tryAcquire(timeoutSec, TimeUnit.SECONDS)) return null
         try { return load(ctx, url, timeoutSec, ready) } finally { views.release() }
     }

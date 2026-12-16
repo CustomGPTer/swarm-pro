@@ -222,19 +222,46 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
     }
 
     // ---- translated search-result titles
+    // 1.7: kept encrypted with the data key. The title itself is never stored: rows are found by a keyed hash of it,
+    // and the English is encrypted. Titles cached in plain text by 1.6 and earlier are deleted once.
+    private fun trKey(k: ByteArray, src: String): String {
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256"); mac.init(javax.crypto.spec.SecretKeySpec(k, "HmacSHA256"))
+        return "h:" + mac.doFinal(("tr:" + src).toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+    @Volatile private var trTidied = false
+    private fun trTidy() {
+        if (trTidied) return
+        trTidied = true
+        if (Prefs.getB("trCache17", false)) return
+        try { writableDatabase.execSQL("DELETE FROM tr_cache WHERE src NOT LIKE 'h:%'"); writableDatabase.execSQL("VACUUM") } catch (e: Exception) { }
+        Prefs.setBQuiet("trCache17", true)
+    }
     fun trGet(srcs: Collection<String>): Map<String, String> {
         if (srcs.isEmpty()) return emptyMap()
+        trTidy()
+        val k = uk.jj.swarm.secure.DataKey.get(appCtx)
+        val byKey = srcs.associateBy { trKey(k, it) }
         val out = HashMap<String, String>()
-        for (chunk in srcs.chunked(200)) writableDatabase.rawQuery("SELECT src,en FROM tr_cache WHERE src IN (${chunk.joinToString(",") { "?" }})", chunk.toTypedArray()).use { c ->
-            while (c.moveToNext()) out[c.getString(0)] = c.getString(1) ?: ""
+        for (chunk in byKey.keys.chunked(200)) writableDatabase.rawQuery("SELECT src,en FROM tr_cache WHERE src IN (${chunk.joinToString(",") { "?" }})", chunk.toTypedArray()).use { c ->
+            while (c.moveToNext()) {
+                val key = c.getString(0); val src = byKey[key] ?: continue
+                val en = try { String(uk.jj.swarm.secure.Crypto.gcmDecrypt(android.util.Base64.decode(c.getString(1) ?: "", android.util.Base64.NO_WRAP), k, "swarmpro-tr-v1:$key"), Charsets.UTF_8) } catch (e: Exception) { continue }
+                out[src] = en
+            }
         }
         return out
     }
     fun trPut(m: Map<String, String>) {
+        trTidy()
+        val k = uk.jj.swarm.secure.DataKey.get(appCtx)
         val db = writableDatabase; db.beginTransaction()
         try {
             val now = System.currentTimeMillis()
-            for ((k, v) in m) db.execSQL("INSERT OR REPLACE INTO tr_cache(src,en,t) VALUES(?,?,?)", arrayOf<Any>(k, v, now))
+            for ((src, v) in m) {
+                val key = trKey(k, src)
+                val enc = android.util.Base64.encodeToString(uk.jj.swarm.secure.Crypto.gcmEncrypt(v.toByteArray(Charsets.UTF_8), k, "swarmpro-tr-v1:$key"), android.util.Base64.NO_WRAP)
+                db.execSQL("INSERT OR REPLACE INTO tr_cache(src,en,t) VALUES(?,?,?)", arrayOf<Any>(key, enc, now))
+            }
             db.execSQL("DELETE FROM tr_cache WHERE src IN (SELECT src FROM tr_cache ORDER BY t DESC LIMIT -1 OFFSET 20000)")
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }

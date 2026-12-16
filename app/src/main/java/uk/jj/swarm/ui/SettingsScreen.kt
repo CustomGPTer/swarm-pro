@@ -271,7 +271,13 @@ fun SettingsScreen(nav: NavHostController) {
                 Triple(1, "Polite notice", "A friendly notice on the Torrents tab when no VPN is detected. Everything still works as normal."),
                 Triple(2, "Strict mode", "Nothing connects at all unless a VPN is on: no downloads, no seeding, not even the DHT crawler. The safest choice, but nothing moves without a VPN.")),
                 "Other people in a swarm can see your IP address. A VPN app keeps it private.") { vpnMode = it }
-            if (vpnMode != 0) SwitchRow("Pause if the VPN drops", "vpnPauseOnDrop", true, "If your VPN disconnects, every download and seed pauses at once and you get a notification. They carry on by themselves when the VPN is back.")
+            if (vpnMode != 0) SwitchRow("Pause if the VPN drops", "vpnPauseOnDrop", true, "If your VPN disconnects, every download, seed and search pauses at once and you get a notification. They carry on by themselves when the VPN is back. Once Swarm Pro has seen you use a VPN, it also waits for it whenever it starts without one.")
+            if (vpnMode != 0) {
+                var user by remember { mutableStateOf(Prefs.vpnUser) }
+                if (user) ValueRow("I don't use a VPN any more", "", "Swarm Pro remembers that you use a VPN, so it waits for it before connecting or searching. Tap if you've stopped using one. It starts remembering again if you connect a VPN.") {
+                    uk.jj.swarm.engine.VpnGuard.noVpnAnyMore(); user = false; Ui.say("Done. Swarm Pro won't wait for a VPN any more.")
+                }
+            }
             if (vpnMode == 1) {
                 var hidden by remember { mutableStateOf(Prefs.vpnNoticeHidden) }
                 if (hidden) ValueRow("Show the VPN notice again", "", "You chose Don't show again on the Torrents tab. Tap to bring it back.") { Prefs.setB("vpnNoticeHidden", false); hidden = false; Ui.say("The VPN notice will show again") }
@@ -281,6 +287,7 @@ fun SettingsScreen(nav: NavHostController) {
                 Triple(1, "Prefer (recommended)", "Uses encrypted connections whenever the other peer supports them, and plain ones when it doesn't. You get every peer."),
                 Triple(2, "Require (optional)", "Only connects to peers that use encryption. Your internet provider finds it harder to see what the traffic is, but there are fewer peers to download from, so some downloads may be slower. Entirely up to you.")),
                 "Scrambles torrent traffic so simple network filters don't recognise it. It doesn't hide your IP address; a VPN does that.")
+            SwitchRow("Faster connections on home Wi-Fi", "portBoost", false, "Optional, off to start with. Asks your router to open a port to this phone (UPnP and NAT-PMP) and looks for other peers on the same Wi-Fi (local discovery). This can help downloads a little without a VPN, but everyone on that Wi-Fi can see which torrents are running, and the open port is on your real address. It only ever works on Wi-Fi with no VPN and no proxy, so it's best left off unless you're at home.")
             ProPrivacySettings()
             SwitchRow("Safety checks", "safety", true, "Warn about likely fakes and refuse to open program files (.exe, .apk and similar)")
             TextRow("IP blocklist", "blocklistUrl", "", "Web address of a blocklist in P2P or DAT format (plain or .gz). Leave empty for none.", display = { if (it.isBlank()) "None" else "$rules ranges" }) { url ->

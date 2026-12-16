@@ -41,6 +41,10 @@ class App : Application() {
         Prefs.init(this)
         Notify.channels(this)
         AppLock.init(this)
+        // 1.7: web look-ups follow the VPN guard and the SOCKS5 proxy, like the torrent engine.
+        uk.jj.swarm.engine.WebGate.init(this)
+        // 1.7: the watch folder's old ".added" copies listed everything added; they are tidied away once.
+        Thread { try { WatchFolder.tidy(this) } catch (e: Throwable) { } }.start()
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
             try {
@@ -265,7 +269,7 @@ object Actions {
     // ---- export / import (torrent list, sources, feeds, watchlist, settings)
 
     /** Settings never put in a backup file, nor taken from one: the lock, the proxy password and running counters. */
-    val BACKUP_SKIP = setOf("lockOn", "lockHash", "lockSalt", "lockLen", "lockType", "lockBio", "bioAsked12", "proxyPass", "vpnHold", "healthAt", "capUsed", "capMonth", "altNow", "disguise")
+    val BACKUP_SKIP = setOf("lockOn", "lockHash", "lockSalt", "lockLen", "lockType", "lockBio", "bioAsked12", "proxyPass", "vpnHold", "healthAt", "capUsed", "capMonth", "altNow", "disguise", "vpnUser", "vpnHoldWait", "ipSeen_wifi", "ipSeen_cell", "ipSeen_eth")
 
     fun exportJson(ctx: Context): String {
         val db = Db.get(ctx)
@@ -358,6 +362,8 @@ class WatchWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val ctx = applicationContext
         val db = Db.get(ctx)
+        // 1.7: saved searches and feeds follow the VPN guard: skipped while it says nothing may go out.
+        if (uk.jj.swarm.engine.WebGate.reason() != null) return@withContext Result.success()
         try {
             for (w in db.watches()) {
                 val f = w.filter

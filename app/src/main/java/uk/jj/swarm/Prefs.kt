@@ -71,6 +71,12 @@ object Prefs {
     val vpnNoticeHidden get() = getB("vpnNoticeHidden", false)
     /** Swarm Pro: torrent traffic only through the VPN's own connection. Optional, off to start with. */
     val vpnBind get() = getB("vpnBind", false)
+    /** 1.7: Swarm Pro has seen you use a VPN (one that hides your address), so it waits for it when it starts. */
+    val vpnUser get() = getB("vpnUser", false)
+    /** 1.7: local discovery and opening a port on the router (UPnP, NAT-PMP). Off to start with; Wi-Fi with no VPN only. */
+    val portBoost get() = getB("portBoost", false)
+    /** 1.7: the notice before a torrent's details are fetched without a VPN was hidden with "Don't show this again". */
+    val peekNoticeOff get() = getB("peekNoticeOff", false)
     /** Swarm Pro: optional SOCKS5 proxy. */
     val proxyOn get() = getB("proxyOn", false)
     val proxyHost get() = getS("proxyHost", "")
