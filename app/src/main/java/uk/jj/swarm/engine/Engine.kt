@@ -199,6 +199,9 @@ object VpnGuard {
 
     @Synchronized fun update(ctx: Context) {
         if (!loaded) { loaded = true; holding.value = Prefs.getB("vpnHold", false); waiting = Prefs.getB("vpnHoldWait", false) }
+        // 1.7.1: a VPN that just connected and is still being checked isn't counted yet, either way, so a VPN app
+        // that turns out not to hide your address doesn't look like a VPN that came and then dropped.
+        if (Net.vpnRaw && VpnCheck.checking) return
         val v = Net.vpn
         val prev = last
         last = v
@@ -207,8 +210,9 @@ object VpnGuard {
         if (!active) { if (holding.value) set(false, false); return }
         if (prev == true && !v && !holding.value && !skip) {
             set(true, false)
-            Notify.alert(ctx, ID, "VPN disconnected: Swarm Pro has paused", "Every download and seed is paused so your IP address isn't shown to other peers. Searching is paused too. They carry on by themselves when your VPN is back.", Notify.CH_VPN)
-        } else if (!v && !holding.value && !skip && Prefs.vpnUser) {
+            // 1.7.1: a VPN app that turned out not to hide your address has its own notification (VpnCheck).
+            if (!(Net.vpnRaw && VpnCheck.leaky)) Notify.alert(ctx, ID, "VPN disconnected: Swarm Pro has paused", "Every download and seed is paused so your IP address isn't shown to other peers. Searching is paused too. They carry on by themselves when your VPN is back.", Notify.CH_VPN)
+        } else if (!v && !holding.value && !skip && Prefs.vpnUser && Net.connected && !VpnCheck.checking) {
             set(true, true)
             Notify.alert(ctx, ID, "Waiting for your VPN", "You normally use a VPN, so Swarm Pro won't connect or search until it's on. Open Swarm Pro to carry on without it, or to tell it you don't use a VPN any more.", Notify.CH_VPN)
         } else if (v && holding.value) {
@@ -218,7 +222,7 @@ object VpnGuard {
     }
 
     /** True when the VPN settings say nothing should go out right now (Strict mode, Lock to the VPN, a drop, or waiting). */
-    fun blocking(): Boolean = (Prefs.vpnMode == 2 && !Net.vpn) || (Prefs.vpnBind && Net.vpnIface == null) || holding.value
+    fun blocking(): Boolean = (Prefs.vpnMode == 2 && !Net.vpn) || (Prefs.vpnBind && Net.vpnIface == null) || holding.value || VpnCheck.holdingForCheck()
 
     /** Lifts the hold without a VPN, until a VPN is next seen. */
     fun carryOn() { skip = true; set(false, false) }
@@ -329,11 +333,15 @@ object Engine {
             try {
                 val stateFile = File(app.filesDir, "session.state")
                 val params = try { if (stateFile.exists()) SessionParams(uk.jj.swarm.secure.SecureFiles.read(app, stateFile)) else SessionParams() } catch (e: Throwable) { SessionParams() }
+                // 1.7.1: the VPN rules are looked at before the session starts, so nothing (not even the DHT) connects
+                // in the moment between starting and the first check.
+                try { VpnGuard.update(app) } catch (e: Throwable) { }
                 params.settings = settingsPack()
                 try { params.setPosixDiskIO() } catch (e: Throwable) { }
                 sm.addListener(listener)
                 sm.start(params)
                 lastPrefsTick = Prefs.tick.value
+                try { gate() } catch (e: Throwable) { Log.w(TAG, "first gate", e) }
                 restore()
                 // Swarm Pro 1.2: encrypt any resume files and session state left plain by 1.1.3 and earlier.
                 try { uk.jj.swarm.secure.SecureFiles.upgrade(app, (resumeDir.listFiles()?.toList() ?: emptyList()) + listOf(File(app.filesDir, "session.state"), pendingFile())) } catch (e: Throwable) { Log.w(TAG, "encrypt old files", e) }
@@ -379,7 +387,8 @@ object Engine {
         } else {
             sp.setInteger(settings_pack.int_types.proxy_type.swigValue(), settings_pack.proxy_type_t.none.swigValue())
         }
-        sp.setEnableDht(true)
+        // 1.7.1: the DHT is only switched on here when the VPN rules allow traffic; gate() starts and stops it after that.
+        sp.setEnableDht(!VpnGuard.blocking())
         // 1.7: local discovery tells everyone on the same Wi-Fi which torrents are running, and UPnP / NAT-PMP ask the
         // router to open a port on your real address. All three are off unless "Faster connections on home Wi-Fi" is
         // on, and even then only on Wi-Fi with no VPN, no proxy and the engine not locked to a VPN.
@@ -683,7 +692,8 @@ object Engine {
         VpnGuard.update(app)
         if (Prefs.vpnMode == 2 && !Net.vpn) { reason = "Strict mode: nothing connects until a VPN is on"; netBlock = true }
         else if (Prefs.vpnBind && Net.vpnIface == null) { reason = "Locked to the VPN: waiting for a VPN to connect"; netBlock = true }
-        else if (VpnGuard.holding.value) { reason = if (VpnGuard.waiting) VPN_WAIT else VPN_HOLD; netBlock = true }
+        else if (VpnCheck.holdingForCheck()) { reason = VPN_CHECK; netBlock = true }
+        else if (VpnGuard.holding.value) { reason = if (Net.vpnRaw && VpnCheck.leaky) VPN_LEAKY else if (VpnGuard.waiting) VPN_WAIT else VPN_HOLD; netBlock = true }
         else if (Net.connected && Prefs.wifiOnly && Net.metered) { reason = "Waiting for Wi-Fi"; netBlock = true }
         else if (Net.connected && Net.metered && DataCap.reached()) { reason = "Mobile data limit reached for this month"; netBlock = true }
         else {
@@ -708,18 +718,22 @@ object Engine {
     const val VPN_HOLD = "Paused: your VPN disconnected. Everything carries on when it's back."
     /** 1.7: waiting at start for the VPN you normally use. */
     const val VPN_WAIT = "Waiting for your VPN. You normally use one, so nothing connects until it's on."
+    /** 1.7.1: a VPN app that doesn't hide your address is connected. */
+    const val VPN_LEAKY = "Paused: your VPN app isn't hiding your IP address. Connect a real VPN, or carry on without one."
+    /** 1.7.1: a few seconds while a VPN that just connected is checked. */
+    const val VPN_CHECK = "Checking that your VPN hides your address…"
 
     /** Swarm Pro: called the moment the VPN goes. Pauses everything straight away; the next check takes it from there. */
     fun onVpnLost() {
         if (!isStarted) return
         try {
             VpnGuard.update(app)
-            if (VpnGuard.holding.value && sm.isRunning) { blocked.value = if (VpnGuard.waiting) VPN_WAIT else VPN_HOLD; sm.pause(); if (sm.isDhtRunning) sm.stopDht() }
+            if (VpnGuard.holding.value && sm.isRunning) { blocked.value = if (Net.vpnRaw && VpnCheck.leaky) VPN_LEAKY else if (VpnGuard.waiting) VPN_WAIT else VPN_HOLD; sm.pause(); if (sm.isDhtRunning) sm.stopDht() }
         } catch (t: Throwable) { Log.w(TAG, "vpn lost", t) }
     }
 
     /** True when the network rules allow any torrent traffic at all (used by the DHT crawler). */
-    fun networkAllowed(): Boolean = Net.connected && !(Prefs.wifiOnly && Net.metered) && !(Prefs.vpnMode == 2 && !Net.vpn) && !(Prefs.vpnBind && Net.vpnIface == null) && !VpnGuard.holding.value && !(Net.metered && DataCap.reached())
+    fun networkAllowed(): Boolean = Net.connected && !(Prefs.wifiOnly && Net.metered) && !(Prefs.vpnMode == 2 && !Net.vpn) && !(Prefs.vpnBind && Net.vpnIface == null) && !VpnGuard.holding.value && !VpnCheck.holdingForCheck() && !(Net.metered && DataCap.reached())
 
     private fun tick(n: Int) {
         if (!sm.isRunning) return

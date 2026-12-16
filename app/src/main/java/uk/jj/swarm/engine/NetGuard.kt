@@ -56,13 +56,15 @@ object WebGate {
         when {
             Prefs.vpnMode == 2 && !Net.vpn -> "Strict mode is on and no VPN is connected"
             Prefs.vpnBind && Net.vpnIface == null -> "Lock traffic to the VPN is on and no VPN is connected"
+            VpnCheck.holdingForCheck() -> "Swarm Pro is checking that your VPN hides your address"
+            VpnGuard.holding.value && VpnCheck.leaky && Net.vpnRaw -> "your VPN app isn't hiding your IP address"
             VpnGuard.holding.value -> if (VpnGuard.waiting) "Swarm Pro is waiting for the VPN you normally use" else "your VPN disconnected"
             else -> null
         }
     } catch (e: Throwable) { null }
 
     /** "Searching is paused: …" and the like, for messages. */
-    fun message(what: String): String? = reason()?.let { "$what paused: ${it.replaceFirstChar { c -> c.lowercase() }}. Connect your VPN and try again." }
+    fun message(what: String): String? = reason()?.let { "$what paused: ${it.replaceFirstChar { c -> c.lowercase() }}. " + if (VpnCheck.checking) "Try again in a few seconds." else "Connect your VPN and try again." }
 
     /** True when the built-in browser and hidden page loader can't follow the proxy (a proxy with a password). */
     val webViewCantProxy: Boolean get() = Prefs.proxyOn && Prefs.proxyHost.isNotBlank() && Prefs.proxyUser.isNotBlank()
@@ -136,6 +138,13 @@ object VpnCheck {
     val trusted: Boolean get() = state == 1 || state == 3
     /** Shown as a notice on the Torrents tab while true. */
     val notice = MutableStateFlow(false)
+    /** True while a VPN that just connected is being checked (a few seconds). */
+    @Volatile var checking = false; internal set
+    /**
+     * 1.7.1: while a new VPN is being checked, nothing connects for anyone who relies on the VPN (Strict mode, Lock
+     * traffic to the VPN, or a VPN user), so a VPN app that turns out not to hide you never carries any traffic.
+     */
+    fun holdingForCheck(): Boolean = checking && (Prefs.vpnMode == 2 || Prefs.vpnBind || Prefs.vpnUser)
     @Volatile private var lastKey: String? = null
     @Volatile private var ctx: Context? = null
     private const val ID = 7702
@@ -152,9 +161,10 @@ object VpnCheck {
         if (!vpnRaw) { state = 0; notice.value = false; cancel() }
         if (n == null || !connected) return
         if (Prefs.vpnMode == 0 && !Prefs.vpnBind) return
-        if (vpnRaw) state = 0
+        if (vpnRaw) { state = 0; checking = true }
         thread(name = "swarm-vpn-check", isDaemon = true) {
             try { if (vpnRaw) checkVpn(cm, n) else baseline(cm, n) } catch (e: Throwable) { if (vpnRaw) state = 3 }
+            finally { if (vpnRaw) { checking = false; Net.refresh() } }
         }
     }
 
@@ -190,6 +200,8 @@ object VpnCheck {
         } catch (e: Exception) { null }
         val k = under?.let { kind(cm, it) }
         val before = k?.let { Prefs.getS("ipSeen_$it", "") }?.split('|')?.takeIf { it.size == 3 && (it[2].toLongOrNull() ?: 0) > System.currentTimeMillis() - 30L * 86400000 }
+        // Nothing to compare with: no look-up is needed, and the VPN gets the benefit of the doubt straight away.
+        if (before == null) { state = 3; return }
         val now = lookUp(vpnNet)
         state = when {
             now == null || before == null -> 3
@@ -198,10 +210,9 @@ object VpnCheck {
         }
         if (state == 2) {
             notice.value = true
-            Net.refresh()   // the VPN now counts as no VPN everywhere
             ctx?.let { Notify.alert(it, ID, "Your VPN app isn't hiding your IP address",
                 "It may be an ad blocker, firewall or traffic monitor rather than a VPN. Other people in a swarm would still see your own address, so Swarm Pro is treating it as no VPN.", Notify.CH_VPN) }
-        } else Net.refresh()
+        }
     }
 
     private fun cancel() { try { ctx?.getSystemService(android.app.NotificationManager::class.java)?.cancel(ID) } catch (e: Exception) { } }

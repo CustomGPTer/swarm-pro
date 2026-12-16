@@ -42,7 +42,7 @@ class Release17Test {
         Prefs.setI("vpnMode", 1); Prefs.setB("vpnPauseOnDrop", true); Prefs.setB("vpnBind", false); Prefs.setB("proxyOn", false)
         Prefs.setB("vpnUser", false); Prefs.setBQuiet("vpnHold", false); Prefs.setBQuiet("vpnHoldWait", false)
         Net.connected = true; Net.vpn = false; Net.vpnRaw = false; Net.vpnIface = null
-        VpnCheck.state = 0
+        VpnCheck.state = 0; VpnCheck.checking = false
         VpnGuard.restartForTest(); VpnGuard.carryOn(); VpnGuard.restartForTest()
         WebGate.init(ctx)
     }
@@ -174,5 +174,33 @@ class Release17Test {
         db.readableDatabase.rawQuery("SELECT src,en FROM tr_cache", null).use { c -> while (c.moveToNext()) raw += c.getString(0) + "|" + c.getString(1) }
         assertEquals(2, raw.size)
         raw.forEach { r -> assertTrue(r.startsWith("h:")); assertFalse(r.contains("War") || r.contains("Война") || r.contains("Spirited") || r.contains("Old")) }
+    }
+
+    @Test fun aVpnBeingCheckedCarriesNothingForPeopleWhoRelyOnTheVpn() {
+        VpnCheck.checking = true; Net.vpnRaw = true; Net.vpn = true
+        assertFalse(VpnCheck.holdingForCheck())          // a polite-notice user who has never used a VPN isn't held
+        Prefs.setI("vpnMode", 2)
+        assertTrue(VpnCheck.holdingForCheck()); assertTrue(VpnGuard.blocking())
+        assertTrue(WebGate.reason()!!.contains("checking that your VPN hides your address"))
+        Prefs.setI("vpnMode", 1); Prefs.setB("vpnUser", true)
+        assertTrue(VpnCheck.holdingForCheck())
+        VpnCheck.checking = false
+        assertFalse(VpnCheck.holdingForCheck())
+    }
+
+    @Test fun anAdBlockerVpnDoesntLookLikeAVpnThatDropped() {
+        // Never used a VPN; an ad blocker's VPN connects, is checked, and turns out not to hide the address.
+        Net.vpnRaw = true; Net.vpn = true; VpnCheck.checking = true
+        VpnGuard.update(ctx)                                     // still being checked: not counted
+        VpnCheck.checking = false; VpnCheck.state = 2; Net.vpn = false
+        VpnGuard.update(ctx)
+        assertFalse(VpnGuard.holding.value); assertFalse(Prefs.vpnUser)
+        assertNull(WebGate.reason())                             // polite notice: nothing held, the notice says why
+    }
+
+    @Test fun trackerLookUpsAreSkippedWithAProxyBecauseTheyCantGoThroughIt() {
+        Prefs.setB("proxyOn", true); Prefs.setS("proxyHost", "proxy.example.net"); Prefs.setS("proxyPort", "1080")
+        assertTrue(uk.jj.swarm.engine.Scrape.scrape(listOf("a".repeat(40)), listOf("udp://tracker.example.org:1337/announce")).isEmpty())
+        Prefs.setB("proxyOn", false)
     }
 }

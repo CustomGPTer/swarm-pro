@@ -491,7 +491,11 @@ fun BrowserScreen(nav: NavHostController) {
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
         // 1.7: the browser follows the VPN guard, and the SOCKS5 proxy when one is set.
         var gate by remember { mutableStateOf<String?>("") }
-        LaunchedEffect(Unit) { gate = withContext(Dispatchers.IO) { uk.jj.swarm.engine.WebProxy.blockedReason() ?: run { uk.jj.swarm.engine.WebProxy.applyAndWait(); null } } }
+        LaunchedEffect(Unit) {
+            gate = withContext(Dispatchers.IO) { uk.jj.swarm.engine.WebProxy.blockedReason() ?: run { uk.jj.swarm.engine.WebProxy.applyAndWait(); null } }
+            // 1.7.1: checked again every second, so a VPN that drops while a page is open closes the browser at once.
+            while (gate == null) { kotlinx.coroutines.delay(1000); withContext(Dispatchers.IO) { uk.jj.swarm.engine.WebProxy.blockedReason() }?.let { gate = it } }
+        }
         if (gate == "") { Box(Modifier.weight(1f)) {}; return@BackPage }
         if (gate != null) { Box(Modifier.weight(1f)) { EmptyState("The browser is off for now", gate!!) }; return@BackPage }
         AndroidView(modifier = Modifier.weight(1f).fillMaxWidth(), factory = { c ->

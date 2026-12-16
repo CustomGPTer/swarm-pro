@@ -100,9 +100,9 @@ fun TorrentsScreen(nav: NavHostController, openMenu: () -> Unit) {
     ) {
         SubTabs(listOf("All", "Downloading", "Complete"), sub) { sub = it }
         // 1.7: a VPN-type app that doesn't hide your address (an ad blocker, firewall or traffic monitor).
-        if (leakyVpn) Banner2("Your VPN app isn't hiding your IP address. It may be an ad blocker, firewall or traffic monitor rather than a VPN, so Swarm Pro is treating it as no VPN. Other people in a swarm would still see your own address.",
+        if (leakyVpn && blocked != Engine.VPN_LEAKY) Banner2("Your VPN app isn't hiding your IP address. It may be an ad blocker, firewall or traffic monitor rather than a VPN, so Swarm Pro is treating it as no VPN. Other people in a swarm would still see your own address.",
             MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer, "Got it", { uk.jj.swarm.engine.VpnCheck.notice.value = false })
-        if (blocked == Engine.VPN_HOLD) Banner2(blocked!!, MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer, "Carry on without VPN",
+        if (blocked == Engine.VPN_HOLD || blocked == Engine.VPN_LEAKY) Banner2(blocked!!, MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer, "Carry on without VPN",
             { uk.jj.swarm.engine.VpnGuard.carryOn(); Ui.say("Carrying on without a VPN until your VPN is next connected") })
         else if (blocked == Engine.VPN_WAIT) Banner2(blocked!!, MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer, "Carry on without VPN",
             { uk.jj.swarm.engine.VpnGuard.carryOn(); Ui.say("Carrying on without a VPN this time. Swarm Pro will wait for it again next time it starts.") },

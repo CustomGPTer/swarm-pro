@@ -73,6 +73,9 @@ object Scrape {
     fun scrape(hashes: List<String>, trackers: List<String>, timeoutMs: Int = 4000): Map<String, SL> {
         // Swarm Pro: tracker look-ups show your address to the tracker, so they follow the VPN rules like torrent traffic.
         try { if (VpnGuard.blocking()) return emptyMap() } catch (t: Throwable) { }
+        // 1.7.1: these look-ups are UDP, which can't go through the SOCKS5 proxy, so with a proxy set they're skipped
+        // rather than sent from your own address. Seeder counts then come from the search sites only.
+        try { if (uk.jj.swarm.Prefs.proxyOn && uk.jj.swarm.Prefs.proxyHost.isNotBlank()) return emptyMap() } catch (t: Throwable) { }
         val valid = hashes.filter { it.length == 40 }.distinct()
         val udp = trackers.filter { it.startsWith("udp://") }.take(6)
         if (valid.isEmpty() || udp.isEmpty()) return emptyMap()
