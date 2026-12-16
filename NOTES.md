@@ -1,12 +1,15 @@
-Swarm Pro 1.6: Pick many vault files at once.
+Swarm Pro 1.7: Privacy and security fixes.
 
-- Press and hold a file in the vault to start picking, then tap more, or tap Select all
-- Select all picks the files showing, so pick a folder or a type (Video, Music, Pictures) first to select just those
-- Delete wipes the picked files and removes them from the phone for good, and takes their torrents off your Torrents list so nothing downloads them again. A torrent still downloading other files keeps going
-- Move out puts them all in your gallery at once
-- Vault folders: sort sealed files into folders, or a new one you name. Folders only tidy the vault, the files stay sealed
-- Share sends sealed files to another app. The copies made for sharing are deleted again within 30 minutes
-- Each action asks once first, saying how many files and how much space
-- The first time a download is sealed, a notice says it has gone into the encrypted vault and where to find it
+- Searching, saved searches, RSS feeds and the built-in browser now follow the VPN guard, like downloads: in Strict mode, with Lock traffic to the VPN, after a VPN drop or while waiting for your VPN, nothing is sent and the screen says why
+- With a SOCKS5 proxy set, searches, feeds and the browser go through it too, and the proxy looks up the site names
+- Swarm Pro remembers that you use a VPN. If it starts without one (after the phone restarts, say), nothing connects until the VPN is on. Carry on without VPN, or tap I don't use a VPN any more
+- A VPN app that doesn't hide your address (an ad blocker, firewall or traffic monitor) no longer counts as a VPN, and you're told why
+- Local discovery and opening a port on your router (UPnP, NAT-PMP) are off. They showed which torrents were running to everyone on the same Wi-Fi. An optional setting turns them on for home Wi-Fi with no VPN
+- Looking at a search result's file list joins its swarm for a few seconds, so without a VPN Swarm Pro asks first
+- Files opened for sharing from the vault are now kept in Swarm Pro's own storage, where other apps and a computer can't see them
+- Sources and feeds that start with http:// are flagged as not encrypted, with the https:// address offered when the site has it
+- The watch folder no longer leaves a copy of each added .torrent behind, and old ones are tidied away
+- Translated titles are stored encrypted
+- Saving a backup file says first that it isn't encrypted
 
 Installs over the earlier version and keeps everything.
