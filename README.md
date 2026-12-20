@@ -14,7 +14,7 @@ Swarm Pro is free and open source under the [GNU GPL version 3](LICENSE), with t
 
 - **Source code:** the [`SwarmPro/`](SwarmPro/) folder.
 - **How it is secured:** [SECURITY.md](SECURITY.md) explains what it protects against and how.
-- **Every release is checked:** the [Verify release](../../actions/workflows/verify.yml) workflow builds Swarm Pro from this code and confirms the published APK matches it file for file (apart from its signature).
+- **Every release is checked:** the [Verify release](../../actions/workflows/verify.yml) workflow builds Swarm Pro from this code and confirms the published APK matches it file for file, apart from its signature and Android's start-up speed hints (`assets/dexopt/`), which the build tools write slightly differently on each machine. Neither holds app code.
 - **Forks are welcome,** but they must keep the credit "Based on Swarm Pro by Jonathan Jackson – torusapps.com" in their About screen, use their own name and icon, and stay under GPL-3.0.
 - **Questions and ideas:** [Torus Apps community](https://github.com/CustomGPTer/torus-community/discussions).
 

@@ -23,7 +23,7 @@ Swarm Pro needs internet access to download and seed torrents. It has no adverts
 
 ## Check the APK matches this code
 
-Every release is checked automatically: the **Verify release** workflow builds Swarm Pro from this source and compares every file inside the published APK with its own build. The only files allowed to differ are the signature files, which only the original signing key can make. You can run the same check yourself with `.github/verify_apk.py`.
+Every release is checked automatically: the **Verify release** workflow builds Swarm Pro from this source and compares every file inside the published APK with its own build. The only files allowed to differ are the signature files, which only the original signing key can make, and Android's start-up speed hints (`assets/dexopt/`), which the build tools write slightly differently on each machine. Neither holds app code. You can run the same check yourself with `.github/verify_apk.py`.
 
 ## Reporting a problem
 
