@@ -18,6 +18,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.release.tag_name || inputs.tag }}
+      - name: Get the current check script
+        run: git fetch -q --depth=1 origin main && git show origin/main:.github/verify_apk.py > /tmp/verify_apk.py
       - name: Install the build tools
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq openjdk-21-jdk-headless
@@ -37,4 +39,4 @@ jobs:
       - name: Compare
         run: |
           sha256sum published/*.apk
-          python3 .github/verify_apk.py published/*.apk SwarmPro/app/build/outputs/apk/release/app-release-unsigned.apk
+          python3 /tmp/verify_apk.py published/*.apk SwarmPro/app/build/outputs/apk/release/app-release-unsigned.apk
