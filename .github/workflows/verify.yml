@@ -1,0 +1,40 @@
+# Builds Swarm Pro from this source and checks that the published APK
+# matches it file for file. Runs on each release, or from the Actions tab.
+name: Verify release
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to check, such as v1.0.0
+        required: true
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+      - name: Install the build tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq openjdk-21-jdk-headless
+          echo "JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64" >> "$GITHUB_ENV"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0" > /dev/null
+      - name: Build from source (unsigned)
+        working-directory: SwarmPro
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+      - name: Download the published APK
+        run: gh release download "${{ github.event.release.tag_name || inputs.tag }}" --pattern '*.apk' --dir published
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Compare
+        run: |
+          sha256sum published/*.apk
+          python3 .github/verify_apk.py published/*.apk SwarmPro/app/build/outputs/apk/release/app-release-unsigned.apk

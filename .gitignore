@@ -1,0 +1,14 @@
+build/
+build-sdk/
+.gradle/
+local.properties
+toolchain/
+signing/
+*.apk
+*.idsig
+*.jks
+*.p12
+*.keystore
+keystore.properties
+signing.properties
+__pycache__/
