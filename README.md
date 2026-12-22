@@ -32,7 +32,7 @@ Without a `keystore.properties` file the build is unsigned. Gradle packages the 
 
 ## About Swarm Pro
 
-Swarm Pro 1.9.0 is an Android BitTorrent client with VPN controls, encrypted private downloads, a vault, built-in media players and casting.
+Swarm Pro 1.9.1 is an Android BitTorrent client with VPN controls, encrypted private downloads, a vault, built-in media players and casting.
 
 ### What stays on your phone
 

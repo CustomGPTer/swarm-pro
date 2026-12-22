@@ -1,6 +1,6 @@
 # Swarm Pro security and privacy
 
-Swarm Pro 1.9.0 protects new private downloads on the phone. BitTorrent still allows other peers to receive pieces while a download is in progress or seeding. A VPN can change the address peers see, but peers still receive the data you send.
+Swarm Pro 1.9.1 protects new private downloads on the phone. BitTorrent still allows other peers to receive pieces while a download is in progress or seeding. A VPN can change the address peers see, but peers still receive the data you send.
 
 ## Private storage and App lock
 
@@ -43,7 +43,7 @@ Automatic mode warns when no VPN is detected. After Swarm Pro detects a VPN, it 
 
 Swarm Pro checks Android’s active network locally. A firewall may occupy the VPN slot and a VPN may exclude particular apps or destinations. Check your provider’s split-tunnel settings. Android’s always-on VPN with blocking outside the VPN can add protection. An optional public IP check contacts ipinfo.io after confirmation. It shows the address used for that web request and cannot verify peer, DNS or UDP routes.
 
-Peers and trackers can observe a connecting address and torrent identifiers. Opening an eligible public search result may contact trackers for live counts. The optional DHT crawler is off by default on new installations. This setting is separate from peer discovery for active torrents. Custom search sources and feeds require HTTPS. The app can contact update and language-pack servers, websites you open and services you configure. Trusted Wi-Fi discovery and router port mapping expire on connection change.
+Peers and trackers can observe a connecting address and torrent identifiers. Opening an eligible public search result may contact trackers for live counts. The optional DHT crawler is off by default on new installations. This setting is separate from peer discovery for active torrents. Custom search sources and feeds require HTTPS. From 1.9.1 the app also declares to Android that it does not use unencrypted (`http://`) web traffic, so Android refuses it for the app’s own web requests and browser. That setting does not cover the torrent engine’s peer and tracker connections or the local casting stream. The app can contact update and language-pack servers, websites you open and services you configure. Trusted Wi-Fi discovery and router port mapping expire on connection change.
 
 Closing the interface leaves eligible transfers running in a foreground service. The explicit stop action suppresses automatic restarts until the next manual launch. Boot recovery respects user pauses and current restrictions. Android or the phone manufacturer can stop the service or require the app to be reopened.
 
