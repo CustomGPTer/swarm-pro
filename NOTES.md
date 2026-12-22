@@ -1,8 +1,9 @@
-Swarm Pro 1.7.2
+Swarm Pro 1.8.0
 
-New
-- Swarm Pro is now open source under the GNU GPL version 3. Anyone can read the code, check what it does and build it themselves: github.com/CustomGPTer/swarm-pro
-- More > TorusApps.com has an "Open source (GPL-3.0)" row that opens the source code and licence.
-- Each release is now checked automatically against the published source, file for file.
+- Automatic VPN protection binds supported connections, pauses on loss and remembers the requirement across restarts. Strict mode requires a VPN from the start. Android network detection stays local, with an optional manual public IP check.
+- Keep downloading after closing Swarm Pro, or choose Exit and stop everything. Eligible unfinished downloads can resume after a restart where Android permits.
+- Public tracker counts are limited to eligible results you open. The optional DHT crawler starts off for new installations. Custom search sources and feeds require HTTPS.
+- Private sharing expires on lock, sensitive actions ask for fresh authentication, and private music uses in-app controls. Cast requires a compatible local connection.
+- Manual backups use a separate password. Vault files, downloads and device-specific security settings are excluded.
 
-Nothing else has changed. Install over your current Swarm Pro to keep everything.
+Install over the previous release to keep your data. Check your provider’s VPN settings and exclusions. Android’s VPN indicator alone cannot confirm which IP address every peer sees.

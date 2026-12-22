@@ -1,26 +1,23 @@
-# Temporary packaging step on dist. The release workflow on main is unchanged.
-name: Assemble signed Swarm Pro 1.8.0
+# Publishes a release whenever a new app file is pushed to the dist branch.
+# VERSION holds the version number, NOTES.md the release notes, SwarmPro.apk the app.
+name: Release
 on:
   push:
     branches: [dist]
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
-  package:
+  release:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
-      - name: Verify exact signed file and stage the APK
-        shell: bash
+        with:
+          ref: dist
+      - name: Publish the release
         run: |
-          set -euo pipefail
-          test "$(tr -d ' \n\r' < VERSION)" = '1.7.2'
-          test "$(git rev-parse HEAD:SwarmPro.apk)" = 'a8483ee46bb4a1dfa52720c13894d45fcaab7e1d'
-          cat .swarm-180/part-* > SwarmPro.apk
-          echo 'f713ad11a48db182fef067a0898a41fc3e856371d8d0a571ac169e333149f0ec  SwarmPro.apk' | sha256sum --check
-          test "$(git hash-object SwarmPro.apk)" = '9e66524198836987fc85b01f1d0ac4e4ac0c398d'
-          git rm -r -- .swarm-180
-          git add -- SwarmPro.apk
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Stage verified Swarm Pro 1.8.0 APK'
-          git push origin HEAD:refs/heads/dist
+          v="$(tr -d ' \n\r' < VERSION)"
+          if gh release view "v$v" >/dev/null 2>&1; then echo "v$v is already released"; exit 0; fi
+          gh release create "v$v" SwarmPro.apk --target main --title "Swarm Pro $v" --notes-file NOTES.md
+        env:
+          GH_TOKEN: ${{ github.token }}
