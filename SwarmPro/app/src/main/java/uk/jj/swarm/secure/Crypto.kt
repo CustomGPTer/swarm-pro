@@ -38,6 +38,19 @@ interface DeviceSeal {
 class ChipSeal(private val alias: String, private val unlockedAlias: String? = null) : DeviceSeal {
     private fun store() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     @Volatile private var unlockedUsable: Boolean? = null
+    /** A usable Keystore entry alone does not prove that it resides in secure hardware. */
+    @Suppress("DEPRECATION")
+    fun hardwareBacked(useUnlocked: Boolean = false): Boolean = try {
+        val name = if (useUnlocked) checkNotNull(unlockedAlias) else alias
+        val k = store().getKey(name, null) as SecretKey
+        val info = javax.crypto.SecretKeyFactory.getInstance(k.algorithm, "AndroidKeyStore")
+            .getKeySpec(k, android.security.keystore.KeyInfo::class.java) as android.security.keystore.KeyInfo
+        if (Build.VERSION.SDK_INT >= 31) {
+            info.securityLevel == KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT ||
+                info.securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX
+        } else info.isInsideSecureHardware
+    } catch (_: Exception) { false }
+
     private fun generate(name: String, unlockedOnly: Boolean): SecretKey {
         fun spec(strongBox: Boolean) = KeyGenParameterSpec.Builder(name, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setKeySize(256)
@@ -146,39 +159,50 @@ object Crypto {
 object DataKey {
     private val MAGIC = "SWPDK001".toByteArray(Charsets.US_ASCII)
     private val PLAIN = "SWPDK000".toByteArray(Charsets.US_ASCII)
+    private var owner: Context? = null
     @Volatile private var key: ByteArray? = null
-    /** False only if the phone's security chip could not be used, so the key is kept unsealed (still encrypted data). */
-    @Volatile var chipBacked = true; private set
+    @Volatile var chipBacked = false; private set
 
     @Synchronized fun get(ctx: Context): ByteArray {
-        key?.let { return it }
-        val f = File(ctx.filesDir, "secure/data.key")
-        val seal = Crypto.seal(ctx, "swarmpro-data-v1")
-        if (f.isFile) {
-            val b = f.readBytes()
-            val k = try {
-                when {
-                    b.size > 8 && b.copyOfRange(0, 8).contentEquals(MAGIC) -> seal.open(b.copyOfRange(8, b.size)).also { chipBacked = true }
-                    b.size == 40 && b.copyOfRange(0, 8).contentEquals(PLAIN) -> b.copyOfRange(8, 40).also { k ->
-                        // 1.4: a key that could not be chip-sealed before is tried again each time Swarm Pro starts.
-                        chipBacked = try { check(!Crypto.testChipBroken); Crypto.atomicWrite(f, MAGIC + seal.seal(k)); true } catch (e: Exception) { false }
-                    }
-                    else -> null
-                }
-            } catch (e: Exception) { android.util.Log.w("SwarmPro", "data key", e); null }
-            if (k != null) { key = k; return k }
-            // The chip can no longer open it. Keep it aside (in case the chip comes back) and carry on with a new key,
-            // rather than stop Swarm Pro opening; records sealed with the old key are then kept aside as unreadable.
-            f.renameTo(File(f.parentFile, "data.key.lost-" + System.currentTimeMillis()))
+        val app = ctx.applicationContext
+        if (owner === app) key?.let { return it }
+        // Re-open the key for a new application. Never encrypt a different store with the
+        // cached key, or discard a key still in use by a previous store's background writer.
+        val f = File(app.filesDir, "secure/data.key")
+        val seal = Crypto.seal(app, "swarmpro-data-v1")
+        val prior = if (f.exists()) f.readBytes() else null
+        val k = when {
+            prior == null -> {
+                val dir = f.parentFile!!
+                check(!File(dir, "swarm.settings").exists() && !File(dir, "private.dat").exists() &&
+                    !File(dir, "swarm.initialised").exists()) { "Data key missing" }
+                Crypto.random(32)
+            }
+            prior.size > 8 && prior.copyOfRange(0, 8).contentEquals(MAGIC) -> seal.open(prior.copyOfRange(8, prior.size))
+            // Migrate a legacy unsealed key only once a verified replacement is available.
+            prior.size == 40 && prior.copyOfRange(0, 8).contentEquals(PLAIN) -> prior.copyOfRange(8, 40)
+            else -> error("Data key unreadable")
         }
-        val k = Crypto.random(32)
-        val stored = try { check(!Crypto.testChipBroken); MAGIC + seal.seal(k) } catch (e: Exception) { chipBacked = false; PLAIN + k }
-        Crypto.atomicWrite(f, stored)
-        key = k; return k
+        try {
+            check(k.size == 32)
+            if (prior == null || prior.copyOfRange(0, 8).contentEquals(PLAIN)) {
+                val sealed = seal.seal(k)
+                val checkKey = seal.open(sealed)
+                try { check(checkKey.contentEquals(k)) } finally { checkKey.fill(0) }
+                Crypto.atomicWrite(f, MAGIC + sealed)
+            }
+            chipBacked = (seal as? ChipSeal)?.hardwareBacked() ?: Crypto.testRun
+            owner = app
+            key = k
+            return k
+        } catch (e: Exception) {
+            k.fill(0)
+            throw e
+        } finally { prior?.fill(0) }
     }
 
     /** Forgets the key in memory (tests). */
-    @Synchronized fun reset() { key = null }
+    @Synchronized fun reset() { key?.fill(0); key = null; owner = null; chipBacked = false }
 }
 
 /**

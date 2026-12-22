@@ -37,12 +37,12 @@ Everything in Swarm, plus a pause on every download and seed if your VPN drops, 
 
 ### Only in Swarm Pro
 
-- **Pause if the VPN drops:** Every download, seed and search stops the moment your VPN disconnects, with a notification, and carries on when it's back. Once you've used a VPN, Swarm Pro also waits for it when it starts without one.
-- **Searching follows your VPN rules:** Searches, saved searches, feeds and the built-in browser wait for the VPN too, and go through your SOCKS5 proxy when one is set.
-- **Spots a VPN that doesn't hide you:** Ad blockers and firewall apps that use Android's VPN slot don't count as a VPN.
-- **Lock traffic to the VPN:** Optional. Torrent traffic only goes through your VPN's own connection, so nothing can slip out on your normal one.
-- **Check what others see:** One tap shows the internet address other people see, so you know your VPN is working.
-- **App lock:** Optional. A PIN, a password or your fingerprint to open Swarm Pro, as strong as Torus File Manager's vault: neither is ever stored, it's checked with Argon2id and tied to your phone's security chip. Wrong tries wait longer each time, with an optional erase after 10. A strength meter shows how long a new PIN or password would hold, and an optional fingerprint step asks for your fingerprint or screen lock before each try.
+- **Automatic VPN protection** warns when no VPN is in use. After a VPN has been detected, supported connections bind to it and pause on loss, including after restart. You can explicitly confirm a direct connection in Automatic mode. Strict mode requires a VPN.
+- **Local detection** relies on the Android network available to Swarm Pro. Check your VPN provider and split-tunnel settings. An Android VPN indicator cannot prove anonymity. An optional public IP lookup contacts ipinfo.io only after confirmation.
+- **Background transfers** can continue after you close the interface. Exit offers a separate stop action. Eligible unfinished downloads can resume after a device restart where Android permits.
+- **Search privacy** keeps the optional DHT crawler off on new installations. Live public tracker counts are requested only for eligible public results you open. HTTPS is required for custom search sites and feeds.
+- **Manual encrypted backups** use a separate password. They include app records and may contain source API keys. They exclude downloaded files, vault contents, lock credentials, proxy settings and VPN policy.
+- **App lock:** Optional. A PIN, a password or your fingerprint to open Swarm Pro, with Argon2id for the main secret and hardware protection where available. Wrong tries wait longer each time, with an optional erase after 10. A strength meter shows how long a new PIN or password would hold, and an optional fingerprint step asks for your fingerprint or screen lock before each try.
 - **Vault:** With the app lock on, each finished private download is sealed into the vault by itself, even while Swarm Pro is locked, encrypted with a key only your PIN, password or fingerprint opens. A sealed file can't seed, so you can let it seed first, or switch this off, in Settings. Sealed videos, music and pictures play inside Swarm Pro. Press and hold in the vault to pick many files at once, then delete them for good, move them out to your gallery, sort them into vault folders or share them.
 - **Private picture viewer:** Pictures open inside Swarm Pro only: pinch or double-tap to zoom, swipe to the next one. Previews are kept in memory only and wiped the moment Swarm Pro locks, and with the app lock on, screenshots are blocked. A Pictures screen in the menu shows every picture you downloaded.
 - **SOCKS5 proxy:** Optional. For VPN services that give you a proxy address rather than an app.
@@ -51,8 +51,8 @@ Everything in Swarm, plus a pause on every download and seed if your VPN drops, 
 - **Second speed limits:** Optional. Slow in the day, full speed overnight, or switch with one tap on the Torrents tab.
 - **Storage guard, duplicates and a watch folder:** Pauses before the phone fills up, says when you've downloaded something before, and adds .torrent files saved in a folder by themselves.
 - **Drag to reorder the queue:** Put the one you want first at the top of the Downloading tab.
-- **Plays every video type:** Two players built in. Common types open in the main one; WMV, RMVB, VOB, MPEG, M2TS, DivX, OGM, MXF and unusual picture or sound formats switch by themselves to the all-formats player. Both run inside Swarm Pro, so private and vault videos never leave the app.
-- **Cast to TV:** Send a downloaded video to a Chromecast or Cast-enabled TV on your Wi-Fi.
+- **Plays every video type:** Two players built in. Common types open in the main one; WMV, RMVB, VOB, MPEG, M2TS, DivX, OGM, MXF and unusual picture or sound formats switch by themselves to the all-formats player. Both run inside Swarm Pro, with a separate confirmation for sharing private content.
+- **Cast to TV:** Cast to a verified local receiver on compatible Wi-Fi. Casting is blocked under a VPN or proxy. Locking closes access to the stream.
 - **Album covers and stats:** Covers in the Music tab, and your totals, ratio and a 12-month chart.
 
 ### Finding

@@ -70,9 +70,7 @@ class PrivateStore(private val ctx: Context, val file: File = File(ctx.filesDir,
     private fun load() {
         if (!file.isFile) { fresh = true; return }
         val o = try { JSONObject(String(Crypto.gcmDecrypt(file.readBytes(), DataKey.get(ctx), "swarmpro-private-v1"), Charsets.UTF_8)) } catch (e: Exception) {
-            // Can't be read (damaged, or the key is gone): keep it aside rather than stop Swarm Pro opening, and start empty.
-            android.util.Log.w("SwarmPro", "private store unreadable", e)
-            file.renameTo(File(file.parentFile, file.name + ".unreadable-" + System.currentTimeMillis()))
+            SecurePrefs.requireRecovery()
             return
         }
         nextId = o.optLong("nextId", 1)
@@ -104,8 +102,8 @@ class PrivateStore(private val ctx: Context, val file: File = File(ctx.filesDir,
             synchronized(ioLock) {
                 if (!sectionLoaded && lockedFile.isFile) {
                     val o = try { JSONObject(String(Crypto.gcmDecrypt(lockedFile.readBytes(), key, "swarmpro-private-locked-v1"), Charsets.UTF_8)) } catch (e: Exception) {
-                        android.util.Log.w("SwarmPro", "locked section unreadable", e)
-                        lockedFile.renameTo(File(lockedFile.parentFile, lockedFile.name + ".unreadable-" + System.currentTimeMillis())); null
+                        SecurePrefs.requireRecovery()
+                        return
                     }
                     synchronized(lock) {
                         // What was noted while locked is newer, so it is laid over what was saved.
@@ -166,6 +164,7 @@ class PrivateStore(private val ctx: Context, val file: File = File(ctx.filesDir,
     }
 
     private fun writeNow(): Boolean = synchronized(ioLock) {
+        if (SecurePrefs.recoveryRequired) return@synchronized false
         try {
             // The three PIN-protected lists go in their own file when the app lock is on, they are all in memory, and
             // the vault key is to hand. Otherwise what is in memory for them (everything with the lock off; only what
@@ -189,6 +188,17 @@ class PrivateStore(private val ctx: Context, val file: File = File(ctx.filesDir,
      * RSS items seen and the downloaded-before list. The torrent list, feeds and search sites stay.
      */
     fun eraseHistory() { synchronized(ioLock) { lockedFile.delete(); sectionLoaded = true }; change { history.clear(); positions.clear(); watches.clear(); rssSeen.clear(); downloaded.clear() } }
+
+    /** Called only after the engine is quiescent. Retain the public torrent list. */
+    fun eraseSensitive(): Boolean = synchronized(ioLock) {
+        if (lockedFile.exists() && !lockedFile.delete()) return@synchronized false
+        sectionLoaded = true
+        synchronized(lock) {
+            history.clear(); positions.clear(); watches.clear(); rssSeen.clear(); downloaded.clear()
+            sources.clear(); feeds.clear()
+        }
+        writeNow() && !lockedFile.exists()
+    }
 
     private inline fun JSONArray.forEachObj(f: (JSONObject) -> Unit) { for (i in 0 until length()) f(getJSONObject(i)) }
 }

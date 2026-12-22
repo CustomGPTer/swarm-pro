@@ -1,7 +1,6 @@
-# Swarm 1.5.1 — torrent app for Android
+# Swarm Pro 1.8.0 for Android
 
-Original app. No ads, no analytics, no accounts. Swarm talks to the BitTorrent network, to the search
-sources you switch on, and to GitHub (at most twice a day) to see whether a newer version is out.
+Swarm Pro connects to the BitTorrent network, enabled sources and selected services. It performs a local Android VPN check. A public IP lookup requires explicit confirmation. See [security and privacy](../SECURITY.md) for limits, encrypted backups and network behaviour.
 
 The torrent engine is [libtorrent](https://www.libtorrent.org) (BSD 3-Clause) through
 [libtorrent4j](https://github.com/aldenml/libtorrent4j) (MIT). Optional title translation uses Mozilla's
@@ -11,7 +10,7 @@ The torrent engine is [libtorrent](https://www.libtorrent.org) (BSD 3-Clause) th
 [jellyfin-androidx-media](https://github.com/jellyfin/jellyfin-androidx-media) (GPL-3.0), which is why
 Swarm as a whole is released under the GNU General Public License, version 3. See `LICENSE`.
 
-Website, download and release notes: https://torusapps.com/swarm/
+[Downloads and release notes](https://github.com/CustomGPTer/swarm-pro/releases)
 
 ## What it does
 
@@ -21,10 +20,10 @@ Website, download and release notes: https://torusapps.com/swarm/
 - **Torrent page**: progress, speed graph and piece map; Files (untick, download one first), Peers and
   Trackers tabs; per-torrent speed limits, re-check, queue up and down, Play now (downloads in order).
 - **Search tab**: keyword search across the enabled sources with seeders, leechers, size and age, live
-  tracker scrape, sorting and filters (type: Video, Audio, Images, Books, Software, Games, Archives,
+  tracker counts when opening eligible public results, sorting and filters (type: Video, Audio, Images, Books, Software, Games, Archives,
   Other; size range, age, seeders, video quality, words to leave out). Choose files before a download starts. Built-in sources are the Internet Archive and Linux
   Tracker. Add your own as a Torznab address (Jackett, Prowlarr) or the address of a site's results page.
-- **DHT tab**: a crawler (BEP 51 sampling plus what the node hears) fetches names and file lists into a
+- **DHT tab**: an optional crawler (off by default, BEP 51 sampling plus what the node hears) fetches names and file lists into a
   full-text index kept on the phone, with the same filters (each entry's type comes from its files). When
   it runs and how big the index may grow are settings.
 - **Translation** (optional): Russian, Chinese and Japanese titles shown in English, translated on the
@@ -50,7 +49,7 @@ Website, download and release notes: https://torusapps.com/swarm/
   Wrong PINs wait longer each time, even across restarts, with an optional erase after 10. Fingerprint unlock
   (strong biometrics only) releases the same key through a Keystore key that needs a match each time.
 - **History and settings** (torrent list, search and play history, watchlist, feeds, search sites, resume
-  files, settings) are stored encrypted with a key sealed by the security chip.
+  files, settings) are encrypted with a key protected by Android Keystore.
 
 The Argon2id code, wrong-PIN rules and vault layout are the same as Torus File Manager's vault.
 
@@ -69,7 +68,7 @@ Only download and share things you have the right to.
    ```
 
    then run `./gradlew assembleRelease` (output: `app/build/outputs/apk/release/app-release.apk`).
-3. Use the same keystore every time. Android only installs an update over the top if the signature matches.
+3. Keep the signing material private. Before signing an update check the previous APK using `apksigner verify -v --print-certs`. This release uses v2 only. Verify that the same schemes and certificate SHA-256 are present after signing.
 
 Raise `versionCode` and `versionName` in `app/build.gradle.kts` for each new build.
 

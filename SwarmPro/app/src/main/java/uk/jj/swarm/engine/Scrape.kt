@@ -5,7 +5,6 @@ package uk.jj.swarm.engine
 
 import java.net.DatagramPacket
 import java.net.DatagramSocket
-import java.net.InetAddress
 import java.net.URI
 import java.nio.ByteBuffer
 import java.util.concurrent.Callable
@@ -43,18 +42,37 @@ object Scrape {
         return out
     }
 
-    /** One tracker. [tracker] is udp://host:port/announce. */
-    fun scrapeOne(tracker: String, hashes: List<String>, timeoutMs: Int): Map<String, SL> {
+    private fun scrapeOne(tracker: String, hashes: List<String>, timeoutMs: Int, epoch: Long): Map<String, SL> {
         val u = URI(tracker)
-        if (u.scheme != "udp" || u.host == null || u.port <= 0) return emptyMap()
-        val out = HashMap<String, SL>()
+        if (u.scheme != "udp" || u.host == null || u.port !in 1..65535) return emptyMap()
+        val n = WebGate.network(epoch)
         DatagramSocket().use { sock ->
-            sock.soTimeout = timeoutMs
-            val addr = InetAddress.getByName(u.host)
+            WebGate.observe { sock.close() }.use {
+                fun checkRoute() {
+                    if (Thread.currentThread().isInterrupted || uk.jj.swarm.Prefs.proxyOn ||
+                        n != WebGate.network(epoch)) throw WebGate.Blocked("Tracker connection changed")
+                }
+                checkRoute()
+                n.bindSocket(sock)
+                sock.soTimeout = timeoutMs
+                val addr = n.getByName(u.host)
+                checkRoute()
+                sock.connect(addr, u.port)
+                return exchange(sock, hashes, ::checkRoute)
+            }
+        }
+    }
+
+    /** BEP 15 exchange on an already connected socket. Also used by the loopback protocol test. */
+    internal fun exchange(sock: DatagramSocket, hashes: List<String>, checkRoute: () -> Unit): Map<String, SL> {
+            val out = HashMap<String, SL>()
+            val addr = sock.inetAddress
+            val port = sock.port
             val buf = ByteArray(16 + 12 * BATCH + 64)
             var tid = Random.nextInt()
             val cr = connectRequest(tid)
-            sock.send(DatagramPacket(cr, cr.size, addr, u.port))
+            checkRoute()
+            sock.send(DatagramPacket(cr, cr.size, addr, port))
             val p = DatagramPacket(buf, buf.size)
             sock.receive(p)
             val rb = ByteBuffer.wrap(buf, 0, p.length)
@@ -63,29 +81,31 @@ object Scrape {
             for (chunk in hashes.chunked(BATCH)) {
                 tid = Random.nextInt()
                 val rq = scrapeRequest(connId, tid, chunk)
-                sock.send(DatagramPacket(rq, rq.size, addr, u.port))
+                checkRoute()
+                sock.send(DatagramPacket(rq, rq.size, addr, port))
                 val rp = DatagramPacket(buf, buf.size)
                 sock.receive(rp)
                 out.putAll(parseScrape(buf, rp.length, tid, chunk))
             }
-        }
-        return out
+            checkRoute()
+            return out.filterValues { it.seeders != 0 || it.leechers != 0 || it.completed != 0 }
     }
 
-    /** Asks several trackers at once and keeps the highest seeder count seen for each hash. */
+    /** UDP tracker queries are unavailable with SOCKS5. Never substitute a direct connection. */
     fun scrape(hashes: List<String>, trackers: List<String>, timeoutMs: Int = 4000): Map<String, SL> {
-        // Swarm Pro: tracker look-ups show your address to the tracker, so they follow the VPN rules like torrent traffic.
-        try { if (VpnGuard.blocking()) return emptyMap() } catch (t: Throwable) { }
-        // 1.7.1: these look-ups are UDP, which can't go through the SOCKS5 proxy, so with a proxy set they're skipped
-        // rather than sent from your own address. Seeder counts then come from the search sites only.
-        try { if (uk.jj.swarm.Prefs.proxyOn && uk.jj.swarm.Prefs.proxyHost.isNotBlank()) return emptyMap() } catch (t: Throwable) { }
-        val valid = hashes.filter { it.length == 40 }.distinct()
+        val epoch = try {
+            if (WebGate.reason() != null) return emptyMap()
+            Net.refresh()
+            if (uk.jj.swarm.Prefs.proxyOn || WebGate.reason() != null) return emptyMap()
+            WebGate.epoch
+        } catch (_: Exception) { return emptyMap() }
+        val valid = hashes.filter { it.length == 40 && it.all { c -> c.digitToIntOrNull(16) != null } }.distinct()
         val udp = trackers.filter { it.startsWith("udp://") }.take(6)
         if (valid.isEmpty() || udp.isEmpty()) return emptyMap()
         val pool = Executors.newFixedThreadPool(udp.size)
         val merged = HashMap<String, SL>()
         try {
-            val futures = udp.map { t -> pool.submit(Callable { try { scrapeOne(t, valid, timeoutMs) } catch (e: Exception) { emptyMap() } }) }
+            val futures = udp.map { t -> pool.submit(Callable { try { scrapeOne(t, valid, timeoutMs, epoch) } catch (e: Exception) { emptyMap() } }) }
             for (f in futures) {
                 val m = try { f.get(timeoutMs * 3L + 2000, TimeUnit.MILLISECONDS) } catch (e: Exception) { emptyMap() }
                 for ((h, sl) in m) {

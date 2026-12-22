@@ -5,8 +5,8 @@ package uk.jj.swarm
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.net.HttpURLConnection
-import java.net.URL
+import okhttp3.Request
+import uk.jj.swarm.search.Http
 
 /** Links to TorusApps.com, and the update check against its signed catalogue. Sends nothing about the user. */
 object TorusLinks {
@@ -33,12 +33,10 @@ object TorusLinks {
             (0 until apps.length()).map { apps.getJSONObject(it) }.firstOrNull { it.optString("id") == SLUG }?.optString("version")?.ifBlank { null }
         }.getOrNull()
 
-    private fun get(url: String): ByteArray {
-        val c = URL(url).openConnection() as HttpURLConnection
-        c.connectTimeout = 10_000; c.readTimeout = 15_000
-        try {
-            check(c.responseCode == 200)
-            return c.inputStream.use { it.readBytes() }
-        } finally { c.disconnect() }
-    }
+    private fun get(url: String): ByteArray =
+        Http.client.newCall(Request.Builder().url(url).build()).execute().use { response ->
+            check(response.code == 200)
+            val limit = if (url == CATALOGUE) 8L * 1024 * 1024 else 4096L
+            Http.readUpTo(checkNotNull(response.body).byteStream(), limit) ?: error("Catalogue response too large")
+        }
 }

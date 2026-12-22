@@ -20,23 +20,21 @@ import uk.jj.swarm.Db
 import uk.jj.swarm.Magnet
 import uk.jj.swarm.Prefs
 import uk.jj.swarm.SourceRow
-import uk.jj.swarm.engine.Scrape
+import uk.jj.swarm.engine.WebGate
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 object Http {
     const val UA = "Mozilla/5.0 (Linux; Android 14; SM-S911B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-    private val pool = okhttp3.ConnectionPool()
-    /**
-     * 1.7: every search, feed, .torrent and source check goes through the SOCKS5 proxy when one is set, and is refused
-     * while the VPN guard says nothing may go out (see WebGate).
-     */
-    val client: OkHttpClient = OkHttpClient.Builder().connectionPool(pool).proxySelector(uk.jj.swarm.engine.WebGate.selector)
-        .addInterceptor(uk.jj.swarm.engine.WebGate.interceptor { pool })
+    // Bind sockets, DNS and cancellation to the same policy for every caller, including diagnostics.
+    val client: OkHttpClient = WebGate.bind(OkHttpClient.Builder())
+        .followSslRedirects(false)
+        .addInterceptor { chain ->
+            if (!WebPolicy.secureUrl(chain.request().url.toString())) throw java.io.IOException("HTTPS required")
+            chain.proceed(chain.request())
+        }
         .connectTimeout(12, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).callTimeout(40, TimeUnit.SECONDS).build()
-    /** 1.7: the "Check what others see" look-up, which must work whatever the VPN guard says. Uses the proxy when set. */
-    val open: OkHttpClient = OkHttpClient.Builder().connectionPool(okhttp3.ConnectionPool()).proxySelector(uk.jj.swarm.engine.WebGate.selector)
-        .connectTimeout(12, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).callTimeout(40, TimeUnit.SECONDS).build()
+    val open get() = client
     /** Swarm Pro: shorter limits for source health checks, so one silent site can't hold the queue. */
     val quick: OkHttpClient = client.newBuilder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(12, TimeUnit.SECONDS).callTimeout(15, TimeUnit.SECONDS).build()
     private val noRedirect: OkHttpClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
@@ -55,13 +53,14 @@ object Http {
         return out.toByteArray()
     }
 
-    fun get(url: String, fast: Boolean = false): Resp = try {
-        (if (fast) quick else client).newCall(Request.Builder().url(url).header("User-Agent", UA).header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8").header("Accept-Language", "en-GB,en;q=0.9").build()).execute().use {
+    fun get(url: String, fast: Boolean = false, allowRedirect: Boolean = true): Resp = try {
+        check(WebPolicy.secureUrl(url))
+        (if (!allowRedirect) noRedirect else if (fast) quick else client).newCall(Request.Builder().url(url).header("User-Agent", UA).header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8").header("Accept-Language", "en-GB,en;q=0.9").build()).execute().use {
             Resp(it.code, it.body?.let { b -> readUpTo(b.byteStream(), 16L * 1024 * 1024)?.let { bytes -> String(bytes, b.contentType()?.charset() ?: Charsets.UTF_8) } }, it.request.url.toString())
         }
     } catch (e: Exception) { Resp(-1, null, url) }
 
-    fun text(url: String): String? = get(url).let { if (it.code in 200..299) it.body else null }
+    fun text(url: String): String? = get(url, allowRedirect = false).let { if (it.code in 200..299) it.body else null }
 
     fun bytes(url: String): ByteArray? = try {
         client.newCall(Request.Builder().url(url).header("User-Agent", UA).build()).execute().use { if (it.isSuccessful) it.body?.byteStream()?.let { s -> readUpTo(s, MAX_DOWNLOAD) } else null }
@@ -74,6 +73,7 @@ object Http {
         var u = url
         repeat(6) {
             if (u.startsWith("magnet:", true)) return u to null
+            if (!WebPolicy.secureUrl(u)) return null to null
             val r = try { noRedirect.newCall(Request.Builder().url(u).header("User-Agent", UA).build()).execute() } catch (e: Exception) { return null to null }
             r.use {
                 if (it.code in 300..399) {
@@ -139,6 +139,7 @@ class TorznabProvider(private val row: SourceRow) : Provider {
     override val name = row.name
     val url: String get() = row.url
     override fun search(q: String): List<Hit> {
+        if (!WebPolicy.secureUrl(row.url)) return emptyList()
         val body = Http.text(url(row.url, row.apikey, q)) ?: return emptyList()
         return parse(body, row.name)
     }
@@ -188,7 +189,9 @@ class TorznabProvider(private val row: SourceRow) : Provider {
 class SiteProvider(private val row: SourceRow, private val ctx: Context?) : Provider {
     override val name = row.name
     val url: String get() = row.url
+    val builtIn: Boolean get() = row.id == -2L && row.url == Search.LINUX_TRACKER_URL
     override fun search(q: String): List<Hit> {
+        if (!WebPolicy.secureUrl(row.url)) return emptyList()
         val url = row.url.replace("{query}", URLEncoder.encode(q.trim(), "UTF-8"))
         fun read(html: String): List<Hit> = SiteReader.parse(html, url, row.name).ifEmpty { SiteReader.listing(html, url, row.name) }
         val plain = Http.get(url)
@@ -203,6 +206,7 @@ class SiteProvider(private val row: SourceRow, private val ctx: Context?) : Prov
 
     /** Swarm Pro health check: the same steps as a search, with shorter limits. Also says how the site answered. */
     fun check(q: String): Pair<List<Hit>, Int> {
+        if (!WebPolicy.secureUrl(row.url)) return emptyList<Hit>() to -1
         val url = row.url.replace("{query}", URLEncoder.encode(q.trim(), "UTF-8"))
         fun read(html: String): List<Hit> = SiteReader.parse(html, url, row.name).ifEmpty { SiteReader.listing(html, url, row.name) }
         val plain = Http.get(url, fast = true)
@@ -218,7 +222,7 @@ class SiteProvider(private val row: SourceRow, private val ctx: Context?) : Prov
     companion object {
         /** Finds the download link on one result's own page. Null when the page shows none without being tapped. */
         fun resolve(ctx: Context?, h: Hit): Hit? {
-            val page = h.page ?: return null
+            val page = h.page?.takeIf { WebPolicy.secureUrl(it) } ?: return null
             fun read(html: String) = SiteReader.detail(html, page, h.title, h.source)
             val plain = Http.get(page)
             if (!SiteReader.looksBlocked(plain.code, plain.body)) plain.body?.let { read(it) }?.let { return keep(h, it) }
@@ -247,7 +251,7 @@ object Search {
         val out = ArrayList<Provider>()
         if (builtInEnabled("Internet Archive")) out += ArchiveProvider()
         if (builtInEnabled("Linux Tracker")) out += SiteProvider(LINUX_TRACKER, ctx)
-        for (s in Db.get(ctx).sources()) if (s.enabled) out += if (s.type == "torznab") TorznabProvider(s) else SiteProvider(s, ctx)
+        for (s in Db.get(ctx).sources()) if (s.enabled && WebPolicy.secureUrl(s.url)) out += if (s.type == "torznab") TorznabProvider(s) else SiteProvider(s, ctx)
         if (includeDead) return out
         SourceHealth.init(ctx)
         return out.filter { !SourceHealth.isDead(it) }.ifEmpty { out }   // never leave a search with nothing to ask
@@ -263,19 +267,17 @@ object Search {
             async(Dispatchers.IO) {
                 val hits = withTimeoutOrNull(70000) { try { p.search(q) } catch (e: Exception) { emptyList() } } ?: emptyList()
                 synchronized(merged) {
-                    for (h in hits) { val cur = merged[h.key]; if (cur == null || h.seeders > cur.seeders) merged[h.key] = h }
+                    val publicHit = p is ArchiveProvider || (p is SiteProvider && p.builtIn)
+                    for (h in hits) {
+                        val cur = merged[h.key]
+                        if (cur == null || h.seeders > cur.seeders) merged[h.key] = h.copy(publicLookup = publicHit)
+                    }
                     done++
                     onPartial(merged.values.toList(), done, ps.size)
                 }
             }
         }.awaitAll()
         merged.values.toList()
-    }
-
-    /** Fills in live seeders / leechers from public trackers for hits that have a hash. */
-    suspend fun live(hits: List<Hit>): Map<String, Scrape.SL> = withContext(Dispatchers.IO) {
-        val hashes = hits.mapNotNull { it.hash }.distinct().take(140)
-        if (hashes.isEmpty()) emptyMap() else try { Scrape.scrape(hashes, Prefs.trackerList()) } catch (e: Exception) { emptyMap() }
     }
 
     /** The type used by the filters: what the source said, else a guess from the name. */

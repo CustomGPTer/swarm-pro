@@ -101,6 +101,7 @@ internal fun swarmFiles(ctx: Context, want: (String) -> Boolean): List<SwVideo> 
 }
 
 private val thumbs = android.util.LruCache<String, Bitmap>(80)
+internal fun clearMediaThumbnails() { synchronized(thumbs) { thumbs.evictAll() } }
 
 private fun loadTracks(ctx: Context): List<Track> {
     val out = ArrayList<Track>()
@@ -130,8 +131,15 @@ private fun NeedPermission(what: String, onGrant: () -> Unit) {
 private fun Thumb(path: String) {
     var bmp by remember(path) { mutableStateOf(thumbs.get(path)) }
     LaunchedEffect(path) {
-        if (bmp == null) bmp = withContext(Dispatchers.IO) {
-            try { android.media.ThumbnailUtils.createVideoThumbnail(File(path), Size(240, 240), null).also { thumbs.put(path, it) } } catch (e: Exception) { null }
+        val epoch = uk.jj.swarm.MediaPrivacy.generation
+        if (bmp == null && !uk.jj.swarm.MediaPrivacy.blocked) bmp = withContext(Dispatchers.IO) {
+            try {
+                val image = android.media.ThumbnailUtils.createVideoThumbnail(File(path), Size(240, 240), null)
+                synchronized(thumbs) {
+                    if (epoch != uk.jj.swarm.MediaPrivacy.generation || uk.jj.swarm.MediaPrivacy.blocked) null
+                    else image.also { thumbs.put(path, it) }
+                }
+            } catch (_: Exception) { null }
         }
     }
     Box(Modifier.size(62.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)), contentAlignment = Alignment.Center) {
@@ -288,7 +296,7 @@ fun MusicScreen(openMenu: () -> Unit) {
     var group by remember { mutableStateOf<Pair<String, String>?>(null) }   // "artist" / "album" to its name
     val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { ok = granted(ctx, false) }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) { val p = Music.get(ctx); p.setMediaItem(androidx.media3.common.MediaItem.fromUri(uri)); p.prepare(); p.play() }
+        if (uri != null) Music.playUri(ctx, uri)
     }
     val state by Music.state.collectAsState()
     LaunchedEffect(ok) { if (ok) { tracks = withContext(Dispatchers.IO) { loadTracks(ctx) }; loaded = true } }

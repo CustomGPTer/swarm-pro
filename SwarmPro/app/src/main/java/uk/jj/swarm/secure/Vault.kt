@@ -44,8 +44,7 @@ import javax.crypto.spec.GCMParameterSpec
  *  - The optional fingerprint step ("SWPIDP01") puts the sealed record inside one more layer whose key is wrapped
  *    by a chip key that needs a fingerprint, face or the phone's screen lock for every use ([PresenceKey]). The PIN
  *    or password can then only be tried after the phone has confirmed it's you.
- *  - If the security chip can't be used the record is stored unsealed, as before, but that is now reported
- *    ([chipBound], [chipWorks]) and sealing is tried again at every unlock.
+ *  - New records require Android Keystore. Existing portable records are migrated after a successful unlock.
  *
  * The vault key is in memory only while Swarm Pro is unlocked, and is wiped when it locks.
  */
@@ -108,9 +107,11 @@ object Keyring {
         class Wait(val waitMs: Long) : Result()
         object Erased : Result()
         object NoMemory : Result()
+        object Unavailable : Result()
         /** The fingerprint step is on and the phone has not released its key: nothing was tried or counted. */
         object NeedPresence : Result()
     }
+    private class EntryMismatch : Exception()
     class NotEnoughMemory : IOException("Not enough free memory to check it. Close other apps and try again.")
     class PresenceNeeded : IOException("Confirm with your fingerprint or screen lock first")
 
@@ -144,13 +145,18 @@ object Keyring {
     private fun withLayer(wrapped: ByteArray, l: ByteArray, portable: ByteArray): ByteArray =
         PRESENCE + byteArrayOf((wrapped.size ushr 8).toByte(), wrapped.size.toByte()) + wrapped + Crypto.gcmEncrypt(seal().sealBound(portable, PRESENCE_CONTEXT), l, LAYER_AAD)
 
-    /** The form to keep: inside the fingerprint step's layer when that is on, otherwise sealed by the chip, or unsealed if the chip can't be used. */
+    /** The form to keep: inside the fingerprint step's layer when that is on, otherwise sealed by the chip, or fail without changing the current record. */
     private fun store(portable: ByteArray) {
-        val current = try { if (idFile().isFile) idFile().readBytes() else null } catch (e: Exception) { null }
+        val current = if (idFile().exists()) idFile().readBytes() else null
         val bytes = if (current != null && has(current, PRESENCE)) {
             val l = layer ?: throw PresenceNeeded()
             guard.ensure(); withLayer(wrappedLayer(current), l, portable)
-        } else try { guard.ensure(); BOUND + seal().sealBound(portable, BOUND_CONTEXT) } catch (e: Exception) { portable }
+        } else {
+            guard.ensure()
+            val sealed = seal().sealBound(portable, BOUND_CONTEXT)
+            check(seal().openBound(sealed, BOUND_CONTEXT).contentEquals(portable))
+            BOUND + sealed
+        }
         Crypto.atomicWrite(idFile(), bytes)
     }
     private fun portable(l: ByteArray? = layer): ByteArray {
@@ -173,8 +179,11 @@ object Keyring {
         val header = b.copyOfRange(0, HEADER)
         val wrap = argon(pin, b.copyOfRange(8, 24), p)
         try {
-            val k = Crypto.gcmDecrypt(b.copyOfRange(HEADER, HEADER + 60), wrap, aad(header))
-            proof(b, k)
+            // Only a mismatch in the credential-protected layer counts as an incorrect entry.
+            // Keystore, storage, format and proof errors must never trigger destructive erasure.
+            val k = try { Crypto.gcmDecrypt(b.copyOfRange(HEADER, HEADER + 60), wrap, aad(header)) }
+            catch (_: javax.crypto.AEADBadTagException) { throw EntryMismatch() }
+            try { proof(b, k) } catch (e: Exception) { k.fill(0); throw e }
             return k to b
         } finally { wrap.fill(0) }
     }
@@ -186,8 +195,9 @@ object Keyring {
     fun create(pin: String) {
         synchronized(this) {
             val k = Crypto.random(32)
-            idFile().delete(); layer?.fill(0); layer = null
-            store(build(k, pin))
+            check(!configured && Vault.count(app) == 0) { "An existing vault must be unlocked first" }
+            layer?.fill(0); layer = null
+            try { store(build(k, pin)) } catch (e: Exception) { k.fill(0); throw e }
             guard.succeeded()
             BioKey.disable(app); PresenceKey.delete()
             master?.fill(0); master = k; epoch++
@@ -199,12 +209,11 @@ object Keyring {
     fun unlock(pin: String, layerKey: ByteArray? = null, erase: (() -> Unit)? = null): Result {
         if (presenceRequired && layerKey == null) return Result.NeedPresence
         val wait = guard.remaining(); if (wait > 0) return Result.Wait(wait)
-        val (k, record) = try { open(pin, layerKey) } catch (e: NotEnoughMemory) { return Result.NoMemory } catch (e: PresenceNeeded) { return Result.NeedPresence } catch (e: Exception) {
-            if (guard.failed()) { erase?.invoke(); guard.resetAfterErase(); return Result.Erased }
-            return Result.Wrong(guard.remaining())
-        }
-        guard.succeeded()
+        val attempt = epoch
+        val (k, record) = try { open(pin, layerKey) } catch (e: Exception) { return failedEntry(e, erase) }
+        try { guard.succeeded() } catch (_: Exception) { k.fill(0); return Result.Unavailable }
         synchronized(this) {
+            if (epoch != attempt || SecurePrefs.networkBlocked) { k.fill(0); return Result.Unavailable }
             master?.fill(0); master = k; epoch++
             layer?.fill(0); layer = if (presenceRequired) layerKey?.clone() else null
             // A record sealed the earlier way, or one the chip could not seal before, is stored again in the current form.
@@ -222,9 +231,20 @@ object Keyring {
     /** Checks a PIN without unlocking anything new (to confirm it's you). Counts as a try. */
     fun verify(pin: String, erase: (() -> Unit)? = null): Result {
         val wait = guard.remaining(); if (wait > 0) return Result.Wait(wait)
-        return try { open(pin).first.fill(0); guard.succeeded(); Result.Ok } catch (e: NotEnoughMemory) { Result.NoMemory } catch (e: PresenceNeeded) { Result.NeedPresence } catch (e: Exception) {
-            if (guard.failed()) { erase?.invoke(); guard.resetAfterErase(); Result.Erased } else Result.Wrong(guard.remaining())
-        }
+        return try { open(pin).first.fill(0); guard.succeeded(); Result.Ok } catch (e: Exception) { failedEntry(e, erase) }
+    }
+
+    private fun failedEntry(e: Exception, erase: (() -> Unit)?): Result = when (e) {
+        is NotEnoughMemory -> Result.NoMemory
+        is PresenceNeeded -> Result.NeedPresence
+        is EntryMismatch -> try {
+            if (guard.failed() && erase != null && chipBound) {
+                erase()
+                if (SecurePrefs.recoveryRequired || SecurePrefs.inErasure) Result.Unavailable
+                else { guard.resetAfterErase(); Result.Erased }
+            } else Result.Wrong(guard.remaining())
+        } catch (_: Exception) { Result.Unavailable }
+        else -> Result.Unavailable
     }
 
     /** A new PIN for the same vault key. Needs Swarm Pro unlocked. */
@@ -331,7 +351,7 @@ object PresenceKey {
 
     /** A cipher for the prompt, to release the layer key from [wrapped] (nonce then ciphertext). */
     fun openCipher(wrapped: ByteArray): Opening = try {
-        val key = try { store().getKey(ALIAS, null) as? SecretKey } catch (e: java.security.UnrecoverableKeyException) { null } catch (e: java.security.KeyStoreException) { null }
+        val key = store().getKey(ALIAS, null) as? SecretKey
         if (key == null) Opening.Lost
         else Opening.Ready(Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, wrapped.copyOfRange(0, 12))) })
     } catch (e: KeyPermanentlyInvalidatedException) { Opening.Lost } catch (e: Exception) { Opening.Failed(e.message ?: "try again") }
@@ -381,11 +401,11 @@ object Vault {
     const val BLOCK = 1024 * 1024
     private const val REC = 4 + BLOCK + 28
     /**
-     * [fileKey] is set for a file sealed by itself (1.4 auto-seal): its own key, kept inside the encrypted record.
+     * UI records carry no file key. A reader resolves its own key for a single operation.
      * 1.6: [folder] is the vault folder it is sorted into ("" for none); [hash] and [index] say which torrent file it
      * was (set for files sealed from 1.6 on; older ones only know the torrent's name, in [torrent]).
      */
-    class Item(val id: String, val name: String, val size: Long, val added: Long, val torrent: String, val fileKey: ByteArray? = null,
+    class Item(val id: String, val name: String, val size: Long, val added: Long, val torrent: String, val autoSealed: Boolean = false,
                val folder: String = "", val hash: String = "", val index: Int = -1)
 
     fun root(ctx: Context) = File(ctx.applicationContext.filesDir, "vault").apply { mkdirs() }
@@ -402,9 +422,10 @@ object Vault {
             return root(ctx).listFiles { f -> f.name.endsWith(".meta") }.orEmpty().mapNotNull { m ->
                 val id = m.name.removeSuffix(".meta")
                 try {
-                    val o = JSONObject(String(Crypto.gcmDecrypt(m.readBytes(), k, "$id/meta"), Charsets.UTF_8))
-                    val fk = o.optString("fk").takeIf { it.isNotEmpty() }?.let { android.util.Base64.decode(it, android.util.Base64.NO_WRAP) }
-                    if (File(root(ctx), "$id.data").isFile) Item(id, o.getString("name"), o.getLong("size"), o.optLong("added"), o.optString("torrent"), fk,
+                    val clear = Crypto.gcmDecrypt(m.readBytes(), k, "$id/meta")
+                    val o = try { JSONObject(String(clear, Charsets.UTF_8)) } finally { clear.fill(0) }
+                    val boxed = o.remove("fk") != null
+                    if (File(root(ctx), "$id.data").isFile) Item(id, o.getString("name"), o.getLong("size"), o.optLong("added"), o.optString("torrent"), boxed,
                         o.optString("folder"), o.optString("hash"), o.optInt("index", -1)) else null
                 } catch (e: Exception) { null }
             }.sortedByDescending { it.added }
@@ -452,7 +473,7 @@ object Vault {
             Crypto.atomicWrite(meta, Crypto.gcmEncrypt(o.toString().toByteArray(Charsets.UTF_8), k, "$id/meta"))
             if (!part.renameTo(body)) throw IOException("Could not finish sealing")
             ok = true
-            return Item(id, src.name, total, o.getLong("added"), torrent, null, "", hash, index)
+            return Item(id, src.name, total, o.getLong("added"), torrent, false, "", hash, index)
         } finally {
             part.delete()
             if (!ok) { body.delete(); meta.delete() }
@@ -466,11 +487,11 @@ object Vault {
      * public key ([SealBox]), which only the vault key can open. At the next unlock [adopt] turns each box into an
      * ordinary vault record. As with [add], the sealed copy is read back and checked before this returns.
      */
-    fun addBoxed(ctx: Context, src: File, torrent: String = "", progress: (Long) -> Unit = {}, hash: String = "", index: Int = -1): String {
+    fun addBoxed(ctx: Context, src: File, torrent: String = "", progress: (Long) -> Unit = {}, hash: String = "", index: Int = -1, id: String = UUID.randomUUID().toString()): String {
         require(src.isFile) { "That file isn't there" }
         val pub = SealBox.publicKey(ctx) ?: throw IOException("The vault isn't ready to seal files yet. Unlock Swarm Pro once.")
         val k = Crypto.random(32)
-        val id = UUID.randomUUID().toString()
+        require(UUID.fromString(id).toString() == id)
         val dir = root(ctx)
         val body = File(dir, "$id.data"); val box = File(dir, "$id.box"); val part = File(dir, "$id.partial")
         var ok = false
@@ -536,9 +557,8 @@ object Vault {
         dir.mkdirs()
         val out = uk.jj.swarm.Store.freeName(dir, item.name)
         val part = File(dir, ".${out.name}.swarm-part")
-        val k = Keyring.key()
         try {
-            reader(File(root(ctx), "${item.id}.data"), item.id, item.fileKey?.clone() ?: k.clone()).use { r ->
+            reader(ctx, item).use { r ->
                 part.outputStream().buffered(1 shl 20).use { o ->
                     val b = ByteArray(1 shl 20); var pos = 0L
                     while (pos < item.size) { val n = r.read(pos, b, 0, b.size); if (n <= 0) break; o.write(b, 0, n); pos += n; progress(pos) }
@@ -548,7 +568,7 @@ object Vault {
             require(part.length() == item.size) { "The copy came out the wrong size" }
             if (!part.renameTo(out)) throw IOException("Could not save the copy")
             return out
-        } finally { part.delete(); k.fill(0) }
+        } finally { part.delete() }
     }
 
     /**
@@ -562,7 +582,7 @@ object Vault {
         for (f in listOf(m, b)) overwrite(f, true) {}
         if (wipeBody) overwrite(d, false, progress)
         d.delete(); m.delete(); b.delete()
-        return !d.exists() && !m.exists()
+        return !d.exists() && !m.exists() && !b.exists()
     }
 
     /** Writes over [f] in place (random bytes, or zeros for big files), then flushes it to storage. */
@@ -604,7 +624,22 @@ object Vault {
     /** Everything in the vault goes (after too many wrong PINs, with Erase turned on). */
     fun wipe(ctx: Context) { root(ctx).listFiles()?.forEach { it.delete() } }
 
-    fun reader(ctx: Context, item: Item): Reader { val k = Keyring.key(); return reader(File(root(ctx), "${item.id}.data"), item.id, item.fileKey?.clone()?.also { k.fill(0) } ?: k) }
+    fun reader(ctx: Context, item: Item): Reader {
+        val epoch = Keyring.epoch
+        val key = Keyring.key()
+        val data = File(root(ctx), "${item.id}.data")
+        val k = if (!item.autoSealed) key else try {
+            val clear = Crypto.gcmDecrypt(File(root(ctx), "${item.id}.meta").readBytes(), key, "${item.id}/meta")
+            try {
+                val encoded = JSONObject(String(clear, Charsets.UTF_8)).getString("fk")
+                android.util.Base64.decode(encoded, android.util.Base64.NO_WRAP)
+            } finally { clear.fill(0) }
+        } finally { key.fill(0) }
+        return try {
+            check(Keyring.unlocked && epoch == Keyring.epoch)
+            Reader(data, item.id, k, epoch)
+        } catch (e: Exception) { k.fill(0); throw e }
+    }
     private fun reader(f: File, id: String, key: ByteArray) = Reader(f, id, key, Keyring.epoch)
 
     /**

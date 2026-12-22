@@ -46,6 +46,7 @@ class VaultSelectUiTest {
     private val tmp: File = Files.createTempDirectory("swarmvault").toFile()
     private val setup = object : ExternalResource() {
         override fun before() {
+            NativeLib.load() // Robolectric may continue with the next method after a class-level assumption.
             val ctx = ApplicationProvider.getApplicationContext<Application>()
             uk.jj.swarm.ui.Pictures.work = kotlinx.coroutines.Dispatchers.Main
             Prefs.init(ctx); AppLock.init(ctx)

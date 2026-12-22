@@ -96,7 +96,7 @@ fun VaultScreen(nav: NavHostController) {
             EmptyState("The vault needs the app lock.", "Its PIN or password is the vault's key. Turn on App lock in Settings, then seal files from the Video tab or a torrent's Files tab.", "Open Settings") { nav.navigate("settings") }
             return@BackPage
         }
-        if (!selecting) Text("Files here are encrypted with a key only your PIN, password or fingerprint opens, tied to this phone's security chip. They open only inside Swarm Pro, and don't seed. Press and hold a file to pick several at once.",
+        if (!selecting) Text("Your app lock protects these encrypted files. They stay in Swarm Pro unless you share or export them. Sealed files never seed. Press and hold a file to select several.",
             fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 22.dp, vertical = 10.dp))
         if (loaded && items.isEmpty()) { EmptyState("Nothing sealed yet.", "Use ⋮ on a private video, or press and hold a file in a torrent's Files tab, then Seal into vault."); return@BackPage }
 
@@ -181,8 +181,8 @@ fun SealNoticeHost() {
     if (!show || !Keyring.unlocked) return
     fun seen() { Prefs.setB("sealNoticeSeen", true); Ui.sealNotice.value = false }
     AlertDialog(onDismissRequest = { seen() }, icon = { Icon(Icons.Filled.EnhancedEncryption, null) }, title = { Text("Your download is in the vault") }, text = {
-        Text("Swarm Pro has sealed it into its encrypted vault. It's locked with a key that only your PIN, password or fingerprint opens, " +
-            "tied to this phone's security chip, so nothing else on the phone can see or open it, and it doesn't show in your gallery.\n\n" +
+        Text("Your download is encrypted in Swarm Pro's vault and protected by your app lock. " +
+            "It stays out of your gallery unless you export it.\n\n" +
             "Find it in the menu under Vault. Play it there, or use Move out to put it in your gallery. Press and hold a file in the vault to pick several at once.",
             fontSize = 14.sp)
     }, confirmButton = { TextButton(onClick = { seen(); Ui.go.value = "vault" }) { Text("Open the vault") } }, dismissButton = { TextButton(onClick = { seen() }) { Text("OK") } })
@@ -230,14 +230,20 @@ private fun RunBulkJob(b: BulkJob, folders: List<String>, onCancel: () -> Unit, 
             }
             BulkKind.SHARE -> ChoiceDialog("Share ${files(n)}?", "Cancel", "Share", onCancel, { go = true }) {
                 Text(Fmt.size(total), fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 8.dp))
-                Text("A normal copy of each is opened for the app you pick, then deleted within 30 minutes. The sealed copies stay in the vault.",
+                Text("The app you pick can read these files until Swarm Pro locks or closes, for up to 30 minutes. It may save its own copies. Stay in Swarm Pro until the transfer starts.",
                     fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
             }
             BulkKind.FOLDER -> FolderPicker(n, folders, b.items.map { it.folder }.distinct().singleOrNull() ?: "", onCancel) { target = it; go = true }
         }
         return
     }
+    var verified by remember(b) { mutableStateOf(false) }
+    if (!verified && (b.kind == BulkKind.MOVE_OUT || b.kind == BulkKind.SHARE)) {
+        ConfirmItsYou({ verified = true }, onCancel)
+        return
+    }
     LaunchedEffect(Unit) {
+        if (!Keyring.unlocked || uk.jj.swarm.AppLock.locked.value) { onCancel(); return@LaunchedEffect }
         val msg = withContext(Dispatchers.IO) {
             when (b.kind) {
                 BulkKind.DELETE -> VaultActions.deleteMany(ctx, b.items) { done = it }.let { r ->

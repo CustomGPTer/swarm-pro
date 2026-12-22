@@ -7,6 +7,9 @@ import android.content.Context
 import uk.jj.swarm.engine.Engine
 import uk.jj.swarm.secure.Keyring
 import uk.jj.swarm.secure.SealBox
+import uk.jj.swarm.secure.SecurePrefs
+import uk.jj.swarm.secure.SecureFiles
+import org.json.JSONObject
 import uk.jj.swarm.secure.Vault
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -38,7 +41,7 @@ object AutoSeal {
     val mode: Int get() = Prefs.getI("autoSeal", ON_FINISH).coerceIn(ON_FINISH, OFF)
 
     /** True when finished private downloads are being sealed by themselves. */
-    fun active(ctx: Context): Boolean = try { Prefs.lockOn && mode != OFF && Keyring.configured && SealBox.ready(ctx) } catch (e: Throwable) { false }
+    fun active(ctx: Context): Boolean = try { !SecurePrefs.networkBlocked && Prefs.lockOn && mode != OFF && Keyring.configured && SealBox.ready(ctx) } catch (e: Throwable) { false }
 
     /** Whether a torrent in this state is ready to be sealed under [mode]. */
     fun due(completed: Boolean, seedDone: Boolean, mode: Int): Boolean = completed && (mode == ON_FINISH || (mode == AFTER_SEEDING && seedDone))
@@ -64,7 +67,7 @@ object AutoSeal {
         }
         if (now - lastSweep > 5 * 60_000L && "#loose" !in busy) {
             lastSweep = now; busy += "#loose"
-            worker.execute { try { sealLoose(ctx) } catch (t: Throwable) { android.util.Log.w("SwarmPro", "auto-seal loose", t) } finally { busy -= "#loose" } }
+            worker.execute { try { retryPending(ctx); sealLoose(ctx) } catch (t: Throwable) { android.util.Log.w("SwarmPro", "auto-seal loose", t) } finally { busy -= "#loose" } }
         }
     }
 
@@ -86,9 +89,8 @@ object AutoSeal {
             if (!file.isFile || !Store.isPrivate(ctx, file) || f.done < f.size) continue
             if (Engine.isPlaying(row.hash) || uk.jj.swarm.play.PlayerActivity.isShowing(file.absolutePath)) { retryAt[row.hash] = System.currentTimeMillis() + 60_000L; break }
             if (!roomFor(ctx, file)) { retryAt[row.hash] = System.currentTimeMillis() + RETRY_MS; break }
-            Vault.addBoxed(ctx, file, row.name, hash = row.hash, index = f.index)
-            Engine.deleteFile(row.hash, f.index, "sealed")
-            sealed++
+            if (sealAndClean(ctx, file, row.name, row.hash, f.index)) sealed++
+            else { retryAt[row.hash] = System.currentTimeMillis() + RETRY_MS; break }
         }
         finish(ctx, sealed)
     }
@@ -112,12 +114,83 @@ object AutoSeal {
             for (f in loose) {
                 if (!active(ctx) || !Engine.settled()) return
                 if (uk.jj.swarm.play.PlayerActivity.isShowing(f.absolutePath) || !roomFor(ctx, f)) continue
-                Vault.addBoxed(ctx, f, "")
-                if (Store.wipe(ctx, listOf(f)).isEmpty()) { try { Db.get(ctx).forgetPaths(listOf(f.absolutePath)) } catch (e: Throwable) { }; Store.pruneEmpty(ctx, f.parentFile) }
-                sealed++
+                if (sealAndClean(ctx, f, "", "", -1)) sealed++
             }
         }
         finish(ctx, sealed)
+    }
+
+    // The worker is serial. Before sealing, record which original we are removing and
+    // which verified vault copy belongs to it. Never delete a file that replaced it.
+    private fun pending(ctx: Context) = File(ctx.filesDir, "secure/auto-cleanup")
+    private fun originalMatches(f: File, o: JSONObject): Boolean =
+        f.length() == o.getLong("size") && f.lastModified() == o.getLong("time") &&
+            f.canonicalPath == o.getString("path") && fileIdentity(f) == o.getString("identity")
+    private fun fileIdentity(f: File): String {
+        val a = java.nio.file.Files.readAttributes(f.toPath(), java.nio.file.attribute.BasicFileAttributes::class.java)
+        return a.fileKey()?.toString() ?: a.creationTime().toString()
+    }
+
+    private fun processPending(ctx: Context, entry: File): Boolean {
+        val o = JSONObject(SecureFiles.readText(ctx, entry))
+        val id = entry.nameWithoutExtension
+        val dir = Vault.root(ctx)
+        val f = File(o.getString("path"))
+        if (!f.exists() || !originalMatches(f, o)) { check(entry.delete()); return true }
+        if (!File(dir, "$id.data").isFile ||
+            !(File(dir, "$id.box").isFile || File(dir, "$id.meta").isFile)) {
+            // The last operation did not commit, or the user removed the vault copy.
+            check(entry.delete()); return true
+        }
+        check(Store.privateRoots(ctx).any { f.canonicalPath.startsWith(it.canonicalPath + File.separator) })
+        val hash = o.getString("hash")
+        val index = o.getInt("index")
+        val leftovers = if (hash.isNotEmpty() && Engine.has(hash)) {
+            if (Engine.filePath(hash, index)?.canonicalPath != f.canonicalPath) return false
+            Engine.deleteFile(hash, index, "sealed")
+        } else {
+            if (!Engine.settled()) return false
+            Store.wipe(ctx, listOf(f))
+        }
+        if (leftovers.isNotEmpty() || f.exists()) return false
+        check(entry.delete())
+        return true
+    }
+
+    private fun warn() = Ui.say("An unencrypted original may still be in private storage. Swarm Pro will retry removal.")
+    private fun retryPending(ctx: Context) {
+        for (entry in pending(ctx).listFiles().orEmpty().filter { it.extension == "pending" }) {
+            if (!active(ctx) || !Engine.settled()) return
+            try { if (!processPending(ctx, entry)) warn() } catch (_: Exception) { warn() }
+        }
+    }
+
+    private fun sealAndClean(ctx: Context, f: File, title: String, hash: String, index: Int): Boolean {
+        val dir = pending(ctx).apply { mkdirs() }
+        val path = f.canonicalPath
+        for (entry in checkNotNull(dir.listFiles()).filter { it.extension == "pending" }) {
+            if (JSONObject(SecureFiles.readText(ctx, entry)).getString("path") == path) {
+                val ok = processPending(ctx, entry) && !f.exists()
+                if (!ok) warn()
+                return ok
+            }
+        }
+        val id = java.util.UUID.randomUUID().toString()
+        val entry = File(dir, "$id.pending")
+        val state = JSONObject().put("path", path).put("size", f.length()).put("time", f.lastModified())
+            .put("hash", hash).put("index", index).put("identity", fileIdentity(f))
+        SecureFiles.writeText(ctx, entry, state.toString())
+        Vault.addBoxed(ctx, f, title, progress = { check(!SecurePrefs.networkBlocked) }, hash = hash, index = index, id = id)
+        val ok = originalMatches(f, state) && processPending(ctx, entry) && !f.exists()
+        if (!ok) warn()
+        return ok
+    }
+
+    /** Wait until any running worker has released its file handles before the erase sweep. */
+    fun drainForErase(ctx: Context): Boolean {
+        worker.submit { }.get(60, java.util.concurrent.TimeUnit.SECONDS)
+        val dir = pending(ctx)
+        return !dir.exists() || dir.deleteRecursively()
     }
 
     private fun finish(ctx: Context, sealed: Int) {

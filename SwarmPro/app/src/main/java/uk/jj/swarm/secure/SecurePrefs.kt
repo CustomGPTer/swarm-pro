@@ -8,6 +8,8 @@ import android.content.SharedPreferences
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 
@@ -25,43 +27,137 @@ class SecurePrefs private constructor(private val ctx: Context, private val file
     companion object {
         private const val AAD = "swarmpro-settings-v1"
 
-        fun open(ctx: Context, name: String): SecurePrefs {
+        private val invalid = MutableStateFlow(false)
+        val recovery = invalid.asStateFlow()
+        val recoveryRequired get() = invalid.value
+        private val review = MutableStateFlow(false)
+        val postEraseReview = review.asStateFlow()
+        @Volatile private var current: SecurePrefs? = null
+        private val clearing = MutableStateFlow(false)
+        val erasing = clearing.asStateFlow()
+        val inErasure get() = clearing.value
+        val networkBlocked get() = inErasure || recoveryRequired || review.value
+
+        /** Stop outstanding work and show recovery without replacing unreadable data. */
+        fun requireRecovery() { invalid.value = true }
+        private fun marker(ctx: Context) = File(ctx.filesDir, "secure/erase-pending")
+        fun erasurePending(ctx: Context) = marker(ctx).isFile
+        fun beginErasure(ctx: Context) {
+            clearing.value = true
+            review.value = true
+            Crypto.atomicWrite(marker(ctx), byteArrayOf(1))
+        }
+
+        /** A failed write cannot publish a successful PIN change, wipe, or policy change. */
+        fun persist(change: SharedPreferences.Editor.() -> Unit): Boolean {
+            val p = current ?: return false
+            return p.edit().apply(change).commit()
+        }
+        fun finishErasure(ctx: Context) {
+            val p = checkNotNull(current)
+            // Preserve the user's restrictive network choices. Remove all private endpoints
+            // and secrets. An enabled proxy stays enabled and blocked until reconfigured.
+            val keep = setOf("onboarded", "vpnMode", "vpnBind", "vpnPauseOnDrop", "vpnUser",
+                "vpnHold", "vpnHoldWait", "wifiOnly", "proxyOn", "encryption", "theme")
+            check(persist {
+                for (key in p.all.keys) if (key !in keep) remove(key)
+                putBoolean("postEraseReview", true)
+            })
+            check(marker(ctx).delete())
+            clearing.value = false
+        }
+        fun completeReview(): Boolean {
+            if (!review.value || inErasure || recoveryRequired) return false
+            if (!persist { remove("postEraseReview") }) return false
+            review.value = false
+            return true
+        }
+
+        @Synchronized fun open(ctx: Context, name: String): SecurePrefs {
             val app = ctx.applicationContext
-            val p = SecurePrefs(app, File(app.filesDir, "secure/$name.settings"))
-            if (p.file.isFile && p.load()) { }
-            else {
-                // Copy in what 1.1.3 and earlier kept in the plain settings file, then remove that file.
-                val old = app.getSharedPreferences(name, Context.MODE_PRIVATE)
-                val all = old.all
-                synchronized(p.map) { for ((k, v) in all) if (v != null) p.map[k] = v }
-                // The plain file is removed only once the encrypted one is written.
-                if (p.writeNow() && all.isNotEmpty()) {
-                    old.edit().clear().commit()
-                    try { File(app.applicationInfo.dataDir, "shared_prefs/$name.xml").delete() } catch (e: Exception) { }
+            val main = name == "swarm"
+            val previous = if (main) current else null
+            // Reopening the same store must keep Prefs and checked writes on one instance.
+            // A read failure stays latched for the entire lifetime of that application.
+            val p = previous?.takeIf { it.ctx === app }
+                ?: SecurePrefs(app, File(app.filesDir, "secure/$name.settings"))
+            if (main && p !== previous) {
+                if (previous != null) {
+                    synchronized(previous) {
+                        previous.failed = true
+                        previous.writer.shutdown()
+                    }
+                    clearing.value = false
+                    review.value = false
+                    invalid.value = false
                 }
+                current = p
+            }
+            synchronized(p) {
+                if (p.failed) return p
+                p.readSettings(main)
             }
             return p
         }
     }
 
-    /** False when the file can't be read (damaged, or the key is gone): it is kept aside and settings start fresh. */
-    private fun load(): Boolean {
-        val o = try { JSONObject(String(Crypto.gcmDecrypt(file.readBytes(), DataKey.get(ctx), AAD), Charsets.UTF_8)) } catch (e: Exception) {
-            android.util.Log.w("SwarmPro", "settings unreadable", e)
-            file.renameTo(File(file.parentFile, file.name + ".unreadable-" + System.currentTimeMillis()))
-            return false
-        }
-        synchronized(map) {
-            for (k in o.keys()) {
-                val e = o.getJSONObject(k)
-                map[k] = when (e.getString("t")) {
-                    "b" -> e.getBoolean("v"); "i" -> e.getInt("v"); "l" -> e.getLong("v"); "f" -> e.getDouble("v").toFloat()
-                    "ss" -> e.getJSONArray("v").let { a -> (0 until a.length()).map { a.getString(it) }.toSet() }
-                    else -> e.getString("v")
+    private fun readSettings(main: Boolean) {
+        val app = ctx
+        val name = file.name.removeSuffix(".settings")
+        try {
+            if (file.exists()) {
+                load()
+            } else {
+                // A missing file on an established install is not permission to use defaults.
+                if (main) {
+                    val dir = file.parentFile!!
+                    check(!File(dir, "identity").exists() && !File(dir, "private.dat").exists()
+                        && !File(dir, "private-locked.dat").exists() && !File(dir, "swarm.initialised").exists()
+                        && !File(dir, "data.key").exists() && !erasurePending(app)
+                        && File(app.filesDir, "vault").listFiles().isNullOrEmpty())
+                }
+                val old = app.getSharedPreferences(name, Context.MODE_PRIVATE)
+                val all = old.all
+                synchronized(map) { for ((k, v) in all) if (v != null) map[k] = v }
+                check(writeNow())
+                if (all.isNotEmpty()) {
+                    check(old.edit().clear().commit())
+                    app.deleteSharedPreferences(name)
                 }
             }
+            if (main) {
+                val initialised = File(file.parentFile, "swarm.initialised")
+                if (!initialised.exists()) Crypto.atomicWrite(initialised, byteArrayOf(1))
+                clearing.value = erasurePending(app)
+                review.value = inErasure || getBoolean("postEraseReview", false)
+                val identity = File(file.parentFile, "identity").isFile
+                val legacy = !getString("lockHash", "").isNullOrEmpty()
+                if (!inErasure) {
+                    check(getBoolean("lockOn", false) == (identity || legacy))
+                    check(identity || File(app.filesDir, "vault").listFiles().isNullOrEmpty())
+                }
+            }
+        } catch (_: Exception) {
+            failed = true
+            if (main) requireRecovery()
         }
-        return true
+    }
+
+    @Volatile private var failed = false
+    private fun load() {
+        val clear = Crypto.gcmDecrypt(file.readBytes(), DataKey.get(ctx), AAD)
+        val o = try { JSONObject(String(clear, Charsets.UTF_8)) } finally { clear.fill(0) }
+        val loaded = HashMap<String, Any>()
+        for (k in o.keys()) {
+            val e = o.getJSONObject(k)
+            loaded[k] = when (e.getString("t")) {
+                "b" -> e.getBoolean("v"); "i" -> e.getInt("v"); "l" -> e.getLong("v"); "f" -> e.getDouble("v").toFloat()
+                "ss" -> e.getJSONArray("v").let { a -> (0 until a.length()).map { a.getString(it) }.toSet() }
+                "s" -> e.getString("v")
+                else -> error("Unknown preference format")
+            }
+        }
+        synchronized(map) { map.clear(); map.putAll(loaded) }
     }
 
     private fun bytes(): ByteArray = synchronized(map) {
@@ -77,7 +173,22 @@ class SecurePrefs private constructor(private val ctx: Context, private val file
         o.toString().toByteArray(Charsets.UTF_8)
     }
 
-    private fun writeNow(): Boolean = try { Crypto.atomicWrite(file, Crypto.gcmEncrypt(bytes(), DataKey.get(ctx), AAD)); true } catch (e: Exception) { android.util.Log.w("SwarmPro", "settings", e); false }
+    @Synchronized private fun writeNow(): Boolean {
+        if (failed || (this === current && recoveryRequired)) return false
+        return try {
+            val clear = bytes()
+            try {
+                val sealed = Crypto.gcmEncrypt(clear, DataKey.get(ctx), AAD)
+                Crypto.atomicWrite(file, sealed)
+                check(file.readBytes().contentEquals(sealed))
+            } finally { clear.fill(0) }
+            true
+        } catch (_: Exception) {
+            failed = true
+            if (this === current) requireRecovery()
+            false
+        }
+    }
 
     override fun getAll(): MutableMap<String, *> = synchronized(map) { HashMap(map) }
     override fun getString(key: String, defValue: String?): String? = synchronized(map) { map[key] as? String ?: defValue }
@@ -111,7 +222,25 @@ class SecurePrefs private constructor(private val ctx: Context, private val file
             return changed
         }
         private fun tell(keys: List<String>) { for (k in keys) for (l in listeners) try { l.onSharedPreferenceChanged(this@SecurePrefs, k) } catch (e: Exception) { } }
-        override fun commit(): Boolean { val c = merge(); writeNow(); tell(c); return true }
-        override fun apply() { val c = merge(); writer.execute { writeNow() }; tell(c) }
+        override fun commit(): Boolean {
+            val c = synchronized(this@SecurePrefs) {
+                if (failed) return false
+                synchronized(map) {
+                    val old = HashMap(map)
+                    val changed = merge()
+                    if (!writeNow()) { map.clear(); map.putAll(old); return false }
+                    changed
+                }
+            }
+            tell(c)
+            return true
+        }
+        override fun apply() {
+            val changes = synchronized(this@SecurePrefs) {
+                if (failed) return
+                merge().also { writer.execute { writeNow() } }
+            }
+            tell(changes)
+        }
     }
 }

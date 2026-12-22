@@ -118,46 +118,37 @@ object VaultActions {
         return Bulk(ok, failed)
     }
 
-    /**
-     * Shares [items] with another app. They are opened into a short-lived folder in Swarm Pro's own storage that is
-     * emptied 30 minutes later, when you come back to Swarm Pro, or when it next starts ([clearShared]); the sealed
-     * copies stay in the vault.
-     */
+    /** The recipient reads directly from the vault under an expiring grant. */
     fun shareMany(ctx: Context, items: List<Vault.Item>, progress: (Long) -> Unit = {}): String? {
-        val dir = shareDir(ctx) ?: return "Couldn't get them ready to share."
+        if (!canSeal() || items.isEmpty()) return "Unlock Swarm Pro first."
         clearShared(ctx)
-        val need = items.sumOf { it.size }
-        val free = try { dir.usableSpace.takeIf { it > 0 } ?: Long.MAX_VALUE } catch (e: Exception) { Long.MAX_VALUE }
-        if (free < need + 64L * 1024 * 1024) return "Not enough free space to share them: sharing needs room for a copy (${Fmt.size(need)})."
         val uris = ArrayList<android.net.Uri>(); var before = 0L
         try {
-            for (it in items) {
-                val f = Vault.export(ctx, it, dir) { n -> progress(before + n) }
-                before += it.size
-                uris += androidx.core.content.FileProvider.getUriForFile(ctx, BuildConfig.APPLICATION_ID + ".files", f)
+            for (item in items) {
+                uris += uk.jj.swarm.secure.ExpiringShareProvider.mint(ctx, item)
+                before += item.size; progress(before)
             }
-        } catch (e: Exception) { clearShared(ctx); return "Couldn't get them ready to share: ${e.message ?: "please try again"}" }
+        } catch (_: Exception) { clearShared(ctx); return "Unlock Swarm Pro and try again." }
         val mimes = items.map { android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(Kind.ext(it.name)) ?: "*/*" }.distinct()
         val type = mimes.singleOrNull() ?: mimes.map { it.substringBefore('/') }.distinct().singleOrNull()?.let { "$it/*" } ?: "*/*"
         val send = if (uris.size == 1) android.content.Intent(android.content.Intent.ACTION_SEND).putExtra(android.content.Intent.EXTRA_STREAM, uris[0])
             else android.content.Intent(android.content.Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(android.content.Intent.EXTRA_STREAM, uris)
         send.setType(type).addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        val app = ctx.applicationContext
-        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ Thread { clearShared(app) }.start() }, 30 * 60_000L)
+        send.clipData = android.content.ClipData.newUri(ctx.contentResolver, "Shared file", uris.first()).apply {
+            for (u in uris.drop(1)) addItem(android.content.ClipData.Item(u))
+        }
         return try { ctx.startActivity(android.content.Intent.createChooser(send, "Share").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)); null }
             catch (e: Exception) { clearShared(ctx); "No app here can receive these files." }
     }
 
-    /**
-     * 1.7: the copies opened for sharing are made in Swarm Pro's internal cache, which other apps and a computer
-     * plugged in by USB can't see. (Up to 1.6 they were in Android/data/uk.jj.swarmpro/files/.share.)
-     */
-    private fun shareDir(ctx: Context): File? = File(ctx.applicationContext.cacheDir, "share").apply { mkdirs() }
-
-    /** Empties the sharing folder (see [shareMany]), and the old one in Android/data that 1.6 used. */
-    fun clearShared(ctx: Context) {
-        try { shareDir(ctx)?.listFiles()?.forEach { it.deleteRecursively() } } catch (e: Throwable) { }
-        try { ctx.applicationContext.getExternalFilesDir(null)?.let { File(it, ".share") }?.takeIf { it.exists() }?.deleteRecursively() } catch (e: Throwable) { }
+    /** Revoke every grant and remove any legacy plaintext copies. */
+    fun clearShared(ctx: Context): Boolean {
+        uk.jj.swarm.secure.ExpiringShareProvider.revoke(ctx)
+        return try {
+            val dirs = listOfNotNull(File(ctx.applicationContext.cacheDir, "share"),
+                ctx.applicationContext.getExternalFilesDir(null)?.let { File(it, ".share") })
+            dirs.map { !it.exists() || it.deleteRecursively() }.all { it }
+        } catch (_: Throwable) { false }
     }
 
     /** Where a file went, in plain words: "Movies/Swarm Pro". */

@@ -33,9 +33,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
-import androidx.lifecycle.DefaultLifecycleObserver
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.ProcessLifecycleOwner
+import android.app.Activity
+import android.app.Application
+import android.os.Bundle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
@@ -48,6 +48,7 @@ import uk.jj.swarm.secure.Guard
 import uk.jj.swarm.secure.Keyring
 import uk.jj.swarm.secure.PresenceKey
 import uk.jj.swarm.secure.SealBox
+import uk.jj.swarm.secure.SecurePrefs
 import uk.jj.swarm.secure.Vault
 
 /**
@@ -60,21 +61,36 @@ import uk.jj.swarm.secure.Vault
  */
 object AppLock {
     val locked = MutableStateFlow(false)
-    @Volatile private var watching = false
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
-    private val lockLater = Runnable { lock() }
+    private const val LOCK_DELAY = 5_000L
+    @Volatile private var hiddenAt = -1L
+    private val lockLater = Runnable { if (hiddenAt >= 0) lock() }
+    internal fun expired(now: Long, since: Long) = since >= 0 && now - since >= LOCK_DELAY
+
+    fun checkForeground() {
+        val since = hiddenAt
+        if (expired(SystemClock.elapsedRealtime(), since)) lock()
+        hiddenAt = -1L
+        main.removeCallbacks(lockLater)
+    }
+    fun becameHidden() {
+        if (hiddenAt < 0) hiddenAt = SystemClock.elapsedRealtime()
+        main.removeCallbacks(lockLater)
+        main.postDelayed(lockLater, (LOCK_DELAY - (SystemClock.elapsedRealtime() - hiddenAt)).coerceAtLeast(0))
+    }
     private lateinit var app: Context
 
-    fun init(ctx: Context) {
-        app = ctx.applicationContext
+    @Synchronized fun init(ctx: Context) {
+        val application = ctx.applicationContext
+        if (::app.isInitialized && app === application) return
+        main.removeCallbacks(lockLater)
+        hiddenAt = -1L
+        app = application
         Keyring.init(app)
-        if (watching) return
-        watching = true
         // 1.4: records kept under the vault key are written just before it is wiped, and read back just after it is
         // available again; files sealed while locked are listed, and the vault's sealing key is made if it is missing.
         Keyring.beforeLock = { try { Db.get(app).store.lockSection() } catch (e: Throwable) { }; try { uk.jj.swarm.ui.Pictures.wipe() } catch (e: Throwable) { } }
-        // 1.6: files opened for sharing are deleted when Swarm Pro starts, when you come back to it, and 30 minutes after
-        // sharing. Not at lock: Swarm Pro locks 5 seconds after you leave it, before the other app may have read them.
+        // Remove any legacy plaintext sharing copies before opening private screens.
         VaultActions.clearShared(app)
         Keyring.afterUnlock = {
             try { Db.get(app).store.unlockSection() } catch (e: Throwable) { }
@@ -82,19 +98,43 @@ object AppLock {
             VaultActions.clearShared(app)
             try { val n = Vault.adopt(app); if (n > 0) Ui.say(if (n == 1) "1 download was sealed into the vault while Swarm Pro was locked" else "$n downloads were sealed into the vault while Swarm Pro was locked") } catch (e: Throwable) { }
         }
-        // A lock left on with no PIN record at all can't be opened: treat it as off.
-        if (Prefs.lockOn && !Keyring.configured && Prefs.getS("lockHash", "").isEmpty()) Prefs.setB("lockOn", false)
-        if (Prefs.lockOn) locked.value = true
+        locked.value = Prefs.lockOn || SecurePrefs.inErasure || SecurePrefs.recoveryRequired
+        if (SecurePrefs.inErasure && !SecurePrefs.recoveryRequired) {
+            Thread({ eraseAll() }, "swarm-erase-retry").start()
+        }
         try {
-            ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
-                override fun onStop(owner: LifecycleOwner) { if (Prefs.lockOn) main.postDelayed(lockLater, 5_000) }
-                override fun onStart(owner: LifecycleOwner) { main.removeCallbacks(lockLater) }
+            // Mark the instant the last visible window disappears. The process lifecycle
+            // observer has an extra grace period, especially noticeable across device sleep.
+            (app as Application).registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+                private val visible = mutableSetOf<Activity>()
+                override fun onActivityStarted(activity: Activity) {
+                    if (app !== application) return
+                    if (visible.isEmpty()) checkForeground()
+                    visible.add(activity)
+                }
+                override fun onActivityStopped(activity: Activity) {
+                    if (app !== application) return
+                    visible.remove(activity)
+                    if (visible.isEmpty()) becameHidden()
+                }
+                override fun onActivityCreated(activity: Activity, state: Bundle?) {}
+                override fun onActivityResumed(activity: Activity) {}
+                override fun onActivityPaused(activity: Activity) {}
+                override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) {}
+                override fun onActivityDestroyed(activity: Activity) { visible.remove(activity) }
             })
-        } catch (e: Exception) { }
+        } catch (_: Exception) { if (!uk.jj.swarm.secure.Crypto.testRun) SecurePrefs.requireRecovery() }
     }
 
     /** Locks now and wipes the vault key from memory. */
-    fun lock() { if (Prefs.lockOn) { Keyring.lockNow(); locked.value = true; uk.jj.swarm.ui.Pictures.wipe() } }
+    fun lock() {
+        if (!Prefs.lockOn) return
+        locked.value = true
+        uk.jj.swarm.secure.ExpiringShareProvider.revoke(app)
+        Keyring.lockNow()
+        uk.jj.swarm.ui.Pictures.wipe()
+        PrivacyHooks.onLock()
+    }
 
     /** Swarm Pro 1.1.3 and earlier kept a quick SHA-256 hash of the PIN. It is checked once, then replaced. */
     private fun legacyHash(pin: String, salt: String): String =
@@ -106,17 +146,29 @@ object AppLock {
 
     /** Tries a PIN on the lock screen. Slow on purpose (about a second): call it off the main thread. */
     fun tryPin(pin: String, layerKey: ByteArray? = null): Keyring.Result {
+        if (SecurePrefs.networkBlocked) return Keyring.Result.Unavailable
         if (!Keyring.configured) {
+            if (Prefs.getS("lockHash", "").isEmpty()) { SecurePrefs.requireRecovery(); return Keyring.Result.Unavailable }
             val g = Keyring.guard
             val wait = g.remaining(); if (wait > 0) return Keyring.Result.Wait(wait)
-            if (!legacyCheck(pin)) { if (g.failed()) { eraseAll(); g.resetAfterErase(); return Keyring.Result.Erased }; return Keyring.Result.Wrong(g.remaining()) }
-            Keyring.create(pin)
-            Prefs.setS("lockHash", ""); Prefs.setS("lockSalt", "")
+            if (!legacyCheck(pin)) {
+                if (g.failed()) {
+                    eraseAll()
+                    return if (SecurePrefs.recoveryRequired) Keyring.Result.Unavailable else Keyring.Result.Erased
+                }
+                return Keyring.Result.Wrong(g.remaining())
+            }
+            try { Keyring.create(pin) } catch (_: Exception) { return Keyring.Result.Unavailable }
+            if (!SecurePrefs.persist { remove("lockHash"); remove("lockSalt") }) return Keyring.Result.Unavailable
+            if (hiddenAt >= 0 || !Keyring.unlocked) { lock(); return Keyring.Result.Unavailable }
             locked.value = false
             return Keyring.Result.Ok
         }
-        val r = Keyring.unlock(pin, layerKey) { eraseAll() }
-        if (r is Keyring.Result.Ok) locked.value = false
+        val r = try { Keyring.unlock(pin, layerKey) { eraseAll() } } catch (_: Exception) { Keyring.Result.Unavailable }
+        if (r is Keyring.Result.Ok) {
+            if (hiddenAt >= 0 || SecurePrefs.networkBlocked || !Keyring.unlocked) { lock(); return Keyring.Result.Unavailable }
+            locked.value = false
+        }
         return r
     }
 
@@ -126,22 +178,42 @@ object AppLock {
     val word: String get() = if (isPassword) "password" else "PIN"
 
     private fun remember(secret: String, password: Boolean) {
-        Prefs.setS("lockType", if (password) "password" else "pin")
-        Prefs.setI("lockLen", if (password) 0 else secret.length)
+        check(SecurePrefs.persist {
+            putBoolean("lockOn", true)
+            putString("lockType", if (password) "password" else "pin")
+            putInt("lockLen", if (password) 0 else secret.length)
+        })
+        Prefs.tick.value++
     }
 
     /** Turns the lock on with a new PIN or password. Slow (Argon2id): call off the main thread. */
-    fun turnOn(secret: String, password: Boolean = false) { Keyring.create(secret); remember(secret, password); Prefs.setB("lockOn", true) }
+    fun turnOn(secret: String, password: Boolean = false) {
+        check(!SecurePrefs.networkBlocked)
+        Keyring.create(secret)
+        remember(secret, password)
+        if (hiddenAt >= 0) lock()
+    }
 
     /** Turns the lock off. Refused while the vault holds files, since the vault key goes with the PIN. */
     fun turnOff(): Boolean {
-        if (Vault.count(app) > 0) return false
+        if (!Keyring.unlocked || Vault.count(app) > 0 || SecurePrefs.networkBlocked) return false
         // 1.4: the search history, play positions and downloaded-before list go back into the main encrypted file first.
-        val store = try { Db.get(app).store } catch (e: Throwable) { null }
-        try { store?.leaveLockedMode() } catch (e: Throwable) { }
-        Keyring.destroy(); SealBox.wipe(app); try { store?.finishLeaving() } catch (e: Throwable) { }
-        Prefs.setB("lockOn", false); Prefs.setS("lockHash", ""); Prefs.setS("lockSalt", ""); Prefs.setS("lockType", "pin"); locked.value = false
-        return true
+        return try {
+            val store = Db.get(app).store
+            store.leaveLockedMode()
+            check(store.flush())
+            VaultActions.clearShared(app)
+            Keyring.destroy()
+            check(!Keyring.configured)
+            SealBox.wipe(app)
+            store.finishLeaving()
+            check(SecurePrefs.persist {
+                putBoolean("lockOn", false); remove("lockHash"); remove("lockSalt"); remove("lockLen"); remove("lockType")
+            })
+            Prefs.tick.value++
+            locked.value = false
+            true
+        } catch (_: Exception) { SecurePrefs.requireRecovery(); false }
     }
 
     /** A new PIN or password for the same vault key (it can switch between the two). */
@@ -245,7 +317,7 @@ object AppLock {
             return
         }
         prompt(act, "Unlock Swarm Pro", null, "Use $word", BiometricPrompt.CryptoObject(c), { r ->
-            val ok = r.cryptoObject?.cipher?.let { BioKey.finishUnlock(act, it) } ?: false
+            val ok = hiddenAt < 0 && !SecurePrefs.networkBlocked && (r.cryptoObject?.cipher?.let { BioKey.finishUnlock(act, it) } ?: false)
             if (ok) { locked.value = false; onOk() } else uk.jj.swarm.Ui.say("Fingerprint didn't unlock it. Use your $word.")
         })
     }
@@ -261,29 +333,52 @@ object AppLock {
 
     /** "Confirm it's you" with a fingerprint (no key released), for moving files out of Swarm Pro. */
     fun confirmBiometric(act: FragmentActivity, onOk: () -> Unit, onPin: () -> Unit) =
-        prompt(act, "Confirm it's you", "To take this file out of Swarm Pro", "Use $word", null, { onOk() }, onPin)
+        prompt(act, "Confirm it's you", "Confirm this action in Swarm Pro", "Use $word", null, { onOk() }, onPin)
 
     /**
      * After too many wrong PINs, with Erase turned on: the vault, every private download (with its torrent), and the
      * search and play history go. Torrents saved to public folders, and files already in your gallery, are not touched.
      * The app lock is then off.
      */
-    fun eraseAll() {
+    @Synchronized fun eraseAll() {
         val c = app
-        try { Vault.wipe(c) } catch (e: Exception) { }
-        try { SealBox.wipe(c) } catch (e: Exception) { }
-        try { uk.jj.swarm.engine.Engine.erasePrivate() } catch (e: Throwable) { }
-        try { for (root in Store.privateRoots(c)) Store.wipe(c, root.listFiles()?.filter { it.name != ".nomedia" } ?: emptyList()) } catch (e: Throwable) { }
-        try { Db.get(c).store.eraseHistory() } catch (e: Throwable) { }
-        Keyring.destroy()
-        val w = word
-        Prefs.setB("lockOn", false); Prefs.setS("lockHash", ""); Prefs.setS("lockSalt", ""); Prefs.setS("lockType", "pin")
-        locked.value = false
-        uk.jj.swarm.Ui.say("Too many wrong ${w}s: Swarm Pro erased its private files and turned the app lock off")
+        locked.value = true
+        try {
+            SecurePrefs.beginErasure(c)
+            Keyring.lockNow()
+            PrivacyHooks.onErase()
+            check(VaultActions.clearShared(c))
+            check(uk.jj.swarm.engine.Engine.erasePrivate(c))
+            check(AutoSeal.drainForErase(c))
+            for (root in Store.privateRoots(c)) {
+                val files = checkNotNull(root.listFiles()).filter { it.name != ".nomedia" }
+                check(Store.wipe(c, files).isEmpty())
+                check(checkNotNull(root.listFiles()).all { it.name == ".nomedia" })
+            }
+            Vault.wipe(c)
+            check(checkNotNull(Vault.root(c).listFiles()).isEmpty())
+            SealBox.wipe(c)
+            val store = Db.get(c).store
+            check(store.eraseSensitive())
+            Keyring.destroy()
+            check(!Keyring.configured)
+            for (name in listOf("secure/sealbox.pub", "secure/sealbox.key", "secure/bio", "crash.txt")) {
+                val f = java.io.File(c.filesDir, name)
+                check(!f.exists() || f.delete())
+            }
+            Keyring.guard.setErase(false)
+            Keyring.guard.resetAfterErase()
+            SecurePrefs.finishErasure(c)
+            locked.value = false
+        } catch (_: Throwable) {
+            SecurePrefs.requireRecovery()
+            locked.value = true
+        }
     }
 
     fun describe(r: Keyring.Result): String { val w = word; return when (r) {
         is Keyring.Result.Ok -> ""
+        is Keyring.Result.Unavailable -> "Swarm Pro could not verify the lock. Unlock the phone, then try again. No attempt was counted."
         is Keyring.Result.Wrong -> if (r.waitMs > 0) "That $w isn't right. Wait ${Guard.describe(r.waitMs)} before trying again." else "That $w isn't right. Try again."
         is Keyring.Result.Wait -> "Too many wrong ${w}s. Try again in ${Guard.describe(r.waitMs)}."
         is Keyring.Result.Erased -> "Too many wrong ${w}s. Swarm Pro has erased its private files."
@@ -323,7 +418,7 @@ fun LockScreen() {
         }
         checking = true
         scope.launch {
-            val r = withContext(Dispatchers.Default) { try { AppLock.tryPin(p, layerKey) } finally { layerKey?.fill(0) } }
+            val r = withContext(Dispatchers.Default) { try { AppLock.tryPin(p, layerKey) } catch (_: Exception) { Keyring.Result.Unavailable } finally { layerKey?.fill(0) } }
             checking = false; pin = ""
             note = AppLock.describe(r)
             when (r) {
@@ -400,7 +495,7 @@ fun LockScreen() {
         }
     }
     if (eraseAsk) uk.jj.swarm.ui.ChoiceDialog("Erase and start again?", "Cancel", "Erase", { eraseAsk = false }, { eraseAsk = false; scope.launch { withContext(Dispatchers.Default) { AppLock.eraseAll() } } }) {
-        Text("Swarm Pro erases the vault, your private downloads (with their torrents) and your search and play history, then turns the app lock off. Files in your gallery and torrents saved in public folders are not touched. Nothing erased can be got back.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
+        Text("This permanently deletes your vault, private downloads, search and play history, feeds, sources and stored credentials. It resets the app lock. Public files remain. You must review your network settings before connecting again.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
     }
 }
 
@@ -444,13 +539,14 @@ fun SetPinDialog(onDone: (String, Boolean) -> Unit, onCancel: () -> Unit) {
     fun ok(t: String) = if (password) t.length <= 64 && !t.contains('\n') else t.length <= 12 && t.all(Char::isDigit)
     val kb = androidx.compose.foundation.text.KeyboardOptions(keyboardType = if (password) androidx.compose.ui.text.input.KeyboardType.Password else androidx.compose.ui.text.input.KeyboardType.NumberPassword, autoCorrectEnabled = false)
     val vt = if (shown) androidx.compose.ui.text.input.VisualTransformation.None else androidx.compose.ui.text.input.PasswordVisualTransformation()
-    AlertDialog(onDismissRequest = onCancel, title = { Text(if (password) "Choose a password" else "Choose a PIN") }, text = {
+    AlertDialog(properties = androidx.compose.ui.window.DialogProperties(securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn),
+        onDismissRequest = onCancel, title = { Text(if (password) "Choose a password" else "Choose a PIN") }, text = {
         Column {
             if (chipOk) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(!password, { if (password) { password = false; first = ""; second = ""; err = "" } }, label = { Text("PIN") })
                 FilterChip(password, { if (!password) { password = true; first = ""; second = ""; err = "" } }, label = { Text("Password") })
             }
-            else Text("This phone's security chip could not be used, so the lock is protected by the password alone. A PIN would be too easy to guess here, so only a password can be set. Make it long. Swarm Pro tries the chip again every time you unlock.",
+            else Text("Android Keystore is currently unavailable. Close and try again after unlocking the phone.",
                 fontSize = 13.sp, color = MaterialTheme.colorScheme.error)
             Text((if (password) "6 to 64 characters: letters, numbers, spaces or symbols. Longer is safer." else "4 to 12 numbers; 6 or more is safer.") +
                 " It is also the key to your vault. There's no way to get it back if you forget it: only clearing Swarm Pro's data in Android Settings, which deletes the vault and your private downloads. Pick one you'll remember.",
@@ -464,7 +560,7 @@ fun SetPinDialog(onDone: (String, Boolean) -> Unit, onCancel: () -> Unit) {
             if (err.isNotEmpty()) Text(err, color = MaterialTheme.colorScheme.error, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
         }
     }, confirmButton = {
-        TextButton(onClick = {
+        TextButton(enabled = chipOk, onClick = {
             err = when {
                 password && first.length < 6 -> "Use at least 6 characters"
                 password && first.isBlank() -> "Use letters, numbers or symbols, not only spaces"
@@ -486,19 +582,28 @@ fun ConfirmItsYou(onOk: () -> Unit, onCancel: () -> Unit) {
     val ctx = LocalContext.current
     val act = ctx as? FragmentActivity
     val scope = rememberCoroutineScope()
+    val session = remember { Keyring.epoch }
+    var present by remember { mutableStateOf(true) }
+    DisposableEffect(Unit) { onDispose { present = false } }
+    fun accept() {
+        if (present && !SecurePrefs.networkBlocked && !AppLock.locked.value &&
+            Keyring.epoch == session && (!Prefs.lockOn || Keyring.unlocked)) onOk()
+        else if (present) onCancel()
+    }
     var askPin by remember { mutableStateOf(!(Prefs.lockBio && BioKey.enrolled(ctx) && AppLock.strongBiometric(ctx) && act != null)) }
     LaunchedEffect(Unit) {
-        if (!Prefs.lockOn) { onOk(); return@LaunchedEffect }
-        if (!askPin && act != null) AppLock.confirmBiometric(act, onOk) { askPin = true }
+        if (!Prefs.lockOn) { accept(); return@LaunchedEffect }
+        if (!askPin && act != null) AppLock.confirmBiometric(act, { accept() }) { askPin = true }
     }
     if (!Prefs.lockOn || !askPin) return
     var pin by remember { mutableStateOf("") }
     var err by remember { mutableStateOf("") }
     var checking by remember { mutableStateOf(false) }
-    AlertDialog(onDismissRequest = { if (!checking) onCancel() }, title = { Text("Confirm it's you") }, text = {
+    AlertDialog(properties = androidx.compose.ui.window.DialogProperties(securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn),
+        onDismissRequest = { if (!checking) onCancel() }, title = { Text("Confirm it's you") }, text = {
         Column {
             val password = AppLock.isPassword
-            Text("Enter your Swarm Pro ${AppLock.word} to take this file out.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Enter your Swarm Pro ${AppLock.word} to confirm this action.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             OutlinedTextField(pin, { if (if (password) it.length <= 64 && !it.contains('\n') else it.length <= 12 && it.all(Char::isDigit)) pin = it; err = "" }, label = { Text(if (password) "Password" else "PIN") }, singleLine = true, enabled = !checking,
                 visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                 keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = if (password) androidx.compose.ui.text.input.KeyboardType.Password else androidx.compose.ui.text.input.KeyboardType.NumberPassword, autoCorrectEnabled = false), modifier = Modifier.fillMaxWidth().padding(top = 10.dp))
@@ -509,9 +614,11 @@ fun ConfirmItsYou(onOk: () -> Unit, onCancel: () -> Unit) {
         TextButton(enabled = !checking && pin.length >= (if (AppLock.isPassword) 6 else 4), onClick = {
             checking = true
             scope.launch {
-                val r = withContext(Dispatchers.Default) { Keyring.verify(pin) { AppLock.eraseAll() } }
+                val r = withContext(Dispatchers.Default) {
+                    try { Keyring.verify(pin) { AppLock.eraseAll() } } catch (_: Exception) { Keyring.Result.Unavailable }
+                }
                 checking = false
-                if (r is Keyring.Result.Ok) onOk() else if (r is Keyring.Result.Erased) onCancel() else { err = AppLock.describe(r); pin = "" }
+                if (r is Keyring.Result.Ok) accept() else if (r is Keyring.Result.Erased) onCancel() else { err = AppLock.describe(r); pin = "" }
             }
         }) { Text("Confirm") }
     }, dismissButton = { TextButton(enabled = !checking, onClick = onCancel) { Text("Cancel") } })

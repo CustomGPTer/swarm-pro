@@ -21,7 +21,6 @@ import org.robolectric.annotation.Config
 import uk.jj.swarm.engine.Engine
 import uk.jj.swarm.engine.Net
 import uk.jj.swarm.engine.PlainHttp
-import uk.jj.swarm.engine.VpnCheck
 import uk.jj.swarm.engine.VpnGuard
 import uk.jj.swarm.engine.WebGate
 import uk.jj.swarm.search.Http
@@ -45,9 +44,7 @@ class Release17Test {
         Prefs.setI("vpnMode", 1); Prefs.setB("vpnPauseOnDrop", true); Prefs.setB("vpnBind", false); Prefs.setB("proxyOn", false)
         Prefs.setB("vpnUser", false); Prefs.setBQuiet("vpnHold", false); Prefs.setBQuiet("vpnHoldWait", false)
         Net.connected = true; Net.vpn = false; Net.vpnRaw = false; Net.vpnIface = null
-        VpnCheck.state = 0; VpnCheck.checking = false
         VpnGuard.restartForTest(); VpnGuard.carryOn(); VpnGuard.restartForTest()
-        WebGate.init(ctx)
     }
 
     @Test fun httpAddressesOutsideTheHomeNetworkAreFlagged() {
@@ -70,23 +67,25 @@ class Release17Test {
         catch (e: WebGate.Blocked) { }
         assertEquals(-1, Http.get("https://example.com/").code)
         Net.vpn = true
-        assertNull(WebGate.reason())
+        assertTrue("Android must also supply an interface", VpnGuard.blocking())
+        Net.vpnIface = "tun0"
+        assertFalse(VpnGuard.blocking())
     }
 
     @Test fun lockToTheVpnStopsSearchesWithNoVpn() {
         Prefs.setB("vpnBind", true)
         assertTrue(WebGate.reason()!!.startsWith("Lock traffic to the VPN"))
         Net.vpn = true; Net.vpnIface = "tun0"
-        assertNull(WebGate.reason())
+        assertFalse(VpnGuard.blocking())
     }
 
     @Test fun aVpnYouUseIsWaitedForAtStartUntilYouSayYouDontUseOne() {
-        // A VPN that hides your address is seen: it's remembered.
-        VpnCheck.state = 1; Net.vpn = true; Net.vpnRaw = true
+        // An Android VPN is remembered locally. No external IP check is needed.
+        Net.vpn = true; Net.vpnRaw = true
         VpnGuard.update(ctx)
         assertTrue(Prefs.vpnUser)
         // Swarm Pro starts again (the phone restarted) before the VPN is back: everything waits, searching too.
-        Net.vpn = false; Net.vpnRaw = false; VpnCheck.state = 0
+        Net.vpn = false; Net.vpnRaw = false
         VpnGuard.restartForTest(); VpnGuard.update(ctx)
         assertTrue(VpnGuard.holding.value); assertTrue(VpnGuard.waiting); assertTrue(VpnGuard.blocking())
         assertTrue(WebGate.reason()!!.contains("waiting for the VPN you normally use"))
@@ -96,32 +95,35 @@ class Release17Test {
         VpnGuard.restartForTest(); VpnGuard.update(ctx)
         assertTrue(VpnGuard.holding.value)
         // The VPN connects: it carries on by itself.
-        VpnCheck.state = 1; Net.vpn = true; Net.vpnRaw = true; VpnGuard.update(ctx)
+        Net.vpn = true; Net.vpnRaw = true; VpnGuard.update(ctx)
         assertFalse(VpnGuard.holding.value)
         // I don't use a VPN any more: forgotten, so no waiting next time.
+        Net.vpn = false; Net.vpnRaw = false; VpnGuard.update(ctx)
         VpnGuard.noVpnAnyMore()
         assertFalse(Prefs.vpnUser)
-        Net.vpn = false; Net.vpnRaw = false; VpnCheck.state = 0
+        Net.vpn = false; Net.vpnRaw = false
         VpnGuard.restartForTest(); VpnGuard.update(ctx)
-        assertFalse(VpnGuard.holding.value); assertNull(WebGate.reason())
+        assertFalse(VpnGuard.holding.value); assertFalse(VpnGuard.blocking())
     }
 
     @Test fun aDropStillPausesAndSaysWhy() {
-        VpnCheck.state = 1; Net.vpn = true; Net.vpnRaw = true; VpnGuard.update(ctx)
+        Net.vpn = true; Net.vpnRaw = true; VpnGuard.update(ctx)
         Net.vpn = false; Net.vpnRaw = false; VpnGuard.update(ctx)
         assertTrue(VpnGuard.holding.value); assertFalse(VpnGuard.waiting)
         assertEquals("your VPN disconnected", WebGate.reason())
         assertTrue(Engine.VPN_WAIT.startsWith("Waiting for your VPN"))
     }
 
-    @Test fun aVpnThatDoesntHideYouIsNeverRememberedAsYourVpn() {
-        VpnCheck.state = 2
-        assertTrue(VpnCheck.leaky); assertFalse(VpnCheck.trusted)
-        Net.vpnRaw = true; Net.vpn = false   // what Net.refresh does with a leaky VPN
-        VpnGuard.update(ctx)
-        assertFalse(Prefs.vpnUser)
-        VpnCheck.state = 3   // couldn't tell: given the benefit of the doubt
-        assertTrue(VpnCheck.trusted)
+    @Test fun incompleteProxyNeverFallsBackToDirect() {
+        Prefs.setB("proxyOn", true)
+        Prefs.setS("proxyHost", "")
+        assertNotNull(WebGate.reason())
+        assertTrue(runCatching { WebGate.selector.select(URI("https://example.com/")) }.exceptionOrNull() is WebGate.Blocked)
+        Prefs.setS("proxyHost", "proxy.example.net")
+        for (port in listOf("0", "-1", "65536", "not a port")) {
+            Prefs.setS("proxyPort", port)
+            assertTrue(runCatching { WebGate.selector.select(URI("https://example.com/")) }.exceptionOrNull() is WebGate.Blocked)
+        }
     }
 
     @Test fun webRequestsUseTheSocksProxyAndLeaveNameLookUpsToIt() {
@@ -155,16 +157,16 @@ class Release17Test {
         assertTrue(File(dir, "Later.torrent.added").exists())
     }
 
-    @Test fun sharedCopiesLiveInInternalStorageAndTheOldFolderIsEmptied() {
+    @Test fun legacyCopiesAreRemovedAndCacheIsNeverShared() {
         val old = File(ctx.getExternalFilesDir(null), ".share").apply { mkdirs() }
         File(old, "Film.mkv").writeText("plain")
         val now = File(ctx.cacheDir, "share").apply { mkdirs() }
         File(now, "Song.mp3").writeText("plain")
         VaultActions.clearShared(ctx)
         assertFalse(old.exists())
-        assertTrue(now.listFiles()!!.isEmpty())
+        assertTrue(!now.exists() || now.listFiles()!!.isEmpty())
         val paths = ctx.resources.getXml(R.xml.file_paths).let { x -> val out = ArrayList<String>(); while (x.next() != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) if (x.eventType == org.xmlpull.v1.XmlPullParser.START_TAG && x.name == "cache-path") out += x.getAttributeValue(null, "path"); out }
-        assertEquals(listOf("share/"), paths)
+        assertTrue(paths.isEmpty())
     }
 
     @Test fun translatedTitlesAreStoredEncrypted() {
@@ -179,26 +181,25 @@ class Release17Test {
         raw.forEach { r -> assertTrue(r.startsWith("h:")); assertFalse(r.contains("War") || r.contains("Война") || r.contains("Spirited") || r.contains("Old")) }
     }
 
-    @Test fun aVpnBeingCheckedCarriesNothingForPeopleWhoRelyOnTheVpn() {
-        VpnCheck.checking = true; Net.vpnRaw = true; Net.vpn = true
-        assertFalse(VpnCheck.holdingForCheck())          // a polite-notice user who has never used a VPN isn't held
-        Prefs.setI("vpnMode", 2)
-        assertTrue(VpnCheck.holdingForCheck()); assertTrue(VpnGuard.blocking())
-        assertTrue(WebGate.reason()!!.contains("checking that your VPN hides your address"))
-        Prefs.setI("vpnMode", 1); Prefs.setB("vpnUser", true)
-        assertTrue(VpnCheck.holdingForCheck())
-        VpnCheck.checking = false
-        assertFalse(VpnCheck.holdingForCheck())
+    @Test fun routeEpochInvalidatesWaitingBrowsersAndWorkers() {
+        val e = WebGate.epoch
+        var count = 0
+        WebGate.observe { count++ }.use { WebGate.invalidate() }
+        WebGate.invalidate()
+        assertTrue(WebGate.epoch > e)
+        assertEquals(1, count)
+        assertFalse(uk.jj.swarm.engine.WebProxy.allowed())
     }
 
-    @Test fun anAdBlockerVpnDoesntLookLikeAVpnThatDropped() {
-        // Never used a VPN; an ad blocker's VPN connects, is checked, and turns out not to hide the address.
-        Net.vpnRaw = true; Net.vpn = true; VpnCheck.checking = true
-        VpnGuard.update(ctx)                                     // still being checked: not counted
-        VpnCheck.checking = false; VpnCheck.state = 2; Net.vpn = false
-        VpnGuard.update(ctx)
-        assertFalse(VpnGuard.holding.value); assertFalse(Prefs.vpnUser)
-        assertNull(WebGate.reason())                             // polite notice: nothing held, the notice says why
+    @Test fun oldOptOutCannotRearmDirectTraffic() {
+        Prefs.setI("vpnMode", 0)
+        Prefs.setB("vpnPauseOnDrop", false)
+        Net.vpn = true; Net.vpnIface = "tun0"; VpnGuard.update(ctx)
+        Net.vpn = false; Net.vpnIface = null; VpnGuard.update(ctx)
+        assertTrue(VpnGuard.holding.value)
+        VpnGuard.restartForTest(); VpnGuard.update(ctx)
+        assertTrue(VpnGuard.blocking())
+        assertNotNull(WebGate.reason())
     }
 
     @Test fun trackerLookUpsAreSkippedWithAProxyBecauseTheyCantGoThroughIt() {

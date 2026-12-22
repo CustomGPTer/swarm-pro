@@ -7,9 +7,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.media.MediaScannerConnection
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
@@ -134,114 +131,6 @@ class PieceCache(val hash: String, private val numPieces: Int) {
     }
 }
 
-object Net {
-    @Volatile var connected = false
-    @Volatile var metered = false
-    /** A VPN that hides your address is on. 1.7: one that doesn't ([VpnCheck]) counts as no VPN. */
-    @Volatile var vpn = false
-    /** 1.7: any VPN-type app is on, including ad blockers and firewalls that don't hide your address. */
-    @Volatile var vpnRaw = false
-    /** Swarm Pro: the VPN's network interface (tun0 and the like), for Lock traffic to the VPN. */
-    @Volatile var vpnIface: String? = null
-    private var cm: ConnectivityManager? = null
-
-    fun init(ctx: Context) {
-        if (cm != null) return
-        val c = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        cm = c
-        VpnCheck.attach(ctx)
-        refresh()
-        try {
-            c.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) = refresh()
-                override fun onLost(network: Network) = refresh()
-                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = refresh()
-            })
-        } catch (e: Exception) { Log.w("Swarm Pro", "net callback", e) }
-    }
-
-    @Synchronized fun refresh() {
-        val c = cm ?: return
-        try {
-            val n = c.activeNetwork
-            val caps = if (n != null) c.getNetworkCapabilities(n) else null
-            connected = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            val wasMetered = metered
-            metered = connected && c.isActiveNetworkMetered
-            val was = vpn
-            vpnRaw = caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-            VpnCheck.seen(c, vpnRaw, n, connected)
-            vpn = vpnRaw && !VpnCheck.leaky
-            val name = if (vpn && n != null) try { c.getLinkProperties(n)?.interfaceName } catch (e: Exception) { null } else null
-            if (name != vpnIface) { vpnIface = name; if (Prefs.vpnBind) Prefs.tick.value++ }   // re-applies the engine settings
-            // 1.7: opening a port on the router and local discovery depend on the VPN and the kind of network.
-            if ((was != vpn || wasMetered != metered) && Prefs.portBoost) Prefs.tick.value++
-            // Swarm Pro: act on a dropped VPN at once, not on the next once-a-second check.
-            if (was && !vpn) Engine.onVpnLost()
-        } catch (e: Exception) { Log.w("Swarm Pro", "net refresh", e) }
-    }
-}
-
-/**
- * Swarm Pro: pauses everything when a VPN that was on disconnects, and carries on when it is back.
- * The hold survives Swarm Pro being closed and reopened. "Carry on without VPN" lifts it until a VPN is next seen.
- *
- * 1.7: Swarm Pro remembers that you use a VPN (the first time a VPN that hides your address is seen). From then on it
- * also waits for the VPN whenever it starts, or the phone restarts, without one: nothing connects until it's on.
- * "I don't use a VPN any more" forgets it.
- */
-object VpnGuard {
-    val holding = MutableStateFlow(false)
-    /** True while waiting for the VPN you normally use (rather than paused after a drop). */
-    @Volatile var waiting = false; private set
-    @Volatile private var last: Boolean? = null
-    @Volatile private var loaded = false
-    /** "Carry on without VPN" was tapped: no hold until a VPN is next seen. */
-    @Volatile private var skip = false
-    private const val ID = 7701
-
-    @Synchronized fun update(ctx: Context) {
-        if (!loaded) { loaded = true; holding.value = Prefs.getB("vpnHold", false); waiting = Prefs.getB("vpnHoldWait", false) }
-        // 1.7.1: a VPN that just connected and is still being checked isn't counted yet, either way, so a VPN app
-        // that turns out not to hide your address doesn't look like a VPN that came and then dropped.
-        if (Net.vpnRaw && VpnCheck.checking) return
-        val v = Net.vpn
-        val prev = last
-        last = v
-        if (v) { skip = false; if (!Prefs.vpnUser && VpnCheck.trusted) Prefs.setBQuiet("vpnUser", true) }
-        val active = Prefs.vpnMode != 0 && Prefs.vpnPauseOnDrop
-        if (!active) { if (holding.value) set(false, false); return }
-        if (prev == true && !v && !holding.value && !skip) {
-            set(true, false)
-            // 1.7.1: a VPN app that turned out not to hide your address has its own notification (VpnCheck).
-            if (!(Net.vpnRaw && VpnCheck.leaky)) Notify.alert(ctx, ID, "VPN disconnected: Swarm Pro has paused", "Every download and seed is paused so your IP address isn't shown to other peers. Searching is paused too. They carry on by themselves when your VPN is back.", Notify.CH_VPN)
-        } else if (!v && !holding.value && !skip && Prefs.vpnUser && Net.connected && !VpnCheck.checking) {
-            set(true, true)
-            Notify.alert(ctx, ID, "Waiting for your VPN", "You normally use a VPN, so Swarm Pro won't connect or search until it's on. Open Swarm Pro to carry on without it, or to tell it you don't use a VPN any more.", Notify.CH_VPN)
-        } else if (v && holding.value) {
-            set(false, false)
-            Notify.alert(ctx, ID, "VPN connected: Swarm Pro has carried on", "Your VPN is connected, so downloads, seeding and searching have started again.", Notify.CH_VPN)
-        }
-    }
-
-    /** True when the VPN settings say nothing should go out right now (Strict mode, Lock to the VPN, a drop, or waiting). */
-    fun blocking(): Boolean = (Prefs.vpnMode == 2 && !Net.vpn) || (Prefs.vpnBind && Net.vpnIface == null) || holding.value || VpnCheck.holdingForCheck()
-
-    /** Lifts the hold without a VPN, until a VPN is next seen. */
-    fun carryOn() { skip = true; set(false, false) }
-
-    /** For the PC tests: as if Swarm Pro had just started. */
-    internal fun restartForTest() { last = null; loaded = false; skip = false }
-
-    /** 1.7: forgets that you use a VPN, so Swarm Pro no longer waits for one when it starts. */
-    fun noVpnAnyMore() { Prefs.setB("vpnUser", false); skip = true; set(false, false) }
-
-    private fun set(on: Boolean, wait: Boolean) {
-        holding.value = on; waiting = on && wait
-        try { Prefs.setBQuiet("vpnHold", on); Prefs.setBQuiet("vpnHoldWait", on && wait) } catch (e: Exception) { }
-    }
-}
-
 /** Swarm Pro: whether the second speed limits apply right now. Kept outside [Engine] so it can be checked without the torrent library. */
 object AltSpeed {
     fun active(hour: Int = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)): Boolean {
@@ -324,28 +213,40 @@ object Engine {
 
     val isStarted get() = startedFlag.get()
 
+    private val routeLock = Any()
+    @Volatile private var appliedRoute = -1L
+    @Volatile private var sessionMuted = true
+    @Volatile private var demandUntil = 0L
+
     fun start(ctx: Context) {
+        Prefs.init(ctx.applicationContext)
+        if (Prefs.recoveryRequired || BackgroundTransfers.stopped() || stopping) return
         if (!startedFlag.compareAndSet(false, true)) return
         app = ctx.applicationContext
         Prefs.init(app)
         db = Db.get(app)
         resumeDir = File(app.filesDir, "resume").apply { mkdirs() }
         History.init(db)
-        Net.init(app); Power.refresh(app)
+        Net.interruptEngine = ::interruptTraffic
+        WebGate.init(app); Power.refresh(app)
         scope.launch(Dispatchers.IO) {
             try {
                 val stateFile = File(app.filesDir, "session.state")
                 val params = try { if (stateFile.exists()) SessionParams(uk.jj.swarm.secure.SecureFiles.read(app, stateFile)) else SessionParams() } catch (e: Throwable) { SessionParams() }
-                // 1.7.1: the VPN rules are looked at before the session starts, so nothing (not even the DHT) connects
-                // in the moment between starting and the first check.
-                try { VpnGuard.update(app) } catch (e: Throwable) { }
-                params.settings = settingsPack()
+                // Start isolated. Restored torrents stay paused until a valid route has been applied.
+                params.settings = settingsPack(true)
                 try { params.setPosixDiskIO() } catch (e: Throwable) { }
-                sm.addListener(listener)
-                sm.start(params)
-                lastPrefsTick = Prefs.tick.value
-                try { gate() } catch (e: Throwable) { Log.w(TAG, "first gate", e) }
+                synchronized(routeLock) {
+                    if (stopping || Prefs.recoveryRequired) return@launch
+                    sm.addListener(listener)
+                    sm.start(params)
+                    sm.pause()
+                    sessionMuted = true
+                }
+                if (stopping || Prefs.recoveryRequired) return@launch
                 restore()
+                if (stopping || Prefs.recoveryRequired) return@launch
+                gate()
                 // Swarm Pro 1.2: encrypt any resume files and session state left plain by 1.1.3 and earlier.
                 try { uk.jj.swarm.secure.SecureFiles.upgrade(app, (resumeDir.listFiles()?.toList() ?: emptyList()) + listOf(File(app.filesDir, "session.state"), pendingFile())) } catch (e: Throwable) { Log.w(TAG, "encrypt old files", e) }
                 try { Blocklist.applyCached(app) } catch (e: Throwable) { Log.w(TAG, "blocklist", e) }
@@ -358,44 +259,43 @@ object Engine {
         }
     }
 
-    fun settingsPack(): SettingsPack {
+    fun settingsPack(isolate: Boolean = false): SettingsPack {
         val sp = SettingsPack()
         val port = Prefs.port
         sp.setString(settings_pack.string_types.user_agent.swigValue(), "Swarm/" + uk.jj.swarm.BuildConfig.VERSION_NAME)
         val p = if (port in 1024..65535) port else 0
-        val iface = Net.vpnIface
-        if (Prefs.vpnBind && iface != null) {
-            // Swarm Pro: torrent traffic only through the VPN's own connection, so nothing can leave on the normal one.
-            sp.listenInterfaces("$iface:$p")
-            sp.setString(settings_pack.string_types.outgoing_interfaces.swigValue(), iface)
-        } else if (Prefs.vpnBind) {
-            // Locked to the VPN but none is connected: tie the engine to the phone's own loopback, which can't reach the internet.
-            sp.listenInterfaces("127.0.0.1:$p")
-            sp.setString(settings_pack.string_types.outgoing_interfaces.swigValue(), "lo")
-        } else {
-            sp.listenInterfaces("0.0.0.0:$p,[::]:$p")
-            sp.setString(settings_pack.string_types.outgoing_interfaces.swigValue(), "")
+        val proxy = if (isolate) null else ProxySettings.read()
+        val offline = isolate || !routeAllowed() || proxy?.valid == false
+        val iface = when {
+            offline -> "lo"
+            Net.vpn -> checkNotNull(Net.vpnIface)
+            else -> ""
         }
-        // Swarm Pro: optional SOCKS5 proxy for peers, trackers and names.
-        if (Prefs.proxyOn && Prefs.proxyHost.isNotBlank() && Prefs.proxyPort in 1..65535) {
-            val pw = Prefs.proxyUser.isNotBlank()
+        sp.listenInterfaces(when {
+            offline -> "127.0.0.1:$p"
+            iface.isNotBlank() -> "$iface:$p"
+            else -> "0.0.0.0:$p,[::]:$p"
+        })
+        sp.setString(settings_pack.string_types.outgoing_interfaces.swigValue(), iface)
+        if (!offline && proxy != null) {
+            val pw = proxy.user.isNotBlank()
             sp.setInteger(settings_pack.int_types.proxy_type.swigValue(), (if (pw) settings_pack.proxy_type_t.socks5_pw else settings_pack.proxy_type_t.socks5).swigValue())
-            sp.setString(settings_pack.string_types.proxy_hostname.swigValue(), Prefs.proxyHost.trim())
-            sp.setInteger(settings_pack.int_types.proxy_port.swigValue(), Prefs.proxyPort)
-            sp.setString(settings_pack.string_types.proxy_username.swigValue(), Prefs.proxyUser.trim())
-            sp.setString(settings_pack.string_types.proxy_password.swigValue(), Prefs.proxyPass)
+            sp.setString(settings_pack.string_types.proxy_hostname.swigValue(), proxy.host)
+            sp.setInteger(settings_pack.int_types.proxy_port.swigValue(), proxy.port)
+            sp.setString(settings_pack.string_types.proxy_username.swigValue(), proxy.user)
+            sp.setString(settings_pack.string_types.proxy_password.swigValue(), proxy.password)
             sp.setBoolean(settings_pack.bool_types.proxy_hostnames.swigValue(), true)
             sp.setBoolean(settings_pack.bool_types.proxy_peer_connections.swigValue(), true)
             sp.setBoolean(settings_pack.bool_types.proxy_tracker_connections.swigValue(), true)
         } else {
             sp.setInteger(settings_pack.int_types.proxy_type.swigValue(), settings_pack.proxy_type_t.none.swigValue())
+            sp.setString(settings_pack.string_types.proxy_hostname.swigValue(), "")
+            sp.setString(settings_pack.string_types.proxy_username.swigValue(), "")
+            sp.setString(settings_pack.string_types.proxy_password.swigValue(), "")
         }
-        // 1.7.1: the DHT is only switched on here when the VPN rules allow traffic; gate() starts and stops it after that.
-        sp.setEnableDht(!VpnGuard.blocking())
-        // 1.7: local discovery tells everyone on the same Wi-Fi which torrents are running, and UPnP / NAT-PMP ask the
-        // router to open a port on your real address. All three are off unless "Faster connections on home Wi-Fi" is
-        // on, and even then only on Wi-Fi with no VPN, no proxy and the engine not locked to a VPN.
-        val boost = Prefs.portBoost && Net.connected && !Net.metered && !Net.vpnRaw && !Prefs.vpnBind && !Prefs.proxyOn
+        // On a new route, defer peer discovery until the native session has acknowledged its bindings.
+        sp.setEnableDht(!offline && !sessionMuted && wantsDht())
+        val boost = !offline && Prefs.portBoost && Net.wifiTrusted && proxy == null && !Net.vpnRaw && !Prefs.vpnBind
         sp.setEnableLsd(boost)
         sp.setBoolean(settings_pack.bool_types.enable_upnp.swigValue(), boost)
         sp.setBoolean(settings_pack.bool_types.enable_natpmp.swigValue(), boost)
@@ -412,7 +312,7 @@ object Engine {
         // The DHT's own speed cap is 8 KB/s by default, which starves the crawler's look-ups. This is a ceiling, not a target.
         val dht = uk.jj.swarm.Dht.now
         sp.setInteger(settings_pack.int_types.dht_upload_rate_limit.swigValue(), dht.dhtKb * 1000)
-        sp.setString(settings_pack.string_types.dht_bootstrap_nodes.swigValue(), uk.jj.swarm.Dht.BOOTSTRAP)
+        sp.setString(settings_pack.string_types.dht_bootstrap_nodes.swigValue(), if (offline) "" else uk.jj.swarm.Dht.BOOTSTRAP)
         // A larger routing table (bigger buckets near this node) on the higher DHT steps: more nodes held, more of the DHT seen.
         sp.setBoolean(settings_pack.bool_types.dht_extended_routing_table.swigValue(), Prefs.dhtLevel >= 3)
         // Ask more nodes at once on each lookup on the higher steps. libtorrent's default is 5.
@@ -479,7 +379,8 @@ object Engine {
     }
 
     /** Adds a magnet link. Returns the info-hash, or null if the link is not valid. [only] limits it to those files. */
-    fun addMagnet(uri: String, source: String = "", only: Set<String>? = null): String? {
+    fun addMagnet(uri: String, source: String = "", only: Set<String>? = null, allowPublicTrackers: Boolean = true): String? {
+        if (stopping || Prefs.recoveryRequired) return null
         return try {
             val p = AddTorrentParams.parseMagnetUri(uri.trim())
             val hash = p.infoHashes.best.toHex()
@@ -488,7 +389,7 @@ object Engine {
             restoring.remove(hash); goneWhileLoading.remove(hash)
             sm.find(p.infoHashes.best)?.let { tmp -> if (tmp.isValid) { sm.remove(tmp, SessionHandle.DELETE_FILES); Thread.sleep(400) } }
             p.savePath = baseDir().absolutePath
-            if (Prefs.addTrackers) p.trackers = (p.trackers + Prefs.trackerList()).distinct()
+            if (allowPublicTrackers && Prefs.addTrackers) p.trackers = (p.trackers + Prefs.trackerList()).distinct()
             if (Prefs.sequentialDefault) p.flags = p.flags.or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
             val row = TRow(hash, p.name?.takeIf { it.isNotBlank() } ?: Magnet.name(uri) ?: "Fetching details…", System.currentTimeMillis(), false, false, false, false, false, source)
             reg[hash] = row; db.saveTorrent(row)
@@ -501,7 +402,8 @@ object Engine {
         } catch (t: Throwable) { Log.w(TAG, "addMagnet", t); null }
     }
 
-    fun addTorrentBytes(bytes: ByteArray, source: String = "", seedFrom: File? = null, only: Set<String>? = null): String? {
+    fun addTorrentBytes(bytes: ByteArray, source: String = "", seedFrom: File? = null, only: Set<String>? = null, allowPublicTrackers: Boolean = true): String? {
+        if (stopping || Prefs.recoveryRequired) return null
         return try {
             val ti = TorrentInfo.bdecode(bytes)
             val hash = ti.infoHash().toHex()
@@ -514,7 +416,7 @@ object Engine {
             if (seedFrom != null) { p.savePath = seedFrom.absolutePath; sorted = true }
             else if (Prefs.autoSort) { p.savePath = File(baseDir(), folderFor(ti)).apply { mkdirs() }.absolutePath; sorted = true }
             else { p.savePath = baseDir().absolutePath; sorted = true }
-            if (Prefs.addTrackers && !ti.isPrivate) p.trackers = (p.trackers + Prefs.trackerList()).distinct()
+            if (allowPublicTrackers && Prefs.addTrackers && !ti.isPrivate) p.trackers = (p.trackers + Prefs.trackerList()).distinct()
             if (Prefs.sequentialDefault) p.flags = p.flags.or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
             val row = TRow(hash, ti.name() ?: hash, System.currentTimeMillis(), false, false, seedFrom != null, sorted, false, source)
             reg[hash] = row; db.saveTorrent(row)
@@ -548,6 +450,8 @@ object Engine {
         return AddTorrentParams(sp)
     }
 
+    private fun wanted(r: TRow) = !r.userPaused && !(r.completed && (r.seedDone || BackgroundTransfers.bootOnly))
+
     private fun restore() {
         for (r in db.torrents()) reg[r.hash] = r
         for ((hash, idx, now) in db.movedFiles()) renamed.getOrPut(hash) { ConcurrentHashMap() }[idx] = now
@@ -558,21 +462,26 @@ object Engine {
                 val rf = File(resumeDir, "${r.hash}.resume")
                 val tf = File(resumeDir, "${r.hash}.torrent")
                 val mf = File(resumeDir, "${r.hash}.magnet")
-                if (rf.exists() || tf.exists() || mf.exists()) restoring.add(r.hash)
-                when {
-                    rf.exists() -> handle().asyncAddTorrent(paramsFromResume(uk.jj.swarm.secure.SecureFiles.read(app, rf)))
-                    tf.exists() -> {
-                        val p = AddTorrentParams(); p.torrentInfo = TorrentInfo.bdecode(uk.jj.swarm.secure.SecureFiles.read(app, tf)); p.savePath = baseDir().absolutePath
-                        handle().asyncAddTorrent(p)
+                val params = when {
+                    rf.exists() -> paramsFromResume(uk.jj.swarm.secure.SecureFiles.read(app, rf))
+                    tf.exists() -> AddTorrentParams().apply {
+                        torrentInfo = TorrentInfo.bdecode(uk.jj.swarm.secure.SecureFiles.read(app, tf))
+                        savePath = baseDir().absolutePath
                     }
-                    mf.exists() -> {
-                        val p = AddTorrentParams.parseMagnetUri(uk.jj.swarm.secure.SecureFiles.readText(app, mf)); p.savePath = baseDir().absolutePath
-                        handle().asyncAddTorrent(p)
+                    mf.exists() -> AddTorrentParams.parseMagnetUri(uk.jj.swarm.secure.SecureFiles.readText(app, mf)).apply {
+                        savePath = baseDir().absolutePath
                     }
+                    else -> continue
                 }
+                // The database records the user's most recent choice even when a process
+                // died before libtorrent could write matching fast-resume flags.
+                if (!wanted(r)) params.flags = params.flags.and_(TorrentFlags.AUTO_MANAGED.inv()).or_(TorrentFlags.PAUSED)
+                if (stopping || Prefs.recoveryRequired || BackgroundTransfers.stopped()) return
+                restoring.add(r.hash)
+                handle().asyncAddTorrent(params)
             } catch (t: Throwable) { restoring.remove(r.hash); Log.w(TAG, "restore ${r.hash}", t) }
         }
-        if (reg.values.any { !it.userPaused && !(it.completed && it.seedDone) }) { hadWork = true; TorrentService.sync(app, true) }
+        if (reg.values.any(::wanted)) { hadWork = true; TorrentService.sync(app, true) }
     }
 
     // ------------------------------------------------------------------ alerts
@@ -689,64 +598,113 @@ object Engine {
         return if (s == e) true else if (s < e) h in s until e else (h >= s || h < e)
     }
 
-    private fun gate() {
-        var reason: String? = null
-        val netBlock: Boolean
-        VpnGuard.update(app)
-        if (Prefs.vpnMode == 2 && !Net.vpn) { reason = "Strict mode: nothing connects until a VPN is on"; netBlock = true }
-        else if (Prefs.vpnBind && Net.vpnIface == null) { reason = "Locked to the VPN: waiting for a VPN to connect"; netBlock = true }
-        else if (VpnCheck.holdingForCheck()) { reason = VPN_CHECK; netBlock = true }
-        else if (VpnGuard.holding.value) { reason = if (Net.vpnRaw && VpnCheck.leaky) VPN_LEAKY else if (VpnGuard.waiting) VPN_WAIT else VPN_HOLD; netBlock = true }
-        else if (Net.connected && Prefs.wifiOnly && Net.metered) { reason = "Waiting for Wi-Fi"; netBlock = true }
-        else if (Net.connected && Net.metered && DataCap.reached()) { reason = "Mobile data limit reached for this month"; netBlock = true }
-        else {
-            netBlock = false
-            if (Prefs.batterySaver > 0 && !Power.charging && Power.level < Prefs.batterySaver) reason = "Battery saver: below ${Prefs.batterySaver}%"
-            else if (Prefs.chargingOnly && !Power.charging) reason = "Waiting for charger"
-            else if (Prefs.minFreeMb > 0 && reg.values.any { !it.completed && !it.userPaused } && freeBytes() < Prefs.minFreeMb * 1024L * 1024L)
-                reason = "Storage almost full: paused with less than ${Fmt.size(Prefs.minFreeMb * 1024L * 1024L)} free"
-            else if (Prefs.schedOn && !inWindow()) reason = "Outside scheduled hours (${Prefs.schedStart}:00–${Prefs.schedEnd}:00)"
+    const val VPN_HOLD = "Paused: your VPN disconnected. Transfers resume when it returns."
+    const val VPN_WAIT = "Waiting for your VPN. Transfers and searches are paused."
+    private const val ROUTE_FAILED = "Paused: unable to apply the protected connection. Retrying…"
+
+    private fun wantsDht() = Crawler.running.value || peeking.isNotEmpty() ||
+        System.currentTimeMillis() < demandUntil || reg.values.any(::wanted)
+
+    private fun routeAllowed(): Boolean = try {
+        !stopping && WebGate.reason() == null && !(Prefs.wifiOnly && Net.metered) && !(Net.metered && DataCap.reached())
+    } catch (_: Exception) { false }
+
+    fun networkAllowed() = !sessionMuted && appliedRoute == WebGate.epoch && routeAllowed()
+
+    /** Called on the network callback thread, even when the regular engine loop is busy. */
+    private fun interruptTraffic() {
+        synchronized(routeLock) {
+            sessionMuted = true
+            appliedRoute = -1L
+            lastPrefsTick = -1
+            blocked.value = "Paused: checking the network"
+            if (!stopping && sm.isRunning) {
+                runCatching { sm.pause() }
+                runCatching { if (sm.isDhtRunning) sm.stopDht() }
+                runCatching { sm.applySettings(settingsPack(true)) }
+            }
         }
-        vpnWarn.value = Prefs.vpnMode == 1 && Net.connected && !Net.vpn
-        if (reason != blocked.value) {
-            blocked.value = reason
-            if (reason != null) sm.pause() else sm.resume()
-        }
-        try {
-            if (netBlock && sm.isDhtRunning) sm.stopDht()
-            if (!netBlock && !sm.isDhtRunning) sm.startDht()
-        } catch (t: Throwable) { }
     }
 
-    const val VPN_HOLD = "Paused: your VPN disconnected. Everything carries on when it's back."
-    /** 1.7: waiting at start for the VPN you normally use. */
-    const val VPN_WAIT = "Waiting for your VPN. You normally use one, so nothing connects until it's on."
-    /** 1.7.1: a VPN app that doesn't hide your address is connected. */
-    const val VPN_LEAKY = "Paused: your VPN app isn't hiding your IP address. Connect a real VPN, or carry on without one."
-    /** 1.7.1: a few seconds while a VPN that just connected is checked. */
-    const val VPN_CHECK = "Checking that your VPN hides your address…"
-
-    /** Swarm Pro: called the moment the VPN goes. Pauses everything straight away; the next check takes it from there. */
-    fun onVpnLost() {
-        if (!isStarted) return
-        try {
-            VpnGuard.update(app)
-            if (VpnGuard.holding.value && sm.isRunning) { blocked.value = if (Net.vpnRaw && VpnCheck.leaky) VPN_LEAKY else if (VpnGuard.waiting) VPN_WAIT else VPN_HOLD; sm.pause(); if (sm.isDhtRunning) sm.stopDht() }
-        } catch (t: Throwable) { Log.w(TAG, "vpn lost", t) }
+    /** libtorrent applies settings on its own thread. Read them back before releasing
+     * a paused session. A mismatch (or no session) leaves it isolated for the next retry. */
+    private fun applyRoute(wanted: SettingsPack) {
+        sm.applySettings(wanted)
+        val actual = checkNotNull(sm.settings())
+        check(actual.listenInterfaces() == wanted.listenInterfaces())
+        for (key in listOf(settings_pack.string_types.outgoing_interfaces, settings_pack.string_types.proxy_hostname,
+                settings_pack.string_types.proxy_username, settings_pack.string_types.proxy_password)) {
+            check(actual.getString(key.swigValue()) == wanted.getString(key.swigValue()))
+        }
+        val proxyType = settings_pack.int_types.proxy_type.swigValue()
+        check(actual.getInteger(proxyType) == wanted.getInteger(proxyType))
+        if (wanted.getInteger(proxyType) != settings_pack.proxy_type_t.none.swigValue()) {
+            val port = settings_pack.int_types.proxy_port.swigValue()
+            check(actual.getInteger(port) == wanted.getInteger(port))
+            for (key in listOf(settings_pack.bool_types.proxy_peer_connections, settings_pack.bool_types.proxy_tracker_connections,
+                    settings_pack.bool_types.proxy_hostnames)) check(actual.getBoolean(key.swigValue()))
+        }
     }
 
-    /** True when the network rules allow any torrent traffic at all (used by the DHT crawler). */
-    fun networkAllowed(): Boolean = Net.connected && !(Prefs.wifiOnly && Net.metered) && !(Prefs.vpnMode == 2 && !Net.vpn) && !(Prefs.vpnBind && Net.vpnIface == null) && !VpnGuard.holding.value && !VpnCheck.holdingForCheck() && !(Net.metered && DataCap.reached())
+    private fun gate(recheckSpeed: Boolean = false) = synchronized(routeLock) {
+        if (stopping || !sm.isRunning) return@synchronized
+        try {
+            val epoch = WebGate.epoch
+            val pt = Prefs.tick.value
+            val reason = when {
+                Prefs.recoveryRequired -> "Paused: privacy settings need recovery"
+                Prefs.vpnMode == 2 && !Net.vpn -> "Strict mode: waiting for a VPN"
+                Prefs.vpnBind && (!Net.vpn || Net.vpnIface == null) -> "Locked to the VPN: waiting for a VPN to connect"
+                VpnGuard.holding.value -> if (VpnGuard.waiting) VPN_WAIT else VPN_HOLD
+                !routeAllowed() -> WebGate.reason()?.let { "Paused: $it" } ?:
+                    if (Prefs.wifiOnly && Net.metered) "Waiting for Wi-Fi" else "Mobile data limit reached for this month"
+                Prefs.batterySaver > 0 && !Power.charging && Power.level < Prefs.batterySaver -> "Battery saver: below ${Prefs.batterySaver}%"
+                Prefs.chargingOnly && !Power.charging -> "Waiting for charger"
+                Prefs.minFreeMb > 0 && reg.values.any { !it.completed && !it.userPaused } && freeBytes() < Prefs.minFreeMb * 1024L * 1024L ->
+                    "Storage almost full: paused with less than ${Fmt.size(Prefs.minFreeMb * 1024L * 1024L)} free"
+                Prefs.schedOn && !inWindow() -> "Outside scheduled hours (${Prefs.schedStart}:00–${Prefs.schedEnd}:00)"
+                else -> null
+            }
+            vpnWarn.value = Prefs.vpnMode != 2 && Net.connected && !Net.vpn
+            if (reason != null) {
+                if (!sessionMuted || blocked.value != reason) {
+                    sm.pause()
+                    sessionMuted = true
+                    appliedRoute = -1L
+                    if (sm.isDhtRunning) sm.stopDht()
+                    sm.applySettings(settingsPack(true))
+                }
+                blocked.value = reason
+                return@synchronized
+            }
+            if (epoch != appliedRoute || pt != lastPrefsTick || (recheckSpeed && altActive() != altApplied)) {
+                if (epoch != appliedRoute && !sessionMuted) { sm.pause(); sessionMuted = true }
+                applyRoute(settingsPack())
+                check(epoch == WebGate.epoch && routeAllowed() && pt == Prefs.tick.value)
+                lastPrefsTick = pt
+                appliedRoute = epoch
+            }
+            check(epoch == WebGate.epoch && routeAllowed())
+            if (sessionMuted) { sm.resume(); sessionMuted = false }
+            if (wantsDht()) { if (!sm.isDhtRunning) sm.startDht() }
+            else if (sm.isDhtRunning) sm.stopDht()
+            blocked.value = null
+        } catch (_: Throwable) {
+            // No successful revision recorded. The next tick must retry before resuming.
+            interruptTraffic()
+            blocked.value = ROUTE_FAILED
+        }
+    }
 
     private fun tick(n: Int) {
         if (!sm.isRunning) return
         val t0 = System.currentTimeMillis(); var t1 = t0; var t2 = t0; var t3 = t0
-        if (n % 10 == 0) { Net.refresh(); Power.refresh(app) }
-        val pt = Prefs.tick.value
-        if (pt != lastPrefsTick || (n % 20 == 0 && altActive() != altApplied)) { lastPrefsTick = pt; try { sm.applySettings(settingsPack()) } catch (t: Throwable) { Log.w(TAG, "apply", t) } }
+        Net.refresh()
+        if (n % 10 == 0) Power.refresh(app)
+        gate(n % 20 == 0)
+        if (Prefs.recoveryRequired || BackgroundTransfers.stopped() || stopping) return
         altState.value = altApplied
-        if (n % 30 == 5) scanWatchFolder()
-        gate()
+        if (n % 30 == 5 && !BackgroundTransfers.bootOnly) scanWatchFolder()
         t1 = System.currentTimeMillis()
 
         val out = ArrayList<TItem>(reg.size)
@@ -791,7 +749,7 @@ object Engine {
                 if (secs >= Prefs.seedHours * 3600L) { row.seedDone = true; db.saveTorrent(row) }
             }
 
-            val wantRun = !row.userPaused && !(row.completed && (row.seedDone || seedBlocked))
+            val wantRun = wanted(row) && !(row.completed && seedBlocked)
             try {
                 // A torrent being watched runs whatever the queue says, so the player is never left waiting for a turn.
                 if (playing.containsKey(row.hash) && !row.completed) { if (auto) h.unsetFlags(TorrentFlags.AUTO_MANAGED); if (paused) h.resume() }
@@ -840,7 +798,7 @@ object Engine {
         // Swarm Pro 1.4: finished private downloads are sealed into the vault (AutoSeal); those are left on the list until sealed.
         if (n % 10 == 3) try { uk.jj.swarm.AutoSeal.tick(app, reg.values.toList()) } catch (t: Throwable) { }
         if (Prefs.autoRemove) for (r in reg.values.filter { it.completed && it.seedDone && !playing.containsKey(it.hash) && !uk.jj.swarm.AutoSeal.wants(app, it) }) { try { remove(r.hash, false) } catch (t: Throwable) { } }
-        val need = reg.values.any { !it.userPaused && !(it.completed && it.seedDone) }
+        val need = reg.values.any(::wanted)
         if (need) hadWork = true
         TorrentService.sync(app, need || Crawler.running.value)
         Notify.progress(app, g, blocked.value, need)
@@ -1014,27 +972,68 @@ object Engine {
     fun isPrivate(hash: String): Boolean = try { find(hash)?.savePath()?.let { uk.jj.swarm.Store.isPrivate(app, File(it)) } ?: false } catch (t: Throwable) { false }
 
     /**
-     * Erases every private file of every torrent (after too many wrong PINs, with Erase turned on). Files in the gallery
-     * or a public folder are left alone: a torrent whose files are all private goes completely; one with some files in
-     * the gallery keeps those, and just stops fetching and sharing the private ones.
+     * Stop traffic and native writes before the private-root sweep. Mixed torrents lose
+     * their resume record too, so they cannot fetch a deleted private file on restart.
+     * No public file is removed. Unknown ownership or incomplete cleanup keeps recovery on.
      */
-    fun erasePrivate() {
-        for (row in reg.values.toList()) {
-            try {
-                val h = find(row.hash) ?: continue
-                val ti = h.torrentFile()
-                if (ti == null) { if (isPrivate(row.hash)) remove(row.hash, true); continue }
-                val fs = ti.files()
-                val real = (0 until fs.numFiles()).filter { !fs.padFileAt(it) }
-                val priv = real.filter { uk.jj.swarm.Store.isPrivate(app, abs(h, fs, it)) }
-                when {
-                    priv.isEmpty() -> {}
-                    priv.size == real.size -> remove(row.hash, true)
-                    else -> for (i in priv) { if (find(row.hash) == null) break; deleteFile(row.hash, i) }
+    fun erasePrivate(ctx: Context): Boolean = runCatching {
+        if (!Prefs.recoveryRequired) return false
+        WebGate.onRecovery()
+        val c = ctx.applicationContext
+        val database = Db.get(c)
+        val resume = File(c.filesDir, "resume")
+        val moved = database.movedFiles().groupBy { it.first }
+        val known = HashMap<String, String>()
+        if (isStarted) {
+            synchronized(routeLock) {
+                if (sm.isRunning) {
+                    sm.pause()
+                    for (row in reg.values) find(row.hash)?.savePath()?.let { known[row.hash] = it }
                 }
-            } catch (t: Throwable) { Log.w(TAG, "erase", t) }
+            }
+            stopSession()
+            if (sm.isRunning || inTick || peeking.isNotEmpty()) return false
+        } else stopping = true
+        ready.value = false
+        torrents.value = emptyList()
+        global.value = Global()
+        val kept = HashSet<String>()
+        val remove = ArrayList<String>()
+        for (row in database.torrents()) {
+            val h = row.hash
+            if (!h.matches(Regex("[0-9a-fA-F]{40}|[0-9a-fA-F]{64}"))) return false
+            val path = known[h] ?: File(resume, "$h.resume").takeIf { it.isFile }?.let {
+                paramsFromResume(uk.jj.swarm.secure.SecureFiles.read(c, it)).savePath
+            } ?: return false
+            if (!File(path).isAbsolute) return false
+            val private = uk.jj.swarm.Store.isPrivate(c, File(path)) ||
+                moved[h].orEmpty().any { uk.jj.swarm.Store.isPrivate(c, File(it.third)) }
+            if (private) remove += h else kept += h
         }
-    }
+        // The caller verifies each private download directory after this. Clear the
+        // encrypted queue, orphan resume data and session state, without replaying deletes.
+        for (h in remove) {
+            database.deleteTorrent(h)
+            database.forgetOrigins(h)
+            reg.remove(h)
+            pendingFiles.remove(h)
+            renamed.remove(h)
+            PieceCache.forget(h)
+            Notify.cancelDone(c, h)
+        }
+        if (database.torrents().any { it.hash !in kept }) return false
+        if (resume.exists()) {
+            for (f in checkNotNull(resume.listFiles())) {
+                if (f.name.substringBefore('.') !in kept && !f.delete()) return false
+            }
+            if (checkNotNull(resume.listFiles()).any { it.name.substringBefore('.') !in kept }) return false
+        }
+        for (name in listOf("session.state", "pending-delete.txt")) {
+            val f = File(c.filesDir, name)
+            if (f.exists() && !f.delete()) return false
+        }
+        true
+    }.getOrDefault(false)
 
     /** How many torrents and loose files are still in the private folder 1.1.3 and earlier used (visible to a computer over USB). */
     fun oldPrivateCount(): Int {
@@ -1106,6 +1105,8 @@ object Engine {
     }
 
     fun shutdown() {
+        if (!::app.isInitialized) return
+        BackgroundTransfers.stop(app)
         // The process is killed straight after, so the native session is not torn down first: progress is already saved.
         stopSession(closeNative = false)
         try { TorrentService.sync(app, false); app.stopService(Intent(app, TorrentService::class.java)); Notify.cancelProgress(app) } catch (t: Throwable) { }
@@ -1388,6 +1389,8 @@ object Engine {
      * Blocks for up to [seconds]. Works for old (v1), new (v2) and hybrid torrents.
      */
     fun peek(magnet: String, seconds: Int, withTrackers: Boolean = false): Meta? {
+        if (!networkAllowed()) return null
+        demandUntil = System.currentTimeMillis() + (seconds + 2) * 1000L
         val p = try { AddTorrentParams.parseMagnetUri(magnet.trim()) } catch (t: Throwable) { return null }
         if (withTrackers && Prefs.addTrackers) try { p.trackers = (p.trackers + Prefs.trackerList()).distinct() } catch (t: Throwable) { }
         val sha = p.infoHashes.best
@@ -1423,7 +1426,12 @@ object Engine {
         } catch (t: Throwable) { Log.w(TAG, "peek", t); null }
     }
 
-    fun dhtPeers(hash: String, seconds: Int): Int = try { sm.dhtGetPeers(Sha1Hash.parseHex(hash), seconds).size } catch (t: Throwable) { -1 }
+    fun dhtPeers(hash: String, seconds: Int): Int {
+        if (!networkAllowed()) return -1
+        demandUntil = System.currentTimeMillis() + (seconds + 2) * 1000L
+        gate()
+        return try { if (networkAllowed()) sm.dhtGetPeers(Sha1Hash.parseHex(hash), seconds).size else -1 } catch (t: Throwable) { -1 }
+    }
 
     /** Builds a .torrent for [src], saves it next to the source, and starts seeding it. Returns the magnet link. */
     fun create(src: File, trackers: List<String>, privateFlag: Boolean, comment: String): String? {

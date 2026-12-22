@@ -11,8 +11,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import uk.jj.dhtcrawler.NativeTranslator
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
+import okhttp3.Request
+import uk.jj.swarm.search.Http
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ScheduledThreadPoolExecutor
@@ -98,26 +98,26 @@ object TranslationPacks {
             val target = file(c, lang, f)
             if (target.length() == f.size && sha256(target) == f.sha256) { done += f.size; progress(done, p.bytes); continue }
             val part = File(d, f.name + ".part"); part.delete()
-            val conn = URL(f.url).openConnection() as HttpURLConnection
-            conn.connectTimeout = 20_000; conn.readTimeout = 30_000; conn.instanceFollowRedirects = true
-            conn.setRequestProperty("User-Agent", "Swarm Pro")
+            val downloadClient = Http.client.newBuilder().callTimeout(10, TimeUnit.MINUTES)
+                .connectTimeout(20, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build()
             try {
-                if (conn.responseCode != 200) error("The language pack server answered ${conn.responseCode}.")
-                val md = MessageDigest.getInstance("SHA-256"); var got = 0L
-                conn.inputStream.use { input -> part.outputStream().use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        if (cancelled.get()) throw java.util.concurrent.CancellationException()
-                        val n = input.read(buf); if (n < 0) break
-                        got += n; if (got > f.size) error("The language pack is larger than expected.")
-                        md.update(buf, 0, n); out.write(buf, 0, n); progress(done + got, p.bytes)
-                    }
-                } }
-                val hash = md.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
-                if (got != f.size || hash != f.sha256) { part.delete(); error("The download did not pass its safety check. Please try again.") }
-                target.delete(); if (!part.renameTo(target)) error("Could not save the language pack.")
-                done += f.size
-            } finally { conn.disconnect(); if (!target.isFile) part.delete() }
+                downloadClient.newCall(Request.Builder().url(f.url).build()).execute().use { response ->
+                    if (response.code != 200) error("The language pack server answered ${response.code}.")
+                    val md = MessageDigest.getInstance("SHA-256"); var got = 0L
+                    checkNotNull(response.body).byteStream().use { input -> part.outputStream().use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            if (cancelled.get()) throw java.util.concurrent.CancellationException()
+                            val n = input.read(buf); if (n < 0) break
+                            got += n; if (got > f.size) error("The language pack is larger than expected.")
+                            md.update(buf, 0, n); out.write(buf, 0, n); progress(done + got, p.bytes)
+                        }
+                    } }
+                    val hash = md.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+                    if (got != f.size || hash != f.sha256) error("The download did not pass its safety check. Please try again.")
+                    if (!part.renameTo(target)) error("The file could not be saved.")
+                }
+            } finally { part.delete() }
         }
         File(d, "verified").writeText("ok")
     }

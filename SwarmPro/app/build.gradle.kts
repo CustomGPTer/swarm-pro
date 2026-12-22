@@ -21,8 +21,8 @@ android {
         applicationId = "uk.jj.swarmpro"
         minSdk = 29
         targetSdk = 34
-        versionCode = 17
-        versionName = "1.7.2"
+        versionCode = 18
+        versionName = "1.8.0"
         // -Pemu builds a copy for a PC's Android emulator (x86_64) to check screens on. Releases are arm64 only.
         ndk { abiFilters += if (project.hasProperty("emu")) listOf("x86_64") else listOf("arm64-v8a") }
     }
@@ -33,6 +33,10 @@ android {
                 storePassword = ks.getProperty("storePassword")
                 keyAlias = ks.getProperty("keyAlias")
                 keyPassword = ks.getProperty("keyPassword")
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = false
+                enableV4Signing = false
             }
         }
     }

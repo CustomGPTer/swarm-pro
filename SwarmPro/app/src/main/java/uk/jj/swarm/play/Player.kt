@@ -39,6 +39,7 @@ import androidx.media3.session.SessionToken
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.flow.MutableStateFlow
 import uk.jj.swarm.Db
+import uk.jj.swarm.MediaPrivacy
 import uk.jj.swarm.Prefs
 import uk.jj.swarm.engine.Engine
 import uk.jj.swarm.engine.StreamInfo
@@ -252,6 +253,15 @@ class PlayerActivity : ComponentActivity() {
     private var musicWasPlaying = false
 
     companion object {
+        // Keep weak references because a new player can be opened before Android destroys the old one.
+        private val activities = java.util.WeakHashMap<PlayerActivity, Unit>()
+
+        fun closeForPrivacy() {
+            pending = null
+            showing = null
+            activities.keys.toList().forEach { it.closeImmediately() }
+        }
+
         fun startUri(ctx: Context, uri: Uri) {
             ctx.startActivity(Intent(ctx, PlayerActivity::class.java).putExtra("path", uri.toString()).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
         }
@@ -280,6 +290,24 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    private fun closeImmediately() {
+        musicWasPlaying = false
+        opened = false
+        window.decorView.visibility = android.view.View.INVISIBLE
+        sniff?.interrupt()
+        val p = player; player = null
+        val v = vlc; vlc = null
+        runCatching { p?.release() }
+        runCatching { v?.release() }
+        finish()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (MediaPrivacy.blocked) closeImmediately()
+        else if (Prefs.lockOn) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         val p = intent.getStringExtra("path") ?: return
@@ -289,6 +317,8 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (MediaPrivacy.blocked) { pending = null; finish(); return }
+        activities[this] = Unit
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
@@ -305,7 +335,7 @@ class PlayerActivity : ComponentActivity() {
         val private = vaultItem != null || (!isContent && uk.jj.swarm.Store.isPrivate(this, file))
         isPrivate = private; inVault = vaultItem
         if (Prefs.lockOn) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        lockWatch = ui.let { h -> object : Runnable { override fun run() { if (uk.jj.swarm.AppLock.locked.value) finish() else h.postDelayed(this, 300) } } }.also { ui.post(it) }
+        lockWatch = ui.let { h -> object : Runnable { override fun run() { if (MediaPrivacy.blocked) closeImmediately() else h.postDelayed(this, 300) } } }.also { ui.post(it) }
         val mediaUri = if (isContent) Uri.parse(path) else Uri.fromFile(file)
 
         musicWasPlaying = Music.isPlaying()
@@ -364,7 +394,7 @@ class PlayerActivity : ComponentActivity() {
             if (vaultItem != null) {
                 val saved = try { Db.get(this).position(path) } catch (t: Throwable) { 0L }
                 ui.post {
-                    if (isFinishing || isDestroyed || player !== p) return@post
+                    if (MediaPrivacy.blocked || isFinishing || isDestroyed || player !== p) return@post
                     if (Formats.allFormatsFirst(vaultItem.name)) { opened = true; switchToAllFormats(saved); return@post }
                     p.setMediaSource(ProgressiveMediaSource.Factory(DataSource.Factory { VaultDataSource(applicationContext, vaultItem) })
                         .createMediaSource(MediaItem.Builder().setUri(Uri.parse("vault://" + vaultItem.id + "/" + Uri.encode(vaultItem.name))).build()))
@@ -391,7 +421,7 @@ class PlayerActivity : ComponentActivity() {
                 contentResolver.query(mediaUri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
             } catch (t: Throwable) { null } ?: "" else file.name
             ui.post {
-                if (isFinishing || isDestroyed || player !== p) return@post
+                if (MediaPrivacy.blocked || isFinishing || isDestroyed || player !== p) return@post
                 inStream = stream; inSubs = subs.mapNotNull { it.uri.path?.let(::File) }
                 if (stream != null) {
                     streaming = true; Engine.streaming.incrementAndGet()
@@ -431,7 +461,7 @@ class PlayerActivity : ComponentActivity() {
      * or sealed in the vault is read through Swarm Pro's own private file handle (no copies, no network socket).
      */
     private fun switchToAllFormats(at: Long) {
-        if (switched || isFinishing || isDestroyed) return
+        if (MediaPrivacy.blocked || switched || isFinishing || isDestroyed) return
         switched = true
         player?.let { it.release() }; player = null
         val title = intent.getStringExtra("title") ?: File(path).name
@@ -459,7 +489,7 @@ class PlayerActivity : ComponentActivity() {
                 val links = Formats.isLinkList(head, n)
                 val r = reader
                 ui.post {
-                    if (isFinishing || isDestroyed || vlc !== v) { r?.close(); return@post }
+                    if (MediaPrivacy.blocked || isFinishing || isDestroyed || vlc !== v) { r?.close(); return@post }
                     if (links) { r?.close(); cantPlay("This file isn't a real video: it's a list of web links (a playlist). Swarm Pro doesn't open these, because following the links could show your real IP address to whoever made it."); return@post }
                     try {
                         v.start({ l, keep ->
@@ -493,19 +523,22 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun savePos() {
-        if (!opened) return
+        if (!opened || MediaPrivacy.blocked) return
+        val epoch = MediaPrivacy.generation
         val v = vlc; val p = player
         if (v == null && p == null) return
         val pos = v?.position ?: p!!.currentPosition; val dur = v?.duration ?: p!!.duration
         val at = path; val app = applicationContext
         // The database can be busy. Never make the screen wait for it.
         Thread {
+            if (epoch != MediaPrivacy.generation || MediaPrivacy.blocked) return@Thread
             try { if (dur > 0) Db.get(app).savePosition(at, if (pos > dur - 15000) 0 else pos, dur) else if (pos > 0) Db.get(app).savePosition(at, pos, 0) } catch (t: Throwable) { }
         }.start()
     }
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        if (MediaPrivacy.blocked || (isPrivate && Prefs.lockOn)) return
         if (player?.isPlaying == true || vlc?.isPlaying == true) try { enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()) } catch (e: Exception) { }
     }
 
@@ -524,6 +557,7 @@ class PlayerActivity : ComponentActivity() {
     private var lockWatch: Runnable? = null
 
     override fun onDestroy() {
+        activities.remove(this)
         savePos()
         ui.removeCallbacksAndMessages(null)
         if (showing == path) showing = null
@@ -532,7 +566,7 @@ class PlayerActivity : ComponentActivity() {
         sniff?.interrupt(); sniff = null
         player?.release(); player = null
         vlc?.release(); vlc = null
-        if (musicWasPlaying && Prefs.resumeMusic) Music.resume()
+        if (!MediaPrivacy.blocked && musicWasPlaying && Prefs.resumeMusic) Music.resume()
         super.onDestroy()
     }
 }
@@ -540,51 +574,99 @@ class PlayerActivity : ComponentActivity() {
 data class Track(val title: String, val artist: String, val album: String, val path: String, val duration: Long)
 data class MusicState(val title: String = "", val artist: String = "", val playing: Boolean = false, val active: Boolean = false, val position: Long = 0, val duration: Long = 0)
 
-/** One music player for the whole app. The service only keeps it alive and shows the media notification. */
+/**
+ * A queue with any private files is kept off the service player. An opaque ID alone would not
+ * prevent embedded tags, album art or the next track in a mixed queue from reaching MediaSession.
+ * Playback controls in Swarm Pro continue to use the active player for both kinds of queue.
+ */
 object Music {
-    private var player: ExoPlayer? = null
+    private var servicePlayer: ExoPlayer? = null
+    private var local: ExoPlayer? = null
+    private var labels = emptyList<Pair<String, String>>()
+    private val player: ExoPlayer? get() = local ?: servicePlayer
     private var controller: com.google.common.util.concurrent.ListenableFuture<MediaController>? = null
     val state = MutableStateFlow(MusicState())
 
-    fun get(ctx: Context): ExoPlayer {
-        player?.let { return it }
+    private fun create(ctx: Context): ExoPlayer {
         val p = ExoPlayer.Builder(ctx.applicationContext)
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
             .setHandleAudioBecomingNoisy(true).build()
         p.addListener(object : Player.Listener {
-            override fun onEvents(pl: Player, events: Player.Events) = publish()
+            override fun onEvents(pl: Player, events: Player.Events) {
+                if (pl === player) publish()
+            }
         })
-        player = p
         return p
     }
 
+    /** A service starting late can never attach to the private player. */
+    fun get(ctx: Context): ExoPlayer = servicePlayer ?: create(ctx).also { servicePlayer = it }
+
     fun publish() {
-        val p = player ?: return
-        val md = p.mediaMetadata
-        state.value = MusicState(md.title?.toString() ?: "", md.artist?.toString() ?: "", p.isPlaying, p.mediaItemCount > 0, p.currentPosition.coerceAtLeast(0), p.duration.coerceAtLeast(0))
+        val p = player
+        if (p == null || p.mediaItemCount == 0 || (p === local && MediaPrivacy.blocked)) {
+            state.value = MusicState()
+            return
+        }
+        val text = if (p === local) labels.getOrNull(p.currentMediaItemIndex) ?: ("Private audio" to "")
+            else p.mediaMetadata.let { it.title?.toString().orEmpty() to it.artist?.toString().orEmpty() }
+        state.value = MusicState(text.first, text.second, p.isPlaying, true, p.currentPosition.coerceAtLeast(0), p.duration.coerceAtLeast(0))
+    }
+
+    private fun connect(ctx: Context) {
+        if (controller == null) try {
+            controller = MediaController.Builder(ctx.applicationContext, SessionToken(ctx.applicationContext, ComponentName(ctx.applicationContext, MusicService::class.java))).buildAsync()
+        } catch (_: Exception) { }
+    }
+
+    fun playUri(ctx: Context, uri: Uri) {
+        if (MediaPrivacy.blocked || uri.scheme != "content") return
+        stop()
+        val p = get(ctx)
+        p.setMediaItem(MediaItem.Builder().setUri(uri).setMediaId(java.util.UUID.randomUUID().toString()).build())
+        p.prepare(); p.play()
+        connect(ctx)
     }
 
     fun play(ctx: Context, tracks: List<Track>, index: Int) {
-        val p = get(ctx)
+        if (MediaPrivacy.blocked || tracks.isEmpty()) return
+        val privateQueue = tracks.any {
+            runCatching { uk.jj.swarm.Store.isPrivate(ctx, File(it.path)) }.getOrDefault(true)
+        }
+        if (MediaPrivacy.blocked) return
+        stop()
+        val p = if (privateQueue) {
+            labels = tracks.map { it.title to it.artist }
+            create(ctx).also { local = it }
+        } else get(ctx)
         p.setMediaItems(tracks.map { t ->
-            MediaItem.Builder().setUri(Uri.fromFile(File(t.path))).setMediaId(t.path)
-                .setMediaMetadata(MediaMetadata.Builder().setTitle(t.title).setArtist(t.artist).setAlbumTitle(t.album).build()).build()
-        }, index.coerceIn(0, maxOf(0, tracks.size - 1)), 0)
+            val metadata = if (privateQueue) MediaMetadata.Builder().setTitle("Private audio").build()
+                else MediaMetadata.Builder().setTitle(t.title).setArtist(t.artist).setAlbumTitle(t.album).build()
+            MediaItem.Builder().setUri(Uri.fromFile(File(t.path))).setMediaId(java.util.UUID.randomUUID().toString())
+                .setMediaMetadata(metadata).build()
+        }, index.coerceIn(0, tracks.lastIndex), 0)
+        if (MediaPrivacy.blocked) { stop(); return }
         p.prepare(); p.play()
-        if (controller == null) try {
-            controller = MediaController.Builder(ctx.applicationContext, SessionToken(ctx.applicationContext, ComponentName(ctx.applicationContext, MusicService::class.java))).buildAsync()
-        } catch (e: Exception) { }
+        if (!privateQueue) connect(ctx)
     }
 
     fun isPlaying() = player?.isPlaying == true
     fun pause() { player?.pause() }
-    fun resume() { player?.play() }
-    fun toggle() { player?.let { if (it.isPlaying) it.pause() else it.play() } }
+    fun resume() { if (!MediaPrivacy.blocked) player?.play() }
+    fun toggle() { if (!MediaPrivacy.blocked) player?.let { if (it.isPlaying) it.pause() else it.play() } }
     fun next() { player?.let { if (it.hasNextMediaItem()) it.seekToNextMediaItem() } }
     fun prev() { player?.let { if (it.currentPosition > 4000 || !it.hasPreviousMediaItem()) it.seekTo(0) else it.seekToPreviousMediaItem() } }
     fun seek(ms: Long) { player?.seekTo(ms) }
     fun shuffle(on: Boolean) { player?.shuffleModeEnabled = on }
-    fun stop() { player?.let { it.stop(); it.clearMediaItems() }; publish() }
+    fun onLock() { if (local != null) stop() }
+    fun stop() {
+        val old = local
+        local = null
+        labels = emptyList()
+        state.value = MusicState()
+        runCatching { old?.release() }
+        servicePlayer?.let { it.stop(); it.clearMediaItems() }
+    }
 }
 
 class MusicService : MediaSessionService() {

@@ -206,7 +206,17 @@ fun SettingsScreen(nav: NavHostController) {
             SectionTitle(Icons.Filled.Folder, "Others")
             var priv by remember { mutableStateOf(Prefs.privateDownloads) }
             var moving by remember { mutableStateOf(false) }
-            SwitchRow("Keep downloads private", "privateDownloads", true, "Downloads stay in Swarm Pro's own storage, which your gallery, other apps and a computer plugged in by USB can't see, and open only inside Swarm Pro. Copy out or Move out puts one in your gallery; Seal into vault encrypts it. Private downloads are deleted if Swarm Pro is uninstalled.") { priv = it }
+            var changeStorage by remember { mutableStateOf(false) }
+            ValueRow("Keep downloads private", if (priv) "On" else "Off",
+                "Private downloads stay in app storage and are deleted on uninstall. Turning this off allows future downloads to appear in public folders.") {
+                if (priv) changeStorage = true
+                else { Prefs.setB("privateDownloads", true); priv = true }
+            }
+            if (changeStorage) uk.jj.swarm.ConfirmItsYou({
+                changeStorage = false
+                Prefs.setB("privateDownloads", false)
+                priv = false
+            }, { changeStorage = false })
             var oldPriv by remember { mutableIntStateOf(0) }
             LaunchedEffect(Unit) { oldPriv = withContext(Dispatchers.IO) { try { uk.jj.swarm.engine.Engine.oldPrivateCount() } catch (e: Throwable) { 0 } } }
             var hideUsb by remember { mutableStateOf(false) }
@@ -246,10 +256,10 @@ fun SettingsScreen(nav: NavHostController) {
 
             SectionTitle(Icons.Filled.Download, "Downloads")
             var watch by remember { mutableStateOf(Prefs.watchOn) }
-            SwitchRow("Watch folder", "watchOn", false, "Optional. While Swarm Pro is running, any .torrent file saved into the folder below is added by itself, then renamed to end in .added. Needs file access.") { on -> watch = on; if (on) java.io.File(Prefs.watchDir).mkdirs() }
+            SwitchRow("Watch folder", "watchOn", false, "Optional. While Swarm Pro is running, any .torrent file saved into the folder below is added by itself, then removed from the watch folder if added successfully. Needs file access.") { on -> watch = on; if (on) java.io.File(Prefs.watchDir).mkdirs() }
             if (watch) TextRow("Watch folder location", "watchDir", java.io.File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "Torrents").absolutePath, "The folder to watch, for example /storage/emulated/0/Download/Torrents", display = { it.substringAfter("/storage/emulated/0/") }) { java.io.File(it).mkdirs() }
             SwitchRow("Download in order", "sequentialDefault", false, "New torrents download start to finish so video can play sooner. Slightly slower overall.")
-            SwitchRow("Add public trackers", "addTrackers", true, "Adds well-known open trackers to each torrent so it finds peers faster")
+            SwitchRow("Add public trackers", "addTrackers", true, "Use public trackers to find peers for eligible downloads. Opening a public search result may send its torrent identifier to these trackers for live counts.")
             TextRow("Tracker list", "trackers", Prefs.DEFAULT_TRACKERS, "One tracker address per line. Also used to look up seeders and leechers.", lines = 5, display = { "${it.lines().count { l -> l.isNotBlank() }} trackers" })
 
             SectionTitle(Icons.Filled.Upload, "Seeding")
@@ -268,29 +278,14 @@ fun SettingsScreen(nav: NavHostController) {
             SwitchRow("Remove when finished seeding", "autoRemove", false, "Optional. Takes a torrent off the list once it has finished seeding. The downloaded files are kept.")
 
             SectionTitle(Icons.Filled.Security, "Privacy and safety")
-            var vpnMode by remember { mutableIntStateOf(Prefs.vpnMode) }
-            ChoiceRow("VPN guard", "vpnMode", 1, listOf(
-                Triple(0, "Off", "No VPN checks and no notices."),
-                Triple(1, "Polite notice", "A friendly notice on the Torrents tab when no VPN is detected. Everything still works as normal."),
-                Triple(2, "Strict mode", "Nothing connects at all unless a VPN is on: no downloads, no seeding, not even the DHT crawler. The safest choice, but nothing moves without a VPN.")),
-                "Other people in a swarm can see your IP address. A VPN app keeps it private.") { vpnMode = it }
-            if (vpnMode != 0) SwitchRow("Pause if the VPN drops", "vpnPauseOnDrop", true, "If your VPN disconnects, every download, seed and search pauses at once and you get a notification. They carry on by themselves when the VPN is back. Once Swarm Pro has seen you use a VPN, it also waits for it whenever it starts without one.")
-            if (vpnMode != 0) {
-                var user by remember { mutableStateOf(Prefs.vpnUser) }
-                if (user) ValueRow("I don't use a VPN any more", "", "Swarm Pro remembers that you use a VPN, so it waits for it before connecting or searching. Tap if you've stopped using one. It starts remembering again if you connect a VPN.") {
-                    uk.jj.swarm.engine.VpnGuard.noVpnAnyMore(); user = false; Ui.say("Done. Swarm Pro won't wait for a VPN any more.")
-                }
-            }
-            if (vpnMode == 1) {
-                var hidden by remember { mutableStateOf(Prefs.vpnNoticeHidden) }
-                if (hidden) ValueRow("Show the VPN notice again", "", "You chose Don't show again on the Torrents tab. Tap to bring it back.") { Prefs.setB("vpnNoticeHidden", false); hidden = false; Ui.say("The VPN notice will show again") }
-            }
+            RouteSettings()
+            SwitchRow("Resume downloads after restart", "resumeBoot", true,
+                "After the phone restarts and you unlock it, resume unfinished downloads under the same network rules. Paused downloads and an explicit stop stay stopped.")
             ChoiceRow("Encryption", "encryption", 1, listOf(
                 Triple(0, "Off", "Plain connections only."),
                 Triple(1, "Prefer (recommended)", "Uses encrypted connections whenever the other peer supports them, and plain ones when it doesn't. You get every peer."),
                 Triple(2, "Require (optional)", "Only connects to peers that use encryption. Your internet provider finds it harder to see what the traffic is, but there are fewer peers to download from, so some downloads may be slower. Entirely up to you.")),
                 "Scrambles torrent traffic so simple network filters don't recognise it. It doesn't hide your IP address; a VPN does that.")
-            SwitchRow("Faster connections on home Wi-Fi", "portBoost", false, "Optional, off to start with. Asks your router to open a port to this phone (UPnP and NAT-PMP) and looks for other peers on the same Wi-Fi (local discovery). This can help downloads a little without a VPN, but everyone on that Wi-Fi can see which torrents are running, and the open port is on your real address. It only ever works on Wi-Fi with no VPN and no proxy, so it's best left off unless you're at home.")
             ProPrivacySettings()
             SwitchRow("Safety checks", "safety", true, "Warn about likely fakes and refuse to open program files (.exe, .apk and similar)")
             TextRow("IP blocklist", "blocklistUrl", "", "Web address of a blocklist in P2P or DAT format (plain or .gz). Leave empty for none.", display = { if (it.isBlank()) "None" else "$rules ranges" }) { url ->
@@ -303,7 +298,7 @@ fun SettingsScreen(nav: NavHostController) {
             TranslationSection()
 
             SectionTitle(Icons.Filled.Hub, "DHT index")
-            ChoiceRow("Crawler runs", "crawlMode", 1, listOf(
+            ChoiceRow("Crawler runs", "crawlMode", 0, listOf(
                 Triple(0, "Off", "The index stops growing."),
                 Triple(1, "Charging and open", "While Swarm Pro is open, and in the background while charging on Wi-Fi. Recommended."),
                 Triple(2, "Only while open", "Only while you have Swarm Pro on screen. Slowest growth."),
@@ -396,34 +391,45 @@ fun TranslationSection() {
 private fun ProPrivacySettings() {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    SwitchRow("Lock traffic to the VPN", "vpnBind", false, "Optional. Torrent traffic only goes through your VPN's own connection, so nothing can slip out on your normal one, even for a moment. With no VPN connected, nothing connects.")
+    var pending by remember { mutableStateOf<(() -> Unit)?>(null) }
+    fun verify(action: () -> Unit) { if (Prefs.lockOn) pending = action else action() }
+    pending?.let { action ->
+        uk.jj.swarm.ConfirmItsYou({
+            pending = null
+            if (!uk.jj.swarm.AppLock.locked.value && !Prefs.recoveryRequired) action()
+        }, { pending = null })
+    }
     var checking by remember { mutableStateOf(false) }
     var leak by remember { mutableStateOf<uk.jj.swarm.LeakCheck.Result?>(null) }
     var leakFailed by remember { mutableStateOf(false) }
-    ValueRow("Check what others see", if (checking) "Checking…" else "", "Shows the internet address other people would see right now. Asks ipinfo.io once, only when you tap.") {
-        if (!checking) scope.launch { checking = true; leakFailed = false; leak = uk.jj.swarm.LeakCheck.run(); leakFailed = leak == null; checking = false }
+    var disclose by remember { mutableStateOf(false) }
+    ValueRow("Check public IP", if (checking) "Checking…" else "", "Optional one-time HTTPS request to ipinfo.io. Automatic VPN detection stays on this device.") {
+        if (!checking) disclose = true
+    }
+    if (disclose) ChoiceDialog("Send a request to ipinfo.io?", "Cancel", "Check now", { disclose = false }, {
+        disclose = false
+        scope.launch { checking = true; leakFailed = false; leak = uk.jj.swarm.LeakCheck.run(); leakFailed = leak == null; checking = false }
+    }) {
+        Text("This third party will receive your current outgoing IP address. Without a VPN or proxy this could identify your home or mobile connection. This only checks this web request. It cannot prove that other traffic is protected.")
     }
     leak?.let { r ->
-        AlertDialog(onDismissRequest = { leak = null }, title = { Text(if (r.vpn) "VPN is on" else "No VPN detected") }, text = {
+        AlertDialog(onDismissRequest = { leak = null }, title = { Text(if (r.vpn) "Android reports a VPN" else "No VPN detected") }, text = {
             Column {
                 Text(r.ip, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                 if (r.place.isNotBlank()) Text(r.place, fontSize = 14.sp)
                 if (r.provider.isNotBlank()) Text(r.provider, fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(if (r.vpn) "This is the address other people in a swarm see. If it's your VPN's address and not your own, you're covered."
-                     else "This is your real internet address, and other people in a swarm can see it. Turn your VPN on to hide it.", fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
+                Text("Address reported by ipinfo.io for this request. Check your VPN provider and whether the app is included in the tunnel.", fontSize = 13.sp, modifier = Modifier.padding(top = 10.dp))
             }
         }, confirmButton = { TextButton(onClick = { leak = null }) { Text("OK") } })
     }
     if (leakFailed) { LaunchedEffect(Unit) { Ui.say("Couldn't check just now. Is the phone online?"); leakFailed = false } }
 
-    var proxy by remember { mutableStateOf(Prefs.proxyOn) }
-    SwitchRow("SOCKS5 proxy", "proxyOn", false, "Optional. Sends torrent traffic through a SOCKS5 proxy, for VPN services that give you a proxy address rather than an app.") { proxy = it }
-    if (proxy) {
-        TextRow("Proxy address", "proxyHost", "", "The proxy's address, for example proxy.example.com or 10.64.0.1", display = { it.ifBlank { "Not set" } })
-        TextRow("Proxy port", "proxyPort", "1080", "The proxy's port, usually 1080", display = { it })
-        TextRow("Proxy username", "proxyUser", "", "Leave empty if your proxy has no username", display = { it.ifBlank { "None" } })
-        TextRow("Proxy password", "proxyPass", "", "Leave empty if your proxy has no password", display = { if (it.isBlank()) "None" else "••••••" })
+    var editingProxy by remember { mutableStateOf(false) }
+    ValueRow("SOCKS5 proxy", if (Prefs.proxyOn) "On" else "Off",
+        "Save the server and credentials together. An invalid or unavailable proxy blocks connections. Changing the address, port or username clears the password.") {
+        verify { editingProxy = true }
     }
+    if (editingProxy) ProxyEditor { editingProxy = false }
 
     // Swarm Pro 1.2: the app lock is also the vault's key (Argon2id, sealed by the security chip).
     val act = ctx as? androidx.fragment.app.FragmentActivity
@@ -433,21 +439,31 @@ private fun ProPrivacySettings() {
     var bio by remember { mutableStateOf(uk.jj.swarm.secure.BioKey.enrolled(ctx)) }
     var erase by remember { mutableStateOf(uk.jj.swarm.secure.Keyring.guard.eraseEnabled) }
     var eraseAsk by remember { mutableStateOf(false) }
+    fun changeErase(on: Boolean) {
+        verify {
+            try {
+                uk.jj.swarm.secure.Keyring.guard.setErase(on)
+                erase = on
+            } catch (_: Exception) {
+                uk.jj.swarm.secure.SecurePrefs.requireRecovery()
+            }
+        }
+    }
     fun off() {
         if (uk.jj.swarm.AppLock.turnOff()) { lock = false; bio = false; Ui.say("App lock is off") }
         else Ui.say("Your vault has files in it, and its key goes with the ${uk.jj.swarm.AppLock.word}. Move them out or delete them first.")
     }
-    Row(Modifier.fillMaxWidth().clickable { if (lock) off() else setPin = true }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().clickable { if (lock) verify { off() } else setPin = true }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("App lock", fontSize = 16.sp)
             Text("Optional. Asks for your PIN, password or fingerprint to open Swarm Pro, and hides it from the recent-apps preview and screenshots. The PIN or password is also the key to the vault. Downloads carry on while it's locked.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Switch(lock, { on -> if (on) setPin = true else off() })
+        Switch(lock, { on -> if (on) setPin = true else verify { off() } })
     }
     if (lock) {
         // Not offered while the fingerprint step is on: that step already asks for the fingerprint, with the PIN or password.
         if (uk.jj.swarm.AppLock.strongBiometric(ctx) && !uk.jj.swarm.AppLock.presenceOn) Row(Modifier.fillMaxWidth().clickable {
-            if (bio) { uk.jj.swarm.secure.BioKey.disable(ctx); Prefs.setB("lockBio", false); bio = false } else if (act != null) uk.jj.swarm.AppLock.enrolBiometric(act) { bio = it; if (it) Ui.say("Fingerprint unlock is on") }
+            verify { if (bio) { uk.jj.swarm.secure.BioKey.disable(ctx); Prefs.setB("lockBio", false); bio = false } else if (act != null) uk.jj.swarm.AppLock.enrolBiometric(act) { bio = it; if (it) Ui.say("Fingerprint unlock is on") } }
         }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Unlock with fingerprint", fontSize = 16.sp)
@@ -455,7 +471,7 @@ private fun ProPrivacySettings() {
             }
             Switch(bio, null)
         }
-        ValueRow("Change PIN or password", if (uk.jj.swarm.AppLock.isPassword) "Password" else "PIN", "You can switch between a PIN and a password; the vault keeps its files") { setPin = false }
+        ValueRow("Change PIN or password", if (uk.jj.swarm.AppLock.isPassword) "Password" else "PIN", "You can switch between a PIN and a password; the vault keeps its files") { verify { setPin = false } }
         // 1.4: the optional fingerprint step, auto-seal, and a plain warning when the chip could not seal the lock.
         var presence by remember { mutableStateOf(uk.jj.swarm.AppLock.presenceOn) }
         var presenceAsk by remember { mutableStateOf(false) }
@@ -467,7 +483,7 @@ private fun ProPrivacySettings() {
                 fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (chipBound) Row(Modifier.fillMaxWidth().clickable {
-            if (presence) { if (uk.jj.swarm.AppLock.turnOffPresence()) { presence = false; Ui.say("Fingerprint step is off") } else Ui.say("That didn't work. Lock and unlock Swarm Pro, then try again.") } else presenceAsk = true
+            verify { if (presence) { if (uk.jj.swarm.AppLock.turnOffPresence()) { presence = false; Ui.say("Fingerprint step is off") } else Ui.say("That didn't work. Lock and unlock Swarm Pro, then try again.") } else presenceAsk = true }
         }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Fingerprint step on unlock", fontSize = 16.sp)
@@ -492,7 +508,7 @@ private fun ProPrivacySettings() {
                 listOf("Each download is encrypted the moment it finishes, and its torrent stops sharing. Safest.",
                     "Files stay unsealed while the torrent seeds, then are encrypted when seeding ends by your seeding settings.",
                     "Nothing is sealed by itself. Finished downloads stay unsealed until you seal them by hand.").forEachIndexed { i, help ->
-                    Row(Modifier.fillMaxWidth().clickable { sealOpen = false; if (i == sealMode) return@clickable; if (i == 0) { Prefs.setI("autoSeal", 0); sealMode = 0 } else sealWarn = i }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth().clickable { sealOpen = false; if (i == sealMode) return@clickable; if (i == 0) verify { Prefs.setI("autoSeal", 0); sealMode = 0 } else sealWarn = i }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         RadioButton(i == sealMode, null)
                         Column(Modifier.padding(start = 10.dp)) { Text(sealNames[i], fontSize = 15.sp); Text(help, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                     }
@@ -500,32 +516,33 @@ private fun ProPrivacySettings() {
             }
         })
         sealWarn?.let { m ->
-            ChoiceDialog(if (m == 1) "Seal only after seeding ends?" else "Turn auto-seal off?", "Cancel", if (m == 1) "Change" else "Turn off", { sealWarn = null }, { Prefs.setI("autoSeal", m); sealMode = m; sealWarn = null }) {
+            ChoiceDialog(if (m == 1) "Seal only after seeding ends?" else "Turn auto-seal off?", "Cancel", if (m == 1) "Change" else "Turn off", { sealWarn = null }, { sealWarn = null; verify { Prefs.setI("autoSeal", m); sealMode = m } }) {
                 Text(if (m == 1) "Until a torrent has finished seeding, its files are ordinary files in Swarm Pro's storage. They are hidden from the gallery and other apps, but they are not encrypted, so your PIN or password is not what protects them. With Keep seeding chosen, they are never sealed."
                     else "Finished downloads will stay as ordinary files in Swarm Pro's storage. They are hidden from the gallery and other apps, but they are not encrypted, so your PIN or password is not what protects them. You can still seal a file by hand.",
                     fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
             }
         }
-        Row(Modifier.fillMaxWidth().clickable { if (erase) { uk.jj.swarm.secure.Keyring.guard.setErase(false); erase = false } else eraseAsk = true }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().clickable { if (erase) changeErase(false) else eraseAsk = true }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Erase after 10 wrong tries", fontSize = 16.sp)
-                Text("Optional. A wrong PIN or password always makes you wait longer each time, even after a restart. With this on, the 10th wrong try in a row also erases the vault, your private downloads and your search and play history.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Optional. A wrong PIN or password always makes you wait longer each time, even after a restart. With this on, the 10th wrong try in a row also erases the vault, private downloads, history, feeds, sources, credentials and saved settings apart from network protections.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Switch(erase, { on -> if (on) eraseAsk = true else { uk.jj.swarm.secure.Keyring.guard.setErase(false); erase = false } })
+            Switch(erase, { on -> if (on) eraseAsk = true else changeErase(false) })
         }
         ValueRow("Vault", "${uk.jj.swarm.secure.Vault.count(ctx)} files", "Files sealed inside Swarm Pro, encrypted with the key your PIN or password opens") { Ui.go.value = "vault" }
     }
-    if (eraseAsk) ChoiceDialog("Erase after 10 wrong tries?", "Cancel", "Turn on", { eraseAsk = false }, { eraseAsk = false; uk.jj.swarm.secure.Keyring.guard.setErase(true); erase = true }) {
-        Text("If someone gets the PIN or password wrong 10 times in a row, Swarm Pro erases the vault, your private downloads (with their torrents) and your search and play history, then turns the app lock off. Files in your gallery and torrents saved in public folders are not touched. Nothing erased can be got back.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
+    if (eraseAsk) ChoiceDialog("Erase after 10 wrong tries?", "Cancel", "Turn on", { eraseAsk = false }, { eraseAsk = false; changeErase(true) }) {
+        Text("If someone gets the PIN or password wrong 10 times in a row, Swarm Pro erases the vault, private downloads, history, saved searches, feeds, sources, credentials and most settings. After cleanup completes the app lock turns off. Network restrictions remain. Files in your gallery and torrents saved in public folders are not touched. Nothing erased can be got back.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
     }
     setPin?.let { turningOn ->
         uk.jj.swarm.SetPinDialog({ p, isPassword ->
             setPin = null
+            act?.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
             working = if (turningOn) "Turning the lock on…" else if (isPassword) "Changing the password…" else "Changing the PIN…"
             scope.launch {
                 val ok = withContext(Dispatchers.Default) { try { if (turningOn) uk.jj.swarm.AppLock.turnOn(p, isPassword) else uk.jj.swarm.AppLock.changePin(p, isPassword); true } catch (e: Exception) { false } }
                 working = null
-                if (!ok) Ui.say("That didn't work. Close other apps and try again.")
+                if (!ok) { if (!Prefs.lockOn) act?.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE); Ui.say("Could not update your app lock. Please retry.") }
                 else if (turningOn) {
                     lock = true; Ui.say("App lock is on")
                     if (act != null && Prefs.lockBio && uk.jj.swarm.AppLock.strongBiometric(ctx)) uk.jj.swarm.AppLock.enrolBiometric(act) { bio = it }
@@ -537,6 +554,6 @@ private fun ProPrivacySettings() {
 
     ValueRow("History and settings", if (uk.jj.swarm.secure.DataKey.chipBacked) "Encrypted" else "Encrypted, not chip-sealed",
         if (uk.jj.swarm.secure.DataKey.chipBacked) "Your torrent list, saved searches, feeds, search sites and settings are stored encrypted with a key sealed by this phone's security chip, so a copy taken off the phone can't be read. With the app lock on, your search history, play positions and downloaded-before list are encrypted with the key your PIN or password opens."
-        else "This phone's security chip could not be used, so the key for these records is stored beside them and a copy taken off the phone could be read. Swarm Pro tries the chip again each time it starts. With the app lock on, your search history, play positions and downloaded-before list are still encrypted with the key your PIN or password opens.") {}
+        else "These records use Android Keystore. Hardware protection could not be confirmed. With app lock on, your PIN or password also protects your private history.") {}
 
 }

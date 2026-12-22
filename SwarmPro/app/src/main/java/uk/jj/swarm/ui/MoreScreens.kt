@@ -9,6 +9,17 @@ import android.annotation.SuppressLint
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.CookieManager
+import android.webkit.ServiceWorkerController
+import uk.jj.swarm.engine.WebGate
+import uk.jj.swarm.engine.WebProxy
+import uk.jj.swarm.search.WebPolicy
+import uk.jj.swarm.search.Http
+import uk.jj.swarm.search.SourcesCsv
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
@@ -75,22 +86,25 @@ fun SourcesScreen(nav: NavHostController) {
     var add by remember { mutableStateOf(false) }
     LaunchedEffect(reload) { rows = withContext(Dispatchers.IO) { Db.get(ctx).sources() } }
     var csvReport by remember { mutableStateOf<Pair<String, List<String>>?>(null) }
-    // Sources backup as a CSV file (1.5.x): save on one phone, load on a new install. The same file works in Swarm and Swarm Pro.
+    // CSV is plaintext. Restrict it to public templates without credentials and keep other rows in encrypted backup.
+    val publicRows = rows.filter { WebPolicy.exportable(it.type, it.url, it.apikey) }
     val saveCsv = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { u ->
         if (u != null) scope.launch(Dispatchers.IO) {
-            val n = Db.get(ctx).sources().size
-            try { ctx.contentResolver.openOutputStream(u, "wt")?.use { it.write(uk.jj.swarm.search.SourcesCsv.write(Db.get(ctx).sources()).toByteArray()) } ?: error("no stream"); Ui.say(if (n == 1) "Saved 1 source to the CSV file" else "Saved $n sources to the CSV file") }
-            catch (e: Exception) { Ui.say("Could not save the CSV file") }
+            try {
+                val bytes = SourcesCsv.write(publicRows).toByteArray()
+                ctx.contentResolver.openOutputStream(u, "wt")?.use { it.write(bytes) } ?: error("no stream")
+                Ui.say("Saved ${publicRows.size} public source(s) without API keys")
+            } catch (e: Exception) { Ui.say("Could not save the CSV file") }
         }
     }
     val loadCsv = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
         if (u != null) scope.launch(Dispatchers.IO) {
-            val text = try { ctx.contentResolver.openInputStream(u)?.use { it.readBytes().take(2_000_000).toByteArray().decodeToString() } } catch (e: Exception) { null }
+            val text = try { ctx.contentResolver.openInputStream(u)?.use { Http.readUpTo(it, 2_000_000L)?.decodeToString() } } catch (e: Exception) { null }
             if (text == null) { Ui.say("Could not read that file"); return@launch }
-            val parsed = uk.jj.swarm.search.SourcesCsv.parse(text)
+            val parsed = SourcesCsv.parseForImport(text)
             val db = Db.get(ctx)
-            val (fresh, already) = uk.jj.swarm.search.SourcesCsv.newOnly(parsed.entries, db.sources())
-            fresh.forEach { e -> db.addSource(e.type, e.name, e.url, e.apikey); if (!e.enabled) db.sources().lastOrNull { it.url == e.url }?.let { db.setSourceEnabled(it.id, false) } }
+            val (fresh, already) = SourcesCsv.newOnly(parsed.entries, db.sources())
+            fresh.forEach { e -> db.addSource(e.type, e.name, e.url, e.apikey, e.enabled) }
             val msg = uk.jj.swarm.search.SourcesCsv.summary(fresh.size, already, parsed.skipped)
             withContext(Dispatchers.Main) { reload++; if (parsed.skipped.isNotEmpty() || (fresh.isEmpty() && already == 0)) csvReport = msg to parsed.skipped else Ui.say(msg) }
         }
@@ -101,7 +115,7 @@ fun SourcesScreen(nav: NavHostController) {
     BackPage("Search sources", { nav.popBackStack() }, actions = { IconButton(onClick = { add = true }) { Icon(Icons.Filled.Add, "Add a source") } }) {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
             Banner("Swarm Pro comes with open catalogues only. Any source you add is your choice. Many sites list material that is not free to share, so only download what you have the right to.", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer)
-            HelpLink(nav, "How to add a source", "Step by step: a website, or a Torznab / Jackett address", "website")
+            HelpLink(nav, "How to add a source", "Set up an HTTPS website or Torznab feed", "website")
             HealthCard()
             SectionTitle(null, "Built in")
             Search.BUILT_IN.forEach { (name, desc) -> Row(verticalAlignment = Alignment.CenterVertically) { HealthDot(checks[SourceHealth.keyOfBuiltIn(name)], Modifier.padding(start = 22.dp)); Box(Modifier.weight(1f)) { SwitchRow(name, "src_$name", true, checks[SourceHealth.keyOfBuiltIn(name)].line(desc)) } } }
@@ -112,19 +126,18 @@ fun SourcesScreen(nav: NavHostController) {
                     HealthDot(checks[SourceHealth.keyOf(r)], Modifier.padding(end = 12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(r.name, fontSize = 16.sp)
-                        Text(checks[SourceHealth.keyOf(r)].line((if (r.type == "torznab") "Torznab / Jackett · " else "Website · ") + r.url), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        // 1.7: an http:// source outside the home network: what you search for through it can be read on the way.
-                        if (uk.jj.swarm.engine.PlainHttp.risky(r.url)) Text("Not encrypted (http://): your Wi-Fi or internet provider can see what you search for through it. Remove it and add the https:// address if the site has one.", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                        Text(checks[SourceHealth.keyOf(r)].line((if (r.type == "torznab") "Torznab / Jackett · " else "Website · ") + WebPolicy.siteLabel(r.url)), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        if (!WebPolicy.secureUrl(r.url)) Text("Blocked. Remove this source and add an HTTPS address.", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
                     }
-                    Switch(r.enabled, { on -> scope.launch(Dispatchers.IO) { Db.get(ctx).setSourceEnabled(r.id, on); reload++ } })
+                    Switch(r.enabled && WebPolicy.secureUrl(r.url), { on -> scope.launch(Dispatchers.IO) { Db.get(ctx).setSourceEnabled(r.id, on); reload++ } }, enabled = WebPolicy.secureUrl(r.url))
                     IconButton(onClick = { scope.launch(Dispatchers.IO) { Db.get(ctx).deleteSource(r.id); SourceHealth.forget(r); reload++ } }) { Icon(Icons.Filled.Delete, "Remove") }
                 }
             }
             Button(onClick = { add = true }, modifier = Modifier.padding(horizontal = 22.dp, vertical = 14.dp), shape = RoundedCornerShape(24.dp)) { Icon(Icons.Filled.Add, null); Spacer(Modifier.width(6.dp)); Text("Add a source") }
             SectionTitle(Icons.Filled.ImportExport, "Back up your sources")
-            Text("Save your sources to a CSV file, then load it on a new install or another phone so you don't have to type them in again. The file works in Swarm and Swarm Pro, and opens in any spreadsheet. It includes any Jackett API keys, so keep it somewhere private.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 22.dp, vertical = 4.dp))
+            Text("CSV is a plain text list of public HTTPS search templates. ${publicRows.size} of ${rows.size} sources can be saved. Use the encrypted backup in About for private addresses and API keys. Import CSV files only from a trusted source.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 22.dp, vertical = 4.dp))
             Row(Modifier.padding(horizontal = 22.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(enabled = rows.isNotEmpty(), onClick = { saveCsv.launch("swarm-pro-sources.csv") }, shape = RoundedCornerShape(24.dp)) { Icon(Icons.Filled.FileDownload, null); Spacer(Modifier.width(6.dp)); Text("Save as CSV") }
+                OutlinedButton(enabled = publicRows.isNotEmpty(), onClick = { Ui.requestExport { saveCsv.launch("swarm-pro-sources.csv") } }, shape = RoundedCornerShape(24.dp)) { Icon(Icons.Filled.FileDownload, null); Spacer(Modifier.width(6.dp)); Text("Save as CSV") }
                 OutlinedButton(onClick = { loadCsv.launch(arrayOf("text/csv", "text/comma-separated-values", "application/csv", "text/plain", "*/*")) }, shape = RoundedCornerShape(24.dp)) { Icon(Icons.Filled.FileUpload, null); Spacer(Modifier.width(6.dp)); Text("Load a CSV") }
             }
         }
@@ -133,7 +146,7 @@ fun SourcesScreen(nav: NavHostController) {
     csvReport?.let { (msg, skipped) ->
         AlertDialog(onDismissRequest = { csvReport = null }, title = { Text(msg) }, text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                if (skipped.isEmpty()) Text("Nothing in that file looked like a source. Each line needs an address starting with http:// or https://.", fontSize = 14.sp)
+                if (skipped.isEmpty()) Text("Nothing in that file looked like a source. Each line needs an HTTPS address.", fontSize = 14.sp)
                 else { Text("These lines were left out:", fontSize = 14.sp); skipped.take(30).forEach { Text("• $it", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp)) }; if (skipped.size > 30) Text("…and ${skipped.size - 30} more", fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp)) }
             }
         }, confirmButton = { TextButton(onClick = { csvReport = null }) { Text("OK") } })
@@ -173,7 +186,7 @@ private fun HealthCard() {
     Surface(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp), shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
             Text(when { running -> "Checking sources: ${progress.first} of ${progress.second} done"; at == 0L -> "Not checked yet"; else -> "Checked ${Fmt.age(at)}" + if (dead > 0) " · $dead not working" else "" }, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-            Text("Green: working. Amber: slow, or nothing readable came back. Red: no answer, so it's left out of searches until it works again. Swarm Pro checks once a day by itself, eight sources at a time, and carries on if you leave this screen.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+            Text("Green: working. Amber: slow, or nothing readable came back. Red: no answer, so it's left out of searches until it works again. Check sources sends the word ubuntu to each enabled source and continues if you leave this screen.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
             if (running) LinearProgressIndicator({ if (progress.second == 0) 0f else progress.first.toFloat() / progress.second }, Modifier.fillMaxWidth().padding(top = 8.dp))
             Button(enabled = !running, onClick = { scope.launch { Ui.say(SourceHealth.checkAll(ctx.applicationContext, force = true)) } }, shape = RoundedCornerShape(24.dp), modifier = Modifier.padding(top = 8.dp)) { Icon(Icons.Filled.Refresh, null); Spacer(Modifier.width(6.dp)); Text("Check sources") }
         }
@@ -190,16 +203,12 @@ private fun AddSourceDialog(onClose: () -> Unit, onSaved: () -> Unit) {
     var key by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    // 1.7: an http:// address outside the home network gets a warning first, with the https:// form offered if it works.
-    var plainWarned by remember { mutableStateOf<String?>(null) }
-    var httpsAlt by remember { mutableStateOf<String?>(null) }
-
     fun row(): SourceRow? {
         val u = url.trim()
-        if (!u.startsWith("http://", true) && !u.startsWith("https://", true)) { status = "The address must start with http:// or https://"; return null }
+        if (!WebPolicy.secureUrl(u)) { status = "Use a valid HTTPS address, including on home Wi-Fi. Leave usernames and passwords out of the address."; return null }
         val finalUrl = if (type == "site") SiteReader.toTemplate(u) ?: run { status = "Search the site for the word test first, then paste the address of that results page. Swarm Pro needs to see where the search word goes."; return null } else u
         val n = name.trim().ifBlank { try { Uri.parse(u).host ?: "Source" } catch (e: Exception) { "Source" } }
-        return SourceRow(0, type, n, finalUrl, key.trim(), true)
+        return SourceRow(0, type, n, finalUrl, if (type == "torznab") key.trim() else "", true)
     }
 
     AlertDialog(onDismissRequest = onClose, title = { Text("Add a source") }, text = {
@@ -208,30 +217,25 @@ private fun AddSourceDialog(onClose: () -> Unit, onSaved: () -> Unit) {
                 FilterChip(type == "site", { type = "site"; status = "" }, { Text("Website") })
                 FilterChip(type == "torznab", { type = "torznab"; status = "" }, { Text("Torznab / Jackett") })
             }
-            Text(if (type == "torznab") "Paste the Torznab feed address and API key from Jackett or Prowlarr, or a site's own Torznab address."
-                else "Search the site in your browser for the word test, then paste the address of the results page here.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 8.dp))
+            Text(if (type == "torznab") "Use the HTTPS feed address from a trusted Torznab server. Enter the API key separately. Test sends a sample search to that server."
+                else "Search the site for the word test. Paste the HTTPS results address without login details or tokens. Test sends a sample search to the site.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 8.dp))
             OutlinedTextField(name, { name = it }, label = { Text("Name (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(url, { url = it; status = "" }, label = { Text(if (type == "torznab") "Torznab address" else "Results page address") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
-            if (type == "torznab") OutlinedTextField(key, { key = it }, label = { Text("API key") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
+            if (type == "torznab") OutlinedTextField(key, { key = it }, label = { Text("API key") }, singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
             if (status.isNotBlank()) Text(status, fontSize = 13.sp, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 8.dp))
-            if (plainWarned == url.trim() && uk.jj.swarm.engine.PlainHttp.risky(url)) {
-                Text(uk.jj.swarm.engine.PlainHttp.WARNING + (if (httpsAlt != null) " This site works with https://." else " This site didn't answer on https://, so it may only have http://."),
-                    fontSize = 13.sp, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 8.dp))
-                if (httpsAlt != null) TextButton(onClick = { url = httpsAlt!!; httpsAlt = null; plainWarned = null }) { Text("Use https:// instead") }
-            }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
         }
     }, confirmButton = {
-        val warned = plainWarned == url.trim() && uk.jj.swarm.engine.PlainHttp.risky(url)
         TextButton(enabled = !busy, onClick = {
             val r = row() ?: return@TextButton
-            if (uk.jj.swarm.engine.PlainHttp.risky(url) && plainWarned != url.trim()) {
-                val u = url.trim(); busy = true
-                scope.launch { httpsAlt = withContext(Dispatchers.IO) { uk.jj.swarm.engine.PlainHttp.httpsWorks(u) }; plainWarned = u; busy = false }
-                return@TextButton
+            scope.launch {
+                withContext(Dispatchers.IO) { Db.get(ctx).addSource(r.type, r.name, r.url, r.apikey) }
+                onSaved()
             }
-            scope.launch(Dispatchers.IO) { Db.get(ctx).addSource(r.type, r.name, r.url, r.apikey); try { SourceHealth.checkRow(ctx.applicationContext, r) } catch (e: Exception) { }; withContext(Dispatchers.Main) { onSaved() } }
-        }) { Text(if (warned) "Keep http:// and save" else "Save") }
+        }) { Text("Save") }
     }, dismissButton = {
         Row {
             TextButton(enabled = !busy, onClick = {
@@ -264,15 +268,15 @@ fun RssScreen(nav: NavHostController) {
         IconButton(onClick = { WorkManager.getInstance(ctx).enqueue(OneTimeWorkRequestBuilder<WatchWorker>().build()); Ui.say("Checking feeds and watchlist now") }) { Icon(Icons.Filled.Refresh, "Check now") }
         IconButton(onClick = { add = true }) { Icon(Icons.Filled.Add, "Add a feed") }
     }) {
-        Text("A feed is a list a site publishes of its newest torrents. Swarm Pro checks each feed about once an hour. New items that match your filter are downloaded automatically, or just notified, as you choose.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 22.dp, vertical = 14.dp))
+        Text("Swarm Pro checks HTTPS feeds in the background about once an hour when your connection allows. Automatic downloads can start without asking. Enable them only for trusted feeds.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 22.dp, vertical = 14.dp))
         if (rows.isEmpty()) EmptyState("No feeds yet.", "Tap + to add one.")
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             rows.forEach { r ->
                 Row(Modifier.fillMaxWidth().padding(start = 22.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(r.name, fontSize = 16.sp)
-                        Text(r.url, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (uk.jj.swarm.engine.PlainHttp.risky(r.url)) Text("Not encrypted (http://): your Wi-Fi or internet provider can see this feed. Use its https:// address if it has one.", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                        Text(WebPolicy.siteLabel(r.url), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (!WebPolicy.secureUrl(r.url)) Text("Blocked. Remove this feed and add its HTTPS address.", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
                         Text((if (r.filter.isBlank()) "Everything" else "Filter: ${r.filter}") + " · " + (if (r.auto) "downloads automatically" else "notifies only") + " · checked " + (if (r.lastCheck > 0) Fmt.age(r.lastCheck) else "never"), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     IconButton(onClick = { scope.launch(Dispatchers.IO) { Db.get(ctx).deleteFeed(r.id); reload++ } }) { Icon(Icons.Filled.Delete, "Remove") }
@@ -282,8 +286,7 @@ fun RssScreen(nav: NavHostController) {
     }
     if (add) {
         var name by remember { mutableStateOf("") }; var url by remember { mutableStateOf("") }; var filter by remember { mutableStateOf("") }; var auto by remember { mutableStateOf(false) }
-        var plainWarned by remember { mutableStateOf<String?>(null) }; var httpsAlt by remember { mutableStateOf<String?>(null) }; var busy by remember { mutableStateOf(false) }
-        val warned = plainWarned == url.trim() && uk.jj.swarm.engine.PlainHttp.risky(url)
+        val valid = WebPolicy.secureUrl(url)
         AlertDialog(onDismissRequest = { add = false }, title = { Text("Add a feed") }, text = {
             Column {
                 OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true)
@@ -292,22 +295,11 @@ fun RssScreen(nav: NavHostController) {
                 Text("Words that must all appear in the title. Put - in front of a word to exclude it. Empty means everything.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
                 Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) { Text("Download matches automatically", modifier = Modifier.weight(1f)); Switch(auto, { auto = it }) }
                 Text("Items already in the feed when you add it are skipped. Only new ones count.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (warned) {
-                    Text(uk.jj.swarm.engine.PlainHttp.WARNING + (if (httpsAlt != null) " This feed works with https://." else " This feed didn't answer on https://, so it may only have http://."),
-                        fontSize = 13.sp, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 8.dp))
-                    if (httpsAlt != null) TextButton(onClick = { url = httpsAlt!!; httpsAlt = null; plainWarned = null }) { Text("Use https:// instead") }
-                }
-                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
+                if (!valid) Text("Use an HTTPS feed address without a username or password.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-        }, confirmButton = { TextButton(enabled = !busy, onClick = {
-            if (!url.trim().startsWith("http")) { Ui.say("The feed address must start with http:// or https://"); return@TextButton }
-            if (uk.jj.swarm.engine.PlainHttp.risky(url) && plainWarned != url.trim()) {
-                val u = url.trim(); busy = true
-                scope.launch { httpsAlt = withContext(Dispatchers.IO) { uk.jj.swarm.engine.PlainHttp.httpsWorks(u) }; plainWarned = u; busy = false }
-                return@TextButton
-            }
+        }, confirmButton = { TextButton(enabled = valid, onClick = {
             scope.launch(Dispatchers.IO) { Db.get(ctx).addFeed(name.trim().ifBlank { "Feed" }, url.trim(), filter.trim(), auto); reload++ }; add = false
-        }) { Text(if (warned) "Keep http:// and save" else "Save") } },
+        }) { Text("Save") } },
             dismissButton = { TextButton(onClick = { add = false }) { Text("Cancel") } })
     }
 }
@@ -321,7 +313,7 @@ fun WatchScreen(nav: NavHostController) {
     var add by remember { mutableStateOf(false) }
     LaunchedEffect(reload) { rows = withContext(Dispatchers.IO) { Db.get(ctx).watches() } }
     BackPage("Watchlist", { nav.popBackStack() }, actions = { IconButton(onClick = { add = true }) { Icon(Icons.Filled.Add, "Add") } }) {
-        Text("Saved searches. About once an hour Swarm Pro runs each one across your sources and your DHT index, with the filters it was saved with, and sends a notification when something new appears.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 22.dp, vertical = 14.dp))
+        Text("Background checks send saved search words to enabled sources, including queries saved from DHT. Swarm Pro also checks your local index and can notify you of new matches.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 22.dp, vertical = 14.dp))
         if (rows.isEmpty()) EmptyState("Nothing on your watchlist.", "Tap the bell on any search, in Search or the DHT tab, to add it.")
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             rows.forEach { r ->
@@ -373,7 +365,7 @@ fun CreateScreen(nav: NavHostController) {
 
     BackPage("Create a torrent", { nav.popBackStack() }) {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 22.dp, vertical = 14.dp)) {
-            Text("Makes a torrent from a file or folder of your own, starts seeding it from where it is, and gives you a magnet link to share.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Create and seed shares the selected file or folder from this phone. Check the contents first. Peers can see the address you connect from.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (!hasAllFiles()) Text("File access is off, so Swarm Pro may not be able to read the file. Allow it in Settings.", fontSize = 13.sp, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 8.dp))
             Row(Modifier.padding(top = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { pickFile.launch(arrayOf("*/*")) }) { Icon(Icons.Filled.Description, null); Spacer(Modifier.width(6.dp)); Text("Pick a file") }
@@ -383,7 +375,7 @@ fun CreateScreen(nav: NavHostController) {
             OutlinedTextField(trackers, { trackers = it }, label = { Text("Trackers, one per line") }, minLines = 3, maxLines = 6, modifier = Modifier.fillMaxWidth().padding(top = 14.dp))
             OutlinedTextField(comment, { comment = it }, label = { Text("Comment (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
             Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) { Text("Private torrent"); Text("Peers are found only through the trackers above, not DHT", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                Column(Modifier.weight(1f)) { Text("Private torrent"); Text("Disables DHT discovery for this torrent. Tracker addresses can appear in both the .torrent file and the magnet link.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 Switch(priv, { priv = it })
             }
             Button(enabled = path.isNotBlank() && !busy, onClick = {
@@ -403,7 +395,7 @@ fun CreateScreen(nav: NavHostController) {
                     FilledTonalButton(onClick = { Actions.share(ctx, m) }) { Text("Share") }
                     FilledTonalButton(onClick = { qr = true }) { Text("QR") }
                 }
-                Text("The .torrent file was saved next to the original.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
+                Text("The .torrent file was saved next to the original. Check for private tracker tokens before sharing either the file or the link.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
             }
         }
     }
@@ -419,12 +411,6 @@ fun AboutScreen(nav: NavHostController) {
     val crashFile = remember { File(ctx.filesDir, "crash.txt") }
     var crash by remember { mutableStateOf(if (crashFile.exists()) crashFile.readText() else "") }
     var showCrash by remember { mutableStateOf(false) }
-    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { u ->
-        if (u != null) scope.launch(Dispatchers.IO) { try { ctx.contentResolver.openOutputStream(u)?.use { it.write(Actions.exportJson(ctx).toByteArray()) }; Ui.say("Backup file saved") } catch (e: Exception) { Ui.say("Could not save the backup file") } }
-    }
-    val restore = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
-        if (u != null) scope.launch(Dispatchers.IO) { val t = try { ctx.contentResolver.openInputStream(u)?.use { it.readBytes().decodeToString() } } catch (e: Exception) { null }; Ui.say(if (t == null) "Could not read that file" else Actions.importJson(ctx, t)) }
-    }
     val engine = remember { try { LibTorrent.version() } catch (e: Throwable) { "?" } }
     val update by uk.jj.swarm.Updater.available.collectAsState()
     var checking by remember { mutableStateOf(false) }
@@ -436,13 +422,7 @@ fun AboutScreen(nav: NavHostController) {
                 Column { Text("Swarm Pro", fontSize = 24.sp, fontWeight = FontWeight.Bold); Text("Version ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · libtorrent $engine", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant); Text(uk.jj.swarm.TorusLinks.DEVELOPER, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             }
             SectionTitle(Icons.Filled.Backup, "Backup")
-            var backupNote by remember { mutableStateOf(false) }
-            ValueRow("Save a backup file", "", "Your torrent list, sources, feeds, watchlist and settings in one file") { backupNote = true }
-            if (backupNote) AlertDialog(onDismissRequest = { backupNote = false }, title = { Text("Save a backup file") },
-                text = { Text("This file isn't encrypted. It lists your torrents, saved searches and feeds, and your search sources with their API keys. Keep it somewhere private, and delete it once you've restored it. Your app lock, vault and proxy password are never put in it.") },
-                confirmButton = { TextButton(onClick = { backupNote = false; export.launch("swarm-backup.json") }) { Text("Save") } },
-                dismissButton = { TextButton(onClick = { backupNote = false }) { Text("Cancel") } })
-            ValueRow("Restore from a backup file", "", "Adds everything in the file to this phone") { restore.launch(arrayOf("application/json", "*/*")) }
+            BackupRows()
             SectionTitle(Icons.Filled.SystemUpdate, "Updates")
             ValueRow("Check for updates", when { checking -> "Checking…"; update != null -> "Update available"; else -> "" }, if (update != null) "Swarm Pro ${update!!.first}. Tap to open its page on torusapps.com" else "Looks at the Swarm Pro page on torusapps.com") {
                 if (update != null) openLink(ctx, uk.jj.swarm.TorusLinks.PAGE)
@@ -455,7 +435,7 @@ fun AboutScreen(nav: NavHostController) {
             ValueRow("Email", "", uk.jj.swarm.TorusLinks.EMAIL) { openLink(ctx, "mailto:" + uk.jj.swarm.TorusLinks.EMAIL) }
             ValueRow("Open source (GPL-3.0)", "", "View source and licence") { openLink(ctx, "https://github.com/CustomGPTer/swarm-pro") }
             SectionTitle(Icons.Filled.BugReport, "Problems")
-            ValueRow("Last crash report", if (crash.isBlank()) "None" else "View", "If Swarm Pro ever closes by itself, the reason is kept here") { if (crash.isNotBlank()) showCrash = true }
+            ValueRow("Last crash report", if (crash.isBlank()) "None" else "View", "Review the diagnostic details saved on this phone before sharing them") { if (crash.isNotBlank()) showCrash = true }
             SectionTitle(Icons.Filled.Gavel, "Open source licences")
             Text("Swarm Pro by Jonathan Jackson – torusapps.com. Free software under GPL-3.0.\n\nSwarm Pro is built on these open-source projects:\n\n• libtorrent (Arvid Norberg and contributors), BSD 3-Clause\n• libtorrent4j (Alden Torres), MIT\n• AndroidX, Jetpack Compose and Media3 (Google), Apache 2.0\n• FFmpeg audio decoders via the Jellyfin Media3 build, LGPL 2.1+ / GPL 3\n• OkHttp (Square), Apache 2.0\n• jsoup (Jonathan Hedley), MIT\n• ZXing and ZXing Android Embedded, Apache 2.0\n• Kotlin and kotlinx.coroutines (JetBrains), Apache 2.0\n• Firefox translations / Bergamot and Marian (Mozilla and contributors), MPL 2.0, with SentencePiece and Ruy, Apache 2.0, for the optional title translation\n• zxcvbn4j (Nulab Inc. and the zxcvbn authors, Dropbox), MIT, for the PIN and password strength meter, with the UK National Cyber Security Centre's 100,000 most-used passwords from SecLists (Daniel Miessler), MIT, and the EFF Large Wordlist for Passphrases (Joseph Bonneau and the Electronic Frontier Foundation), CC BY 3.0 US",
                 fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 22.dp))
@@ -469,67 +449,126 @@ fun AboutScreen(nav: NavHostController) {
 
 // ------------------------------------------------------------------------------------------- browser
 
-/** A plain in-app browser. Tapping a magnet link or a .torrent link sends it straight to Torrents. */
+/** All transfers use the same explicit Add/Cancel decision as external links. */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun BrowserScreen(nav: NavHostController) {
-    val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var address by remember { mutableStateOf((Ui.browserUrl ?: Prefs.getS("browserHome", "https://archive.org")).also { Ui.browserUrl = null }) }
+    val home = remember { (Ui.browserUrl ?: Prefs.getS("browserHome", "https://archive.org")).also { Ui.browserUrl = null } }
+    var address by remember { mutableStateOf(home) }
     var web by remember { mutableStateOf<WebView?>(null) }
     var loading by remember { mutableStateOf(false) }
-    fun go(input: String) {
-        val t = input.trim(); if (t.isEmpty()) return
-        val u = if (t.startsWith("http://", true) || t.startsWith("https://", true)) t else if (t.contains('.') && !t.contains(' ')) "https://$t" else "https://duckduckgo.com/?q=" + Uri.encode(t)
-        web?.loadUrl(u)
+    var attempt by remember { mutableIntStateOf(0) }
+    val route = remember(attempt) { WebGate.epoch }
+    var gate by remember(attempt) { mutableStateOf<String?>("") }
+    fun active() = WebGate.epoch == route && WebProxy.allowed()
+    fun stop(view: WebView) {
+        runCatching { view.settings.blockNetworkLoads = true }
+        runCatching { view.stopLoading() }
     }
-    BackHandler { if (web?.canGoBack() == true) web?.goBack() else nav.popBackStack() }
+    DisposableEffect(route, attempt) {
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        val registration = WebGate.observe {
+            main.post {
+                if (WebGate.epoch != route) {
+                    web?.let { stop(it) }
+                    loading = false
+                    gate = "The connection or privacy settings changed. Check your VPN and try again."
+                }
+            }
+        }
+        onDispose { registration.close(); main.removeCallbacksAndMessages(null) }
+    }
+    LaunchedEffect(route, attempt) {
+        gate = withContext(Dispatchers.IO) {
+            runCatching {
+                WebProxy.blockedReason() ?: if (WebProxy.applyAndWait() && active()) null
+                else "Could not confirm the network or proxy settings. No page was loaded."
+            }.getOrElse { "Could not verify the browser connection." }
+        }
+    }
+    fun go(input: String) {
+        val t = input.trim()
+        if (t.isEmpty() || !active()) return
+        val direct = when {
+            t.startsWith("http://", true) || t.startsWith("https://", true) -> t
+            t.contains("://") || t.startsWith("magnet:", true) -> return Ui.say("Enter an HTTPS address.")
+            t.contains('.') && !t.contains(' ') -> "https://$t"
+            else -> "https://duckduckgo.com/?q=" + Uri.encode(t)
+        }
+        val secure = WebPolicy.browserUrl(direct) ?: return Ui.say("Use an HTTPS address without login details.")
+        web?.loadUrl(secure)
+    }
+    BackHandler { if (active() && web?.canGoBack() == true) web?.goBack() else nav.popBackStack() }
     BackPage("Browser", { nav.popBackStack() }, actions = {
-        IconButton(onClick = { web?.reload() }) { Icon(Icons.Filled.Refresh, "Reload") }
-        IconButton(onClick = { web?.url?.let { Prefs.setS("browserHome", it); Ui.say("Set as the browser's start page") } }) { Icon(Icons.Filled.Home, "Set as start page") }
+        IconButton(onClick = { if (active()) web?.reload() }) { Icon(Icons.Filled.Refresh, "Reload") }
+        IconButton(onClick = { web?.url?.takeIf { WebPolicy.secureUrl(it) }?.let { Prefs.setS("browserHome", it); Ui.say("Set as the browser's start page") } }) { Icon(Icons.Filled.Home, "Set as start page") }
     }) {
-        OutlinedTextField(address, { address = it }, singleLine = true, shape = RoundedCornerShape(22.dp), placeholder = { Text("Web address or search words") },
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go), keyboardActions = KeyboardActions(onGo = { go(address) }),
+        OutlinedTextField(address, { address = it }, singleLine = true, shape = RoundedCornerShape(22.dp), placeholder = { Text("HTTPS address or DuckDuckGo search") },
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go, autoCorrectEnabled = false), keyboardActions = KeyboardActions(onGo = { go(address) }),
             modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp))
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
-        // 1.7: the browser follows the VPN guard, and the SOCKS5 proxy when one is set.
-        var gate by remember { mutableStateOf<String?>("") }
-        LaunchedEffect(Unit) {
-            gate = withContext(Dispatchers.IO) { uk.jj.swarm.engine.WebProxy.blockedReason() ?: run { uk.jj.swarm.engine.WebProxy.applyAndWait(); null } }
-            // 1.7.1: checked again every second, so a VPN that drops while a page is open closes the browser at once.
-            while (gate == null) { kotlinx.coroutines.delay(1000); withContext(Dispatchers.IO) { uk.jj.swarm.engine.WebProxy.blockedReason() }?.let { gate = it } }
-        }
-        if (gate == "") { Box(Modifier.weight(1f)) {}; return@BackPage }
-        if (gate != null) { Box(Modifier.weight(1f)) { EmptyState("The browser is off for now", gate!!) }; return@BackPage }
+        val reason = gate
+        if (reason == "") { Box(Modifier.weight(1f)) {}; return@BackPage }
+        if (reason != null) { Box(Modifier.weight(1f)) { EmptyState("The browser is paused", reason, "Try again") { attempt++ } }; return@BackPage }
         AndroidView(modifier = Modifier.weight(1f).fillMaxWidth(), factory = { c ->
             WebView(c).apply {
                 settings.javaScriptEnabled = true; settings.domStorageEnabled = true
                 settings.setSupportMultipleWindows(false)
-                // Swarm Pro 1.3 security: pages can't read files on the phone.
                 settings.allowFileAccess = false; settings.allowContentAccess = false
-                var touched = 0L
-                setOnTouchListener { _, e -> if (e.actionMasked == android.view.MotionEvent.ACTION_DOWN || e.actionMasked == android.view.MotionEvent.ACTION_UP) touched = android.os.SystemClock.uptimeMillis(); false }
-                // A torrent link you tapped is added straight away. One a page opens by itself is asked about first.
-                fun take(u: String, tapped: Boolean) {
-                    if (tapped || android.os.SystemClock.uptimeMillis() - touched < 5000) scope.launch { Ui.say(Actions.addAny(ctx, u, "Browser")) }
-                    else Ui.incoming.value = Ui.Incoming(u, null, "Browser")
+                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
+                // No detached background service worker may outlive this guarded browser session.
+                val workerBlocked = runCatching {
+                    ServiceWorkerController.getInstance().serviceWorkerWebSettings.blockNetworkLoads = true
+                }.isSuccess
+                val browser = this
+                fun current() = web === browser && active()
+                fun ask(raw: String) {
+                    if (!current()) return
+                    val target = WebPolicy.browserTransfer(raw) ?: return Ui.say("Unsupported or insecure download link.")
+                    val origin = browser.url?.let { WebPolicy.siteLabel(it) } ?: "Browser"
+                    Ui.incoming.compareAndSet(null, Ui.Incoming(target, null, "Browser", origin))
                 }
                 webViewClient = object : WebViewClient() {
-                    private fun capture(u: String, tapped: Boolean): Boolean {
-                        if (u.startsWith("magnet:", true) || u.substringBefore('?').endsWith(".torrent", true)) { take(u, tapped); return true }
-                        return !(u.startsWith("http://", true) || u.startsWith("https://", true))
+                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                        if (!current()) return true
+                        val u = request.url.toString()
+                        if (u.startsWith("magnet:", true) || request.url.path?.endsWith(".torrent", true) == true) {
+                            if (request.isForMainFrame) ask(u)
+                            return true
+                        }
+                        if (WebPolicy.secureUrl(u)) return false
+                        if (request.isForMainFrame && request.hasGesture() && u.startsWith("http://", true))
+                            WebPolicy.browserUrl(u)?.let { view.loadUrl(it) }
+                        return true
                     }
-                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = capture(request.url.toString(), request.hasGesture())
-                    override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) { loading = true; if (url != null) address = url }
+                    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
+                        if (active() && WebPolicy.secureUrl(request.url.toString())) null
+                        else WebResourceResponse("text/plain", "UTF-8", null)
+                    override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                        if (!current() || url == null || !WebPolicy.secureUrl(url)) { stop(view); return }
+                        loading = true; address = url
+                    }
                     override fun onPageFinished(view: WebView?, url: String?) { loading = false }
                 }
-                setDownloadListener { url, _, _, mime, _ -> if (mime == "application/x-bittorrent" || url.substringBefore('?').endsWith(".torrent", true)) take(url, false) else Ui.say("Swarm Pro's browser only picks up torrent links") }
-                loadUrl(address)
+                setDownloadListener { url, _, _, mime, _ ->
+                    if (mime == "application/x-bittorrent" || url.substringBefore('?').endsWith(".torrent", true)) ask(url)
+                    else Ui.say("Swarm Pro's browser only picks up torrent links")
+                }
                 web = this
+                val start = WebPolicy.browserUrl(address)
+                when {
+                    !workerBlocked || !current() -> { stop(this); gate = "The browser could not confirm a safe connection." }
+                    start == null -> Ui.say("Enter a valid HTTPS address without login details.")
+                    else -> loadUrl(start)
+                }
             }
         }, onRelease = {
-            // Swarm Pro 1.2.2: the pages you visited aren't kept on the phone once the browser closes. Site sign-ins (cookies) stay.
-            try { it.clearCache(true); it.clearHistory(); it.clearFormData(); android.webkit.WebStorage.getInstance().deleteAllData() } catch (e: Exception) { }
+            if (web === it) web = null
+            stop(it)
+            // Keep deliberate browser sign-ins separate from the cookie-free search profiles.
+            runCatching { it.clearCache(true); it.clearHistory(); it.clearFormData(); android.webkit.WebStorage.getInstance().deleteAllData() }
             it.destroy()
         })
     }

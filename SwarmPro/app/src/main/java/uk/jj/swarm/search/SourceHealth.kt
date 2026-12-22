@@ -26,8 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * Swarm Pro: a health check for every search source (built in and your own). Each is tried with the word "ubuntu".
  * Green: results came back. Amber: slow, or it answers with nothing readable (still searched). Red: no answer, left out
- * of searches until a later check finds it working. Checked when Swarm Pro opens (at most once a day), after a source is
- * added, and with Check sources.
+ * of searches until a later check finds it working. Run only when requested.
  *
  * The check runs on its own, apart from any screen, so leaving the Sources screen doesn't stop it. Eight sources are
  * checked at a time and each gets at most [limitMs]; the rest show "Waiting".
@@ -92,16 +91,16 @@ object SourceHealth {
      * Checks every switched-on source, [AT_ONCE] at a time. [force] ignores the once-a-day gap. The work carries on if the
      * caller goes away (for example the Sources screen is closed); the caller just stops waiting for the summary.
      */
-    suspend fun checkAll(ctx: Context, force: Boolean): String {
+    internal suspend fun checkAll(ctx: Context, force: Boolean, providers: List<Provider>? = null): String {
         init(ctx)
         if (running.value) return "Already checking"
         if (!force && System.currentTimeMillis() - Prefs.getL("healthAt", 0) < 24 * 3600_000L) return "Checked today"
-        return scope.async { runAll(ctx.applicationContext) }.await()
+        return scope.async { runAll(ctx.applicationContext, providers) }.await()
     }
 
-    private suspend fun runAll(ctx: Context): String {
+    private suspend fun runAll(ctx: Context, providers: List<Provider>?): String {
         if (!busy.compareAndSet(false, true)) return "Already checking"
-        val ps = Search.providers(ctx, includeDead = true).distinctBy { keyOf(it) }
+        val ps = (providers ?: Search.providers(ctx, includeDead = true)).distinctBy { keyOf(it) }
         if (ps.isEmpty()) { busy.set(false); return "No sources are switched on" }
         val before = checks.value
         running.value = true
@@ -172,7 +171,7 @@ object SourceHealth {
         }
         if (hits.isEmpty()) {
             // Nothing came back: see whether the site answers at all, so a slow or unreadable site isn't taken for a dead one.
-            val c = if (p is SiteProvider) code.get() else scope.async { Http.get(if (p is TorznabProvider) p.url else "https://archive.org/", fast = true).code }.let { probe ->
+            val c = if (p is SiteProvider) code.get() else scope.async { Http.get(if (p is TorznabProvider) p.url else "https://archive.org/", fast = true, allowRedirect = false).code }.let { probe ->
                 withTimeoutOrNull(20_000) { probe.await() } ?: -1.also { probe.cancel() }
             }
             return if (c in 200..399 || (c in 400..499 && c != 404 && c != 410)) Check(Health.SLOW, ms, 0, now, "Answers, but gave no results Swarm Pro could read")

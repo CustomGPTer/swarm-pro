@@ -29,8 +29,16 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
     private val appCtx: Context = ctx.applicationContext
     companion object {
         @Volatile private var inst: Db? = null
-        fun get(ctx: Context): Db = inst ?: synchronized(this) { inst ?: Db(ctx.applicationContext).also { inst = it } }
+        fun get(ctx: Context): Db {
+            val application = ctx.applicationContext
+            inst?.takeIf { it.owner === application }?.let { return it }
+            return synchronized(this) {
+                inst?.takeIf { it.owner === application } ?: Db(application).also { inst = it }
+            }
+        }
     }
+
+    private val owner = ctx.applicationContext
 
     override fun onConfigure(db: SQLiteDatabase) {
         db.enableWriteAheadLogging()
@@ -302,7 +310,7 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
 
     // ---- sources (search sites)
     fun sources(): List<SourceRow> = store.read { sources.sortedBy { it.id }.map { SourceRow(it.id, it.type, it.name, it.url, it.apikey, it.enabled) } }
-    fun addSource(type: String, name: String, url: String, apikey: String) { store.change { sources += uk.jj.swarm.secure.PrivateStore.Source(newId(), type, name, url, apikey, true) } }
+    fun addSource(type: String, name: String, url: String, apikey: String, enabled: Boolean = true) { store.change { sources += uk.jj.swarm.secure.PrivateStore.Source(newId(), type, name, url, apikey, enabled) } }
     fun setSourceEnabled(id: Long, on: Boolean) { store.change { sources.find { it.id == id }?.enabled = on } }
     fun deleteSource(id: Long) { store.change { sources.removeAll { it.id == id } } }
 

@@ -49,6 +49,9 @@ import androidx.navigation.compose.rememberNavController
 import kotlinx.coroutines.launch
 import uk.jj.swarm.engine.Crawler
 import uk.jj.swarm.engine.Engine
+import uk.jj.swarm.engine.BackgroundTransfers
+import uk.jj.swarm.secure.SecurePrefs
+import android.view.WindowManager.LayoutParams.FLAG_SECURE
 import uk.jj.swarm.play.Music
 import uk.jj.swarm.ui.*
 
@@ -58,39 +61,66 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        Prefs.init(this)
-        AppLock.init(this)
-        Engine.start(this)
-        // Swarm Pro: check the search sources when the app opens (at most once a day).
-        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch { try { uk.jj.swarm.search.SourceHealth.checkAll(applicationContext, force = false) } catch (e: Exception) { } }
+        window.addFlags(FLAG_SECURE)
+        if (!Prefs.recoveryRequired && Prefs.onboarded) {
+            BackgroundTransfers.open()
+            Engine.start(this)
+        }
         val firstStart = savedInstanceState == null && !openingOff && intent?.action == Intent.ACTION_MAIN
         handle(intent)
         setContent {
             SwarmTheme {
                 var opening by remember { mutableStateOf(firstStart) }
                 val locked by AppLock.locked.collectAsState()
+                val recovery by SecurePrefs.recovery.collectAsState()
+                val review by SecurePrefs.postEraseReview.collectAsState()
+                val erasing by SecurePrefs.erasing.collectAsState()
+                val tick by Prefs.tick.collectAsState()
+                val restricted = locked || recovery || review || erasing
+                LaunchedEffect(tick, restricted) {
+                    if (restricted || Prefs.lockOn) window.addFlags(FLAG_SECURE)
+                    else window.clearFlags(FLAG_SECURE)
+                }
+                ManualBackupHost(enabled = !restricted && !Prefs.recoveryRequired)
                 Box(Modifier.fillMaxSize()) {
-                    Root()
-                    if (locked) LockScreen()   // Swarm Pro: app lock, drawn over everything
-                    else if (!opening) IncomingDialog()
-                    if (opening) OpeningScreen("Swarm Pro", "Torrent search and downloads", MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.onSurface,
-                        androidx.compose.ui.graphics.Color(0xFFD9A92E), androidx.compose.ui.graphics.Color(0xFF141416), onFinished = { opening = false })
+                    when {
+                        recovery || review || erasing -> RecoveryScreen(recovery, erasing)
+                        locked -> LockScreen()
+                        opening -> OpeningScreen("Swarm Pro", "Torrent search and downloads", MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.onSurface,
+                            androidx.compose.ui.graphics.Color(0xFFD9A92E), androidx.compose.ui.graphics.Color(0xFF141416), onFinished = { opening = false })
+                        else -> Root()
+                    }
                 }
             }
         }
     }
 
-    override fun onResume() {
-        super.onResume()
-        // Swarm Pro: with the app lock on, keep Swarm Pro's screen out of the recent-apps preview and screenshots.
-        if (Prefs.lockOn) window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+    @Composable private fun RecoveryScreen(failed: Boolean, erasing: Boolean) {
+        Surface(Modifier.fillMaxSize()) {
+            Column(Modifier.padding(32.dp).systemBarsPadding().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.Center) {
+                Text(when { failed -> "Private storage unavailable"; erasing -> "Erasing private data…"; else -> "Private data erased" }, style = MaterialTheme.typography.titleLarge)
+                Spacer(Modifier.height(16.dp))
+                Text(when {
+                    failed -> "Swarm Pro has stopped network activity. It could not open or update protected data safely. Unlock your phone, check free space, then reopen the app to retry. Clearing app data deletes your vault."
+                    erasing -> "Transfers are blocked. If interrupted, cleanup will retry next time you open Swarm Pro."
+                    else -> "App lock is off. Review your settings when you reopen Swarm Pro. Network restrictions remain in place. If you used a proxy, enter its details again before connecting."
+                })
+                if (!erasing || failed) Button(onClick = {
+                    if (failed || SecurePrefs.completeReview()) {
+                        finishAffinity()
+                        android.os.Process.killProcess(android.os.Process.myPid())
+                    } else SecurePrefs.requireRecovery()
+                }, modifier = Modifier.padding(top = 16.dp)) { Text(if (failed) "Close and retry on next launch" else "Acknowledge and close") }
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); handle(intent) }
 
     private fun handle(i: Intent?) {
+        if (Prefs.recoveryRequired) return
         i ?: return
-        i.getStringExtra("openHash")?.let { Ui.openHash.value = it; i.removeExtra("openHash"); return }
+        i.getStringExtra("openHash")?.takeIf { it.matches(Regex("[a-fA-F0-9]{40}|[a-fA-F0-9]{64}")) }?.let { Ui.openHash.value = it; i.removeExtra("openHash"); return }
         when (i.action) {
             Intent.ACTION_VIEW -> {
                 val d = i.data ?: return
@@ -106,12 +136,38 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         }
     }
 
-    override fun onStart() { super.onStart(); Crawler.want("ui", true); if (Prefs.crawlMode == 3) Crawler.want("always", true) }
+    override fun onStart() {
+        if (!Prefs.recoveryRequired) AppLock.checkForeground()
+        super.onStart()
+        if (BackgroundTransfers.allowed()) {
+            Crawler.want("ui", true)
+            Crawler.want("always", Prefs.crawlMode == 3)
+        }
+    }
     override fun onStop() { super.onStop(); Crawler.want("ui", false) }
 }
 
 @Composable
 fun Root() {
+    val ctx = LocalContext.current
+    var onboarded by remember { mutableStateOf(Prefs.onboarded) }
+    if (!onboarded) {
+        Onboarding {
+            if (Prefs.setBChecked("onboarded", true) && !Prefs.recoveryRequired) {
+                BackgroundTransfers.open()
+                Engine.start(ctx)
+                Crawler.want("ui", true)
+                onboarded = true
+            } else SecurePrefs.requireRecovery()
+        }
+        return
+    }
+    val export by Ui.pendingExport.collectAsState()
+    DisposableEffect(Unit) { onDispose { Ui.pendingExport.value = null } }
+    export?.let { action ->
+        ConfirmItsYou({ if (Ui.pendingExport.compareAndSet(action, null)) action() },
+            { Ui.pendingExport.compareAndSet(action, null) })
+    }
     val nav = rememberNavController()
     val snack = remember { SnackbarHostState() }
     val msg by Ui.message.collectAsState()
@@ -130,7 +186,7 @@ fun Root() {
     LaunchedEffect(go) { go?.let { Ui.go.value = null; if (it == "back") nav.popBackStack() else nav.navigate(it) } }
     val engineMsg by Engine.events.collectAsState()
     LaunchedEffect(engineMsg) { engineMsg?.let { Engine.events.value = null; Ui.say(it) } }
-    var onboarded by remember { mutableStateOf(Prefs.onboarded) }
+
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
         NavHost(nav, startDestination = "home") {
@@ -154,7 +210,7 @@ fun Root() {
         uk.jj.swarm.ui.SealNoticeHost()
         SnackbarHost(snack, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 86.dp))
     }
-    if (!onboarded) Onboarding { Prefs.setB("onboarded", true); onboarded = true }
+    IncomingDialog()
 }
 
 private data class TabDef(val label: String, val icon: ImageVector)
@@ -240,11 +296,22 @@ fun Home(nav: NavHostController) {
         }
     }
 
-    if (exit) ChoiceDialog("Are you sure you want to exit?", "No", "Yes", onNo = { exit = false }, onYes = {
-        exit = false
-        (ctx as? ComponentActivity)?.finishAffinity()
-        Thread { Engine.shutdown() }.start()
-    }) { Text("Downloads stop until you open Swarm Pro again.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp)) }
+    if (exit) AlertDialog(onDismissRequest = { exit = false },
+        title = { Text("Close Swarm Pro?") },
+        text = { Text("Keep downloading with the current VPN and network rules, or stop all transfers until you open the app again.") },
+        confirmButton = { TextButton(onClick = {
+            exit = false
+            (ctx as? ComponentActivity)?.finishAndRemoveTask()
+        }) { Text("Keep downloading") } },
+        dismissButton = {
+            TextButton(onClick = { exit = false }) { Text("Cancel") }
+            TextButton(onClick = {
+                exit = false
+                BackgroundTransfers.stop(ctx)
+                (ctx as? ComponentActivity)?.finishAffinity()
+                Thread { Engine.shutdown() }.start()
+            }) { Text("Exit and stop everything") }
+        })
 }
 
 @Composable
@@ -277,6 +344,8 @@ fun batteryExempt(ctx: Context): Boolean = (ctx.getSystemService(Context.POWER_S
 @Composable
 fun Onboarding(onDone: () -> Unit) {
     val ctx = LocalContext.current
+    var crawl by remember { mutableStateOf(false) }
+    var strict by remember { mutableStateOf(Prefs.vpnMode == 2) }
     var refresh by remember { mutableIntStateOf(0) }
     val perms = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { refresh++ }
     val settings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { refresh++ }
@@ -294,12 +363,24 @@ fun Onboarding(onDone: () -> Unit) {
                         perms.launch(list.toTypedArray())
                     }
                     Step("2", if (hasAllFiles()) "File access: allowed" else "File access", "Lets Swarm Pro save into your Download folder and sort finished files into Movies, TV, Music and Books.") { askAllFiles(ctx) }
-                    Step("3", if (batteryExempt(ctx)) "Background running: allowed" else "Background running", "Stops Android pausing downloads when the screen is off.") {
+                    Step("3", if (batteryExempt(ctx)) "Background running: allowed" else "Background running", "Helps downloads continue with the screen off. Android may still restrict background work.") {
                         try { settings.launch(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + ctx.packageName))) } catch (e: Exception) { }
                     }
                 }
                 Text("Other people in a torrent swarm can see your IP address. Swarm Pro warns you when no VPN is on. Only download things you have the right to.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 10.dp))
-                Button(onClick = onDone, modifier = Modifier.fillMaxWidth().padding(top = 14.dp), shape = RoundedCornerShape(24.dp)) { Text("Done") }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(strict, { strict = it })
+                    Text("Require a VPN before connecting", fontSize = 14.sp)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(crawl, { crawl = it })
+                    Text("Run the optional DHT crawler while the app is open. It contacts other peers to index public torrents and uses extra data.", fontSize = 14.sp)
+                }
+                Button(onClick = {
+                    Prefs.setI("vpnMode", if (strict) 2 else 1)
+                    Prefs.setI("crawlMode", if (crawl) 2 else 0)
+                    onDone()
+                }, modifier = Modifier.fillMaxWidth().padding(top = 14.dp), shape = RoundedCornerShape(24.dp)) { Text("Done") }
             }
         }
     }
@@ -323,7 +404,7 @@ fun IncomingDialog() {
     val ctx = LocalContext.current
     AlertDialog(onDismissRequest = { Ui.incoming.value = null },
         title = { Text("Add this torrent?") },
-        text = { Text("Another app or a web page sent this to Swarm Pro:\n\n${i.describe()}\n\nAdding it starts the download.") },
+        text = { Text("${i.originHost?.let { "Sent by the page at $it" } ?: "Sent by another app or web page"}\n\n${i.describe()}\n\nAdding it starts the download.") },
         confirmButton = { TextButton(onClick = {
             Ui.incoming.value = null
             (ctx as? ComponentActivity)?.lifecycleScope?.launch {

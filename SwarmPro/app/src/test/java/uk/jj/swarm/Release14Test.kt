@@ -64,10 +64,12 @@ class Release14Test {
 
     @Test fun aLockFromAnEarlierVersionStillOpensWithNoRecordAndIsThenBroughtUpToDate() {
         // Build what 1.2 and 1.3 stored: the password-only record inside the earlier seal, and no wrong-PIN record yet.
-        Crypto.testChipBroken = true; Keyring.create("2580"); Crypto.testChipBroken = false
-        assertEquals("SWPID001", head()); Keyring.lockNow()
+        Keyring.create("2580")
+        Keyring.lockNow()
         val id = File(ctx.filesDir, "secure/identity")
-        id.writeBytes("SWPIDS01".toByteArray() + Crypto.seal(ctx, "swarmpro-lock-v1").seal(id.readBytes()))
+        val testSeal = Crypto.seal(ctx, "swarmpro-lock-v1")
+        val oldRecord = testSeal.openBound(id.readBytes().drop(8).toByteArray(), "swarmpro-identity-v2")
+        id.writeBytes("SWPIDS01".toByteArray() + testSeal.seal(oldRecord))
         guardFile().delete()
         assertEquals(0L, Keyring.guard.remaining())
         assertTrue(Keyring.unlock("2580") is Keyring.Result.Ok)
@@ -78,22 +80,32 @@ class Release14Test {
         assertFalse(Keyring.unlock("2580") is Keyring.Result.Ok); assertFalse(Keyring.unlocked)
     }
 
-    @Test fun aChipThatCantSealIsReportedAndTriedAgainAtTheNextUnlock() {
+    @Test fun unavailableKeystoreNeverCreatesAnUnsealedIdentityOrGeneralDataKey() {
         Crypto.testChipBroken = true
         assertFalse(Keyring.chipWorks())
-        Keyring.create("correct horse")
-        assertFalse(Keyring.chipBound); assertEquals("SWPID001", head())
-        Keyring.lockNow(); assertTrue(Keyring.unlock("correct horse") is Keyring.Result.Ok); assertFalse(Keyring.chipBound)
-        Crypto.testChipBroken = false
-        assertTrue(Keyring.chipWorks())
-        Keyring.lockNow(); assertTrue(Keyring.unlock("correct horse") is Keyring.Result.Ok)
-        assertTrue(Keyring.chipBound); assertEquals("SWPIDS02", head())
-        // The key for history and settings is retried the same way.
-        File(ctx.filesDir, "secure/data.key").delete(); DataKey.reset()
-        Crypto.testChipBroken = true; val k = DataKey.get(ctx).clone(); assertFalse(DataKey.chipBacked)
-        DataKey.reset(); Crypto.testChipBroken = false
-        assertArrayEquals(k, DataKey.get(ctx)); assertTrue(DataKey.chipBacked)
-        assertEquals("SWPDK001", String(File(ctx.filesDir, "secure/data.key").readBytes().copyOfRange(0, 8)))
+        assertTrue(runCatching { Keyring.create("correct horse") }.isFailure)
+        assertFalse(Keyring.configured)
+        val keyFile = File(ctx.filesDir, "secure/data.key")
+        val original = keyFile.readBytes()
+        val old = DataKey.get(ctx).clone()
+        try {
+            // A 1.4 device whose Keystore could not be used kept its original data key
+            // in a version-zero record. An unavailable Keystore must preserve it for retry.
+            val legacy = "SWPDK000".toByteArray() + old
+            keyFile.writeBytes(legacy)
+            DataKey.reset()
+            assertTrue(runCatching { DataKey.get(ctx) }.isFailure)
+            assertArrayEquals(legacy, keyFile.readBytes())
+            Crypto.testChipBroken = false
+            assertArrayEquals(old, DataKey.get(ctx))
+            assertTrue(DataKey.chipBacked)
+            assertEquals("SWPDK001", String(keyFile.readBytes().copyOfRange(0, 8)))
+        } finally {
+            Crypto.testChipBroken = false
+            keyFile.writeBytes(original)
+            DataKey.reset()
+            old.fill(0)
+        }
     }
 
     @Test fun theFingerprintStepNeedsItsKeyBeforeAnyPinIsTried() {
@@ -130,12 +142,12 @@ class Release14Test {
         assertTrue(AppLock.tryPin("2580") is Keyring.Result.Ok)
         assertEquals(0, Vault.waiting(ctx))
         val item = Vault.list(ctx).single()
-        assertEquals("film.mkv", item.name); assertEquals("A film", item.torrent); assertEquals(want.size.toLong(), item.size); assertNotNull(item.fileKey)
+        assertEquals("film.mkv", item.name); assertEquals("A film", item.torrent); assertEquals(want.size.toLong(), item.size); assertTrue(item.autoSealed)
         Vault.reader(ctx, item).use { r -> val out = ByteArray(want.size); var p = 0; while (p < out.size) { val n = r.read(p.toLong(), out, p, out.size - p); if (n <= 0) break; p += n }; assertArrayEquals(want, out) }
         val copy = Vault.export(ctx, item, File(ctx.filesDir, "out")); assertArrayEquals(want, copy.readBytes())
         // A file sealed by hand still works alongside, and the lock can't be turned off while the vault holds files.
         val g = File(ctx.filesDir, "Downloads/song.mp3").apply { writeBytes(ByteArray(5000) { 7 }) }
-        Vault.add(ctx, g, ""); assertEquals(2, Vault.list(ctx).size); assertNull(Vault.list(ctx).first { it.name == "song.mp3" }.fileKey)
+        Vault.add(ctx, g, ""); assertEquals(2, Vault.list(ctx).size); assertFalse(Vault.list(ctx).first { it.name == "song.mp3" }.autoSealed)
         assertFalse(AppLock.turnOff())
         Vault.list(ctx).forEach { assertTrue(Vault.remove(ctx, it)) }
         assertTrue(AppLock.turnOff()); assertFalse(SealBox.ready(ctx))

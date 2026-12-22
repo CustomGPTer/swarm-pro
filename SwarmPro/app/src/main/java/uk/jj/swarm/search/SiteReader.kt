@@ -17,6 +17,7 @@ data class Hit(
     val source: String, val title: String, val magnet: String?, val torrentUrl: String?, val hash: String?,
     val size: Long, val seeders: Int, val leechers: Int, val published: Long, val page: String?,
     val category: String = "", val note: String = "", val files: Int = -1,
+    val publicLookup: Boolean = false, // Set only by a known public catalogue or the local DHT index.
 ) {
     /** Identity used for de-duplication and the watchlist. */
     val key: String get() = hash ?: (torrentUrl ?: (if (magnet == null) page else null) ?: title).lowercase()

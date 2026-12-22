@@ -10,6 +10,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -22,6 +23,8 @@ import android.util.Log
 import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import uk.jj.swarm.Db
+import uk.jj.swarm.Prefs
 import uk.jj.swarm.Fmt
 import uk.jj.swarm.MainActivity
 import uk.jj.swarm.R
@@ -59,7 +62,7 @@ object Notify {
             .setContentIntent(open(ctx))
             .addAction(0, "Pause all", svc(ctx, TorrentService.ACT_PAUSE, 1))
             .addAction(0, "Resume all", svc(ctx, TorrentService.ACT_RESUME, 2))
-            .addAction(0, "Exit", svc(ctx, TorrentService.ACT_EXIT, 3))
+            .addAction(0, "Stop", svc(ctx, TorrentService.ACT_EXIT, 3))
             .build()
 
     fun progress(ctx: Context, g: Global, blocked: String?, need: Boolean) {
@@ -115,9 +118,75 @@ object Notify {
     }
 }
 
+/** A deliberate Stop survives process death, sticky restarts and reboot. Only opening
+ * the app again clears it. Per-download pause choices are never changed by this switch. */
+object BackgroundTransfers {
+    private const val STOPPED = "stopped18"
+    private const val ID = 7703
+    @Volatile private var halted = false
+    @Volatile private var opened = false
+    @Volatile var bootOnly = false; private set
+
+    fun stopped() = halted || Prefs.getB(STOPPED, false)
+    fun allowed(): Boolean = runCatching { !Prefs.recoveryRequired && Prefs.onboarded && !stopped() }.getOrDefault(false)
+
+    @Synchronized fun open() {
+        if (Prefs.recoveryRequired) return
+        if (stopped() && !Prefs.setBChecked(STOPPED, false)) return
+        halted = false
+        opened = true
+        bootOnly = false
+        Net.refresh()
+    }
+
+    @Synchronized fun stop(ctx: Context) {
+        Prefs.init(ctx.applicationContext)
+        halted = true
+        opened = false
+        bootOnly = false
+        WebGate.onRecovery()
+        if (!Prefs.recoveryRequired && !Prefs.getB(STOPPED, false)) Prefs.setBChecked(STOPPED, true)
+        try { ctx.stopService(Intent(ctx, TorrentService::class.java)) } catch (_: Exception) { }
+        Notify.cancelProgress(ctx)
+        try { ctx.getSystemService(NotificationManager::class.java).cancel(ID) } catch (_: Exception) { }
+    }
+
+    @Synchronized fun prepareBoot(ctx: Context): Boolean {
+        if (opened || !allowed() || !Prefs.getB("resumeBoot", true)) return false
+        if (Db.get(ctx).torrents().none { !it.completed && !it.userPaused }) return false
+        if (!allowed()) return false
+        bootOnly = true
+        return true
+    }
+
+    fun prompt(ctx: Context) {
+        if (allowed()) Notify.alert(ctx, ID, "Swarm Pro", "Open the app to resume transfers.")
+    }
+}
+
+/** Android may defer or refuse a service launch. Never start torrent work on a failed launch. */
+class DownloadBootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        val c = context.applicationContext
+        val pending = goAsync()
+        Thread {
+            try {
+                Prefs.init(c)
+                if (BackgroundTransfers.prepareBoot(c)) {
+                    try {
+                        ContextCompat.startForegroundService(c, Intent(c, TorrentService::class.java).setAction(TorrentService.ACT_BOOT))
+                    } catch (_: Exception) { BackgroundTransfers.prompt(c) }
+                }
+            } catch (_: Exception) { BackgroundTransfers.prompt(c) } finally { pending?.finish() }
+        }.start()
+    }
+}
+
 /** Keeps the process alive while torrents are active. All the work happens in [Engine]. */
 class TorrentService : Service() {
     companion object {
+        const val ACT_BOOT = "uk.jj.swarm.RESUME_UNFINISHED"
         const val ACT_PAUSE = "uk.jj.swarm.PAUSE_ALL"
         const val ACT_RESUME = "uk.jj.swarm.RESUME_ALL"
         const val ACT_EXIT = "uk.jj.swarm.EXIT"
@@ -127,7 +196,7 @@ class TorrentService : Service() {
 
         /** Called every second by the engine: starts the service when there is work, stops it after 15 idle seconds. */
         fun sync(ctx: Context, want: Boolean) {
-            if (want) {
+            if (want && BackgroundTransfers.allowed()) {
                 idleTicks = 0
                 if (!running && System.currentTimeMillis() - startAsked > 8000) {
                     startAsked = System.currentTimeMillis()
@@ -147,13 +216,19 @@ class TorrentService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        running = true
+        Prefs.init(this)
         Notify.channels(this)
         val n = Notify.build(this, "Swarm Pro", "Starting…")
         try {
             if (Build.VERSION.SDK_INT >= 34) startForeground(Notify.ID_PROGRESS, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             else startForeground(Notify.ID_PROGRESS, n)
-        } catch (e: Exception) { Log.w("Swarm Pro", "startForeground", e) }
+            running = true
+        } catch (_: Exception) {
+            BackgroundTransfers.prompt(this)
+            stopSelf()
+            return
+        }
+        if (!BackgroundTransfers.allowed()) { stopSelf(); return }
         try {
             wake = (getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "swarm:downloads").apply { setReferenceCounted(false); acquire() }
             @Suppress("DEPRECATION")
@@ -162,19 +237,46 @@ class TorrentService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        Engine.start(this)
         val action = intent?.action
-        if (action != null) Thread {
-            // The widget can start the service cold, so wait for the saved torrents to load before acting.
-            var n = 0
-            while (!Engine.ready.value && n++ < 100) Thread.sleep(100)
-            when (action) {
-                ACT_PAUSE -> Engine.pauseAll()
-                ACT_RESUME -> Engine.resumeAll()
-                ACT_EXIT -> Engine.shutdown()
-            }
-        }.start()
+        if (action == ACT_EXIT) {
+            Thread {
+                BackgroundTransfers.stop(applicationContext)
+                if (Engine.isStarted) Engine.shutdown()
+            }.start()
+            return START_NOT_STICKY
+        }
+        if (!running || !BackgroundTransfers.allowed()) { stopSelf(); return START_NOT_STICKY }
+        if (action == ACT_BOOT || intent == null) {
+            Thread {
+                val resume = try {
+                    if (action == ACT_BOOT) BackgroundTransfers.prepareBoot(applicationContext)
+                    else Db.get(applicationContext).torrents().any { !it.userPaused && !(it.completed && it.seedDone) }
+                } catch (_: Exception) { false }
+                if (resume && BackgroundTransfers.allowed() && running) Engine.start(applicationContext)
+                else if (!Engine.isStarted) stopSelf(startId)
+            }.start()
+        } else {
+            Engine.start(this)
+            if (action == ACT_PAUSE || action == ACT_RESUME) Thread {
+                var n = 0
+                while (!Engine.ready.value && n++ < 100 && BackgroundTransfers.allowed()) Thread.sleep(100)
+                if (Engine.ready.value && BackgroundTransfers.allowed()) {
+                    if (action == ACT_PAUSE) Engine.pauseAll() else Engine.resumeAll()
+                }
+            }.start()
+        }
         return START_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android's data sync budget expired. Release the service immediately and
+        // preserve resume state instead of trying to restart in the background.
+        stopSelf()
+        BackgroundTransfers.prompt(this)
+        Thread {
+            BackgroundTransfers.stop(applicationContext)
+            if (Engine.isStarted) Engine.shutdown()
+        }.start()
     }
 
     override fun onDestroy() {

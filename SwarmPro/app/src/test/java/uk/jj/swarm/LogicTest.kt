@@ -384,7 +384,11 @@ class LogicTest {
         }
         t.start()
         val unknown = "c".repeat(40)
-        val res = Scrape.scrape(listOf(H1, H2, unknown), listOf("udp://127.0.0.1:$port/announce"), 3000)
+        val res = DatagramSocket().use { client ->
+            client.soTimeout = 3000
+            client.connect(java.net.InetAddress.getByName("127.0.0.1"), port)
+            Scrape.exchange(client, listOf(H1, H2, unknown)) { }
+        }
         t.join(3000); server.close()
         assertEquals(Scrape.SL(100, 10, 1000), res[H1])
         assertEquals(Scrape.SL(101, 11, 1001), res[H2])

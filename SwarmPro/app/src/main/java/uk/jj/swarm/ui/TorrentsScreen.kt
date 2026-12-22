@@ -58,7 +58,10 @@ fun TorrentsScreen(nav: NavHostController, openMenu: () -> Unit) {
     val all by Engine.torrents.collectAsState()
     val blocked by Engine.blocked.collectAsState()
     val vpnWarn by Engine.vpnWarn.collectAsState()
-    val leakyVpn by uk.jj.swarm.engine.VpnCheck.notice.collectAsState()
+    var releaseVpn by remember { mutableStateOf<Boolean?>(null) }
+    releaseVpn?.let { forget ->
+        ConfirmDirect(forget) { releaseVpn = null }
+    }
     val ready by Engine.ready.collectAsState()
     var vpnHidden by rememberSaveable { mutableStateOf(false) }
     val altState by Engine.altState.collectAsState()
@@ -102,17 +105,11 @@ fun TorrentsScreen(nav: NavHostController, openMenu: () -> Unit) {
         header = if (filtering && !selecting) ({ SearchHeader(filter, { filter = it }, "Filter your torrents", { filtering = false; filter = "" }, {}) }) else null,
     ) {
         SubTabs(listOf("All", "Downloading", "Complete"), sub) { sub = it }
-        // 1.7: a VPN-type app that doesn't hide your address (an ad blocker, firewall or traffic monitor).
-        if (leakyVpn && blocked != Engine.VPN_LEAKY) Banner2("Your VPN app isn't hiding your IP address. It may be an ad blocker, firewall or traffic monitor rather than a VPN, so Swarm Pro is treating it as no VPN. Other people in a swarm would still see your own address.",
-            MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer, "Got it", { uk.jj.swarm.engine.VpnCheck.notice.value = false })
-        if (blocked == Engine.VPN_HOLD || blocked == Engine.VPN_LEAKY) Banner2(blocked!!, MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer, "Carry on without VPN",
-            { uk.jj.swarm.engine.VpnGuard.carryOn(); Ui.say("Carrying on without a VPN until your VPN is next connected") })
-        else if (blocked == Engine.VPN_WAIT) Banner2(blocked!!, MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer, "Carry on without VPN",
-            { uk.jj.swarm.engine.VpnGuard.carryOn(); Ui.say("Carrying on without a VPN this time. Swarm Pro will wait for it again next time it starts.") },
-            "I don't use a VPN any more", { uk.jj.swarm.engine.VpnGuard.noVpnAnyMore(); Ui.say("Done. Swarm Pro won't wait for a VPN any more. It starts remembering again if you connect one.") })
-        else if (blocked != null) Banner(blocked!!, MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer)
-        else if (leakyVpn) { }
-        else if (vpnWarn && !vpnHidden && !uk.jj.swarm.Prefs.vpnNoticeHidden) VpnNotice({ vpnHidden = true }) { uk.jj.swarm.Prefs.setB("vpnNoticeHidden", true); vpnHidden = true; Ui.say("Hidden. You can turn it back on in Settings, Privacy and safety.") }
+        if ((blocked == Engine.VPN_HOLD || blocked == Engine.VPN_WAIT) && Prefs.vpnMode != 2 && !Prefs.vpnBind)
+            Banner2(blocked.orEmpty(), MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer,
+                "Continue without VPN", { releaseVpn = false }, "I no longer use a VPN", { releaseVpn = true })
+        else if (blocked != null) Banner(blocked.orEmpty(), MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer)
+        else if (vpnWarn && !vpnHidden) VpnNotice { vpnHidden = true }
         if (update != null) Banner("Update available: Swarm Pro ${update!!.first}", action = "Open") { try { ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(update!!.second))) } catch (e: Exception) { } }
         if (fallbackDir) Banner("Saving inside the app's own folder because file access is off.", action = "Allow") { askAllFiles(ctx) }
 
@@ -251,9 +248,8 @@ fun QrDialog(text: String, onClose: () -> Unit) {
     })
 }
 
-/** Swarm Pro: the polite "no VPN" notice. Hide puts it away for now; Don't show again puts it away for good (Settings brings it back). */
 @Composable
-private fun VpnNotice(onHide: () -> Unit, onNever: () -> Unit) {
+private fun VpnNotice(onHide: () -> Unit) {
     Surface(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp), shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.tertiaryContainer) {
         Column(Modifier.padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -261,10 +257,10 @@ private fun VpnNotice(onHide: () -> Unit, onNever: () -> Unit) {
                 Spacer(Modifier.width(8.dp))
                 Text("No VPN detected", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onTertiaryContainer)
             }
-            Text("Just so you know: while you download or share, other people in the swarm can see your IP address. A VPN app keeps it private. Everything still works as normal.",
+            Text("Without a VPN, peers, trackers and websites may see your public IP address. Turn on Strict mode to require a VPN.",
                 fontSize = 13.sp, color = MaterialTheme.colorScheme.onTertiaryContainer, modifier = Modifier.padding(top = 4.dp, end = 8.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                TextButton(onClick = onNever) { Text("Don't show again", fontSize = 13.sp) }
+
                 TextButton(onClick = onHide) { Text("Hide", fontSize = 13.sp) }
             }
         }
@@ -300,4 +296,28 @@ private fun QueueList(items: List<TItem>, nav: NavHostController, modifier: Modi
             }
         }
     }
+}
+
+@Composable
+internal fun ConfirmDirect(forget: Boolean, dismiss: () -> Unit) {
+    var authenticate by remember { mutableStateOf(false) }
+    fun apply() {
+        val guard = uk.jj.swarm.engine.VpnGuard
+        val net = uk.jj.swarm.engine.Net
+        net.refresh()
+        if (!Prefs.recoveryRequired && !uk.jj.swarm.AppLock.locked.value && !net.vpnRaw &&
+            Prefs.vpnMode == 1 && !Prefs.vpnBind && !net.unavailable && guard.holding.value) {
+            if (forget) guard.noVpnAnyMore() else guard.carryOn()
+            Ui.say(if (guard.blocking()) "VPN protection is still required" else "Continuing without a VPN")
+        } else Ui.say("The network or your protection settings changed. Check the current status.")
+        dismiss()
+    }
+    if (authenticate) uk.jj.swarm.ConfirmItsYou({ apply() }, dismiss)
+    else AlertDialog(onDismissRequest = dismiss,
+        title = { Text("Expose your IP address?", color = MaterialTheme.colorScheme.error) },
+        text = { Text("Downloads, uploads, searches and web requests may resume immediately. Peers, trackers and websites may see your public IP address. " +
+            if (forget) "Swarm Pro will stop waiting on future launches until you next use a VPN."
+            else "This exception ends when the VPN reconnects or the app process restarts.") },
+        confirmButton = { TextButton(onClick = { if (Prefs.lockOn) authenticate = true else apply() }) { Text("Continue without VPN") } },
+        dismissButton = { TextButton(onClick = dismiss) { Text("Stay paused") } })
 }

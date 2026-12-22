@@ -7,7 +7,12 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
-import android.net.wifi.WifiManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Handler
+import android.os.Looper
+import uk.jj.swarm.engine.Net
+import uk.jj.swarm.engine.WebGate
 import android.util.Log
 import android.util.LruCache
 import androidx.compose.foundation.Image
@@ -46,11 +51,31 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.io.RandomAccessFile
 import java.net.Inet4Address
-import java.net.NetworkInterface
+import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.UUID
 import kotlin.concurrent.thread
+
+/** Revoke streaming immediately, even when lock/erase was triggered off the main thread. */
+object MediaPrivacy {
+    private val version = java.util.concurrent.atomic.AtomicLong()
+    val generation get() = version.get()
+    val blocked get() = AppLock.locked.value || Prefs.recoveryRequired
+    fun onLock() = close(false)
+    fun onErase() = close(true)
+    private fun close(erase: Boolean) {
+        version.incrementAndGet()
+        Cast.invalidate()
+        Covers.wipe()
+        uk.jj.swarm.ui.clearMediaThumbnails()
+        val release = Runnable {
+            runCatching { uk.jj.swarm.play.PlayerActivity.closeForPrivacy() }
+            runCatching { if (erase) uk.jj.swarm.play.Music.stop() else uk.jj.swarm.play.Music.onLock() }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) release.run() else Handler(Looper.getMainLooper()).postAtFrontOfQueue(release)
+    }
+}
 
 // ------------------------------------------------------------------------------------------------ album covers
 
@@ -59,20 +84,27 @@ object Covers {
     private val cache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) { override fun sizeOf(key: String, value: Bitmap) = value.byteCount }
     private val none = HashSet<String>()
 
+    fun wipe() { synchronized(none) { cache.evictAll(); none.clear() } }
+
     fun load(path: String, px: Int): Bitmap? {
+        val epoch = MediaPrivacy.generation
+        if (MediaPrivacy.blocked) return null
         cache.get(path)?.let { return it }
         synchronized(none) { if (path in none) return null }
         val bytes = try { MediaMetadataRetriever().run { try { setDataSource(path); embeddedPicture } finally { release() } } } catch (t: Throwable) { null }
         val bmp = (bytes?.let { decode(it, px) }) ?: folderImage(File(path).parentFile, px)
-        if (bmp != null) cache.put(path, bmp) else synchronized(none) { none += path }
-        return bmp
+        synchronized(none) {
+            if (MediaPrivacy.blocked || epoch != MediaPrivacy.generation) return null
+            if (bmp != null) cache.put(path, bmp) else none += path
+            return bmp
+        }
     }
 
     private fun folderImage(dir: File?, px: Int): Bitmap? {
         val files = dir?.listFiles() ?: return null
         val pick = listOf("cover", "folder", "front", "album").firstNotNullOfOrNull { n -> files.firstOrNull { it.nameWithoutExtension.equals(n, true) && it.extension.lowercase() in setOf("jpg", "jpeg", "png", "webp") } }
             ?: files.filter { it.extension.lowercase() in setOf("jpg", "jpeg", "png") && it.length() in 10_000..8_000_000 }.takeIf { it.size in 1..2 }?.first()
-        return pick?.let { try { decode(it.readBytes(), px) } catch (t: Throwable) { null } }
+        return pick?.takeIf { it.length() in 1..8_000_000 }?.let { try { decode(it.readBytes(), px) } catch (t: Throwable) { null } }
     }
 
     private fun decode(b: ByteArray, px: Int): Bitmap? {
@@ -151,7 +183,8 @@ object Stats {
 /** Settings for the Cast library: the standard receiver on the TV, nothing else. */
 class CastOptionsProvider : OptionsProvider {
     override fun getCastOptions(context: Context): CastOptions =
-        CastOptions.Builder().setReceiverApplicationId(CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID).build()
+        CastOptions.Builder().setReceiverApplicationId(CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID)
+            .setResumeSavedSession(false).build()
     override fun getAdditionalSessionProviders(context: Context): List<SessionProvider>? = null
 }
 
@@ -165,17 +198,51 @@ object Cast {
     val status = MutableStateFlow<String?>(null)
     private var router: MediaRouter? = null
     private var cb: MediaRouter.Callback? = null
-    private var pending: Pair<File, String>? = null
-    private var listening = false
+    private data class Request(val file: File, val title: String, val device: String, val route: Long, val epoch: Long)
+    @Volatile private var pending: Request? = null
+    private var manager: com.google.android.gms.cast.framework.SessionManager? = null
+    private val main by lazy { Handler(Looper.getMainLooper()) }
+    private const val WAIT = "Casting needs a direct Wi-Fi connection permitted by your privacy settings. Casting stays off on a VPN or proxy."
+    @Volatile private var routeEpoch = -1L
+    private val registration = WebGate.observe { if (routeEpoch >= 0) invalidate() }
+
+    private fun permitted(epoch: Long) = runCatching {
+        !MediaPrivacy.blocked && !Prefs.proxyOn && !Net.vpnRaw && !Net.vpn && !Prefs.vpnBind &&
+            Prefs.vpnMode != 2 && !Net.metered && WebGate.epoch == epoch && WebGate.reason() == null
+    }.getOrDefault(false)
+
+    /** Stop accepted sockets now. Route and Cast framework operations run on Android's main thread. */
+    fun invalidate() {
+        val inUse = routeEpoch >= 0
+        routeEpoch = -1L
+        pending = null
+        Server.stop()
+        devices.value = emptyList()
+        status.value = null
+        if (!inUse) return
+        val release = Runnable {
+            if (routeEpoch < 0) {
+                stopLooking()
+                runCatching { manager?.endCurrentSession(true) }
+                if (!MediaPrivacy.blocked) status.value = WAIT
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) release.run() else main.postAtFrontOfQueue(release)
+    }
 
     private fun selector() = MediaRouteSelector.Builder().addControlCategory(CastMediaControlIntent.categoryForCast(CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID)).build()
 
     /** Starts looking for TVs. Call [stopLooking] when the picker closes. */
     fun startLooking(ctx: Context) {
+        stopLooking()
+        val epoch = WebGate.epoch
+        if (wifiAddress(ctx, epoch, null) == null) { invalidate(); status.value = WAIT; return }
+        routeEpoch = epoch
+        if (!Server.running) status.value = null
         try {
             CastContext.getSharedInstance(ctx.applicationContext)   // sets up the Cast library the first time
             val r = MediaRouter.getInstance(ctx.applicationContext); router = r
-            fun refresh() { devices.value = r.routes.filter { it.matchesSelector(selector()) && !it.isDefault && it.isEnabled }.map { Device(it.id, it.name) } }
+            fun refresh() { if (routeEpoch != epoch || !permitted(epoch)) return; devices.value = r.routes.filter { it.matchesSelector(selector()) && !it.isDefault && it.isEnabled }.map { Device(it.id, it.name) } }
             val c = object : MediaRouter.Callback() {
                 override fun onRouteAdded(router: MediaRouter, route: MediaRouter.RouteInfo) = refresh()
                 override fun onRouteRemoved(router: MediaRouter, route: MediaRouter.RouteInfo) = refresh()
@@ -187,116 +254,201 @@ object Cast {
         } catch (t: Throwable) { Log.w("SwarmPro", "cast", t); status.value = "Casting isn't available on this phone (it needs Google Play services)" }
     }
 
-    fun stopLooking() { try { cb?.let { router?.removeCallback(it) } } catch (t: Throwable) { }; cb = null }
+    fun stopLooking() {
+        try { cb?.let { router?.removeCallback(it) } } catch (_: Throwable) { }
+        cb = null
+        devices.value = emptyList()
+        if (!Server.running && pending == null) routeEpoch = -1L
+    }
 
-    /** Connects to [d] and plays [file] on it. */
+    /** Connect only to the route the user selected in this session. */
     fun play(ctx: Context, d: Device, file: File, title: String) {
+        val epoch = routeEpoch
+        val app = ctx.applicationContext
+        if (wifiAddress(app, epoch, null) == null || d !in devices.value || !file.isFile) {
+            invalidate(); status.value = WAIT; return
+        }
         try {
-            val cc = CastContext.getSharedInstance(ctx.applicationContext)
-            pending = file to title
-            if (!listening) {
-                listening = true
+            val cc = CastContext.getSharedInstance(app)
+            Server.stop()
+            pending = Request(file, title, d.id, epoch, MediaPrivacy.generation)
+            if (manager == null) {
                 cc.sessionManager.addSessionManagerListener(object : SessionManagerListener<CastSession> {
-                    override fun onSessionStarted(s: CastSession, id: String) = load(ctx, s)
-                    override fun onSessionResumed(s: CastSession, wasSuspended: Boolean) = load(ctx, s)
+                    override fun onSessionStarted(s: CastSession, id: String) = load(app, s)
+                    override fun onSessionResumed(s: CastSession, wasSuspended: Boolean) = load(app, s)
                     override fun onSessionEnded(s: CastSession, error: Int) { Server.stop(); status.value = null }
-                    override fun onSessionStartFailed(s: CastSession, error: Int) { status.value = "Couldn't connect to the TV"; Server.stop() }
+                    override fun onSessionStartFailed(s: CastSession, error: Int) { pending = null; status.value = "Couldn't connect to the TV"; Server.stop() }
                     override fun onSessionStarting(s: CastSession) { status.value = "Connecting to the TV…" }
-                    override fun onSessionEnding(s: CastSession) {}
-                    override fun onSessionResumeFailed(s: CastSession, error: Int) {}
-                    override fun onSessionSuspended(s: CastSession, reason: Int) {}
-                    override fun onSessionResuming(s: CastSession, id: String) {}
+                    override fun onSessionEnding(s: CastSession) { Server.stop() }
+                    override fun onSessionResumeFailed(s: CastSession, error: Int) { pending = null; Server.stop() }
+                    override fun onSessionSuspended(s: CastSession, reason: Int) { pending = null; Server.stop(); status.value = "Casting paused. Choose the TV again to resume." }
+                    override fun onSessionResuming(s: CastSession, id: String) { Server.stop() }
                 }, CastSession::class.java)
+                manager = cc.sessionManager
             }
             val current = cc.sessionManager.currentCastSession
-            if (current != null && current.isConnected && router?.selectedRoute?.id == d.id) load(ctx, current)
-            else router?.routes?.firstOrNull { it.id == d.id }?.let { it.select(); status.value = "Connecting to ${d.name}…" }
-        } catch (t: Throwable) { Log.w("SwarmPro", "cast play", t); status.value = "Couldn't start casting" }
+            if (current != null && current.isConnected && router?.selectedRoute?.id == d.id) load(app, current)
+            else {
+                val route = router?.routes?.firstOrNull { it.id == d.id && it.isEnabled } ?: error("No receiver")
+                status.value = "Connecting to ${d.name}…"; route.select()
+            }
+        } catch (_: Throwable) { pending = null; Server.stop(); status.value = "Couldn't start casting" }
     }
 
     private fun load(ctx: Context, s: CastSession) {
-        val (file, title) = pending ?: return
+        val job = pending ?: return
         pending = null
-        val ip = wifiAddress(ctx) ?: run { status.value = "Connect the phone to the same Wi-Fi as the TV"; return }
-        // Swarm Pro 1.3 security: only the TV may fetch the video, and only over Wi-Fi.
-        val tv = try { s.castDevice?.inetAddress } catch (t: Throwable) { null }
-        val url = Server.serve(file, ip, tv, Store.isPrivate(ctx, file)) ?: run { status.value = "Couldn't share the video with the TV"; return }
-        val meta = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply { putString(MediaMetadata.KEY_TITLE, title) }
-        val info = MediaInfo.Builder(url).setStreamType(MediaInfo.STREAM_TYPE_BUFFERED).setContentType(mime(file.name)).setMetadata(meta).build()
-        s.remoteMediaClient?.load(MediaLoadRequestData.Builder().setMediaInfo(info).setAutoplay(true).build())
-        status.value = "Playing on the TV: $title"
+        val tv = runCatching { s.castDevice?.inetAddress as? Inet4Address }.getOrNull()
+        if (tv == null || !s.isConnected || router?.selectedRoute?.id != job.device || job.epoch != MediaPrivacy.generation) {
+            Server.stop(); status.value = "Couldn't verify the selected TV."; return
+        }
+        val local = wifiAddress(ctx, job.route, tv) ?: run { Server.stop(); status.value = WAIT; return }
+        try {
+            val client = s.remoteMediaClient ?: error("No receiver")
+            val privateFile = Store.isPrivate(ctx, job.file)
+            val url = Server.serve(job.file, local, tv) {
+                job.epoch == MediaPrivacy.generation && job.route == routeEpoch && permitted(job.route)
+            } ?: error("Connection unavailable")
+            val meta = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
+                putString(MediaMetadata.KEY_TITLE, if (privateFile) "Private video" else job.title)
+            }
+            val info = MediaInfo.Builder(url).setStreamType(MediaInfo.STREAM_TYPE_BUFFERED).setContentType(mime(job.file.name)).setMetadata(meta).build()
+            if (!Server.running || !permitted(job.route)) error("Connection changed")
+            client.load(MediaLoadRequestData.Builder().setMediaInfo(info).setAutoplay(true).build())
+            status.value = if (privateFile) "Playing private video on the TV" else "Playing on the TV: ${job.title}"
+            val current = Server.id
+            main.postDelayed(object : Runnable {
+                override fun run() {
+                    if (!Server.running || current != Server.id) return
+                    val valid = runCatching { s.isConnected && s.castDevice?.inetAddress == tv && router?.selectedRoute?.id == job.device &&
+                        wifiAddress(ctx, job.route, tv) == local }.getOrDefault(false)
+                    if (valid) main.postDelayed(this, 1000) else invalidate()
+                }
+            }, 1000)
+        } catch (_: Throwable) { Server.stop(); status.value = "Couldn't share the video with the TV" }
     }
 
-    /** Stops casting and the little web server. */
     fun stop(ctx: Context) {
-        try { CastContext.getSharedInstance(ctx.applicationContext).sessionManager.endCurrentSession(true) } catch (t: Throwable) { }
-        Server.stop(); status.value = null
+        pending = null
+        Server.stop()
+        runCatching { manager?.endCurrentSession(true) }
+        status.value = null
     }
 
     fun mime(name: String) = when (name.substringAfterLast('.', "").lowercase()) { "mp4", "m4v" -> "video/mp4"; "webm" -> "video/webm"; "mkv" -> "video/x-matroska"; "mov" -> "video/quicktime"; "avi" -> "video/x-msvideo"; else -> "video/mp4" }
 
-    private fun wifiAddress(ctx: Context): String? {
-        try {
-            for (ni in NetworkInterface.getNetworkInterfaces()) {
-                if (!ni.isUp || ni.isLoopback || ni.name.startsWith("tun") || ni.name.startsWith("rmnet")) continue
-                for (a in ni.inetAddresses) if (a is Inet4Address && a.isSiteLocalAddress) return a.hostAddress
+    private fun wifiAddress(ctx: Context, epoch: Long, receiver: Inet4Address?): Inet4Address? {
+        return try {
+            if (!permitted(epoch)) return null
+            val cm = ctx.getSystemService(ConnectivityManager::class.java) ?: return null
+            val network = cm.activeNetwork ?: return null
+            if (network != Net.selected || cm.boundNetworkForProcess?.let { it != network } == true) return null
+            val caps = cm.getNetworkCapabilities(network) ?: return null
+            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) return null
+            val props = cm.getLinkProperties(network) ?: return null
+            val link = props.linkAddresses.firstOrNull { item ->
+                val a = item.address as? Inet4Address ?: return@firstOrNull false
+                a.isSiteLocalAddress && (receiver == null || sameSubnet(a, receiver, item.prefixLength))
             }
-        } catch (t: Throwable) { }
-        return null
+            link?.address as? Inet4Address
+        } catch (_: Throwable) { null }
     }
 
-    /**
-     * One file, one random path, byte ranges for seeking. Answers nothing else. Since 1.3 it listens only on the
-     * phone's Wi-Fi address (not mobile data or a VPN), answers only the TV when the TV's address is known, and stops
-     * handing out a private file while Swarm Pro is locked.
-     */
-    object Server {
-        private var sock: ServerSocket? = null
-        @Volatile private var file: File? = null
-        @Volatile private var token = ""
-        @Volatile private var only: java.net.InetAddress? = null
-        @Volatile private var private = false
+    internal fun sameSubnet(local: Inet4Address, remote: Inet4Address, prefix: Int): Boolean {
+        if (prefix !in 8..30 || !local.isSiteLocalAddress || !remote.isSiteLocalAddress || local == remote) return false
+        val a = java.nio.ByteBuffer.wrap(local.address).int
+        val b = java.nio.ByteBuffer.wrap(remote.address).int
+        val mask = -1 shl (32 - prefix)
+        val host = b and mask.inv()
+        return (a and mask) == (b and mask) && host != 0 && host != mask.inv()
+    }
 
-        @Synchronized fun serve(f: File, ip: String, tv: java.net.InetAddress? = null, isPrivate: Boolean = false): String? {
+    /** Each transfer has an immutable receiver, file and random path. Stop closes all accepted clients too. */
+    object Server {
+        private class Session(val socket: ServerSocket, val file: File, val source: RandomAccessFile, val tv: Inet4Address,
+            val path: String, val permitted: () -> Boolean) {
+            val clients = HashSet<Socket>()
+        }
+        @Volatile private var session: Session? = null
+        val running get() = session != null
+        val id get() = session?.path
+
+        @Synchronized internal fun serve(f: File, ip: Inet4Address, tv: Inet4Address?, allowed: () -> Boolean): String? {
             stop()
+            if (tv == null || !allowed() || !f.isFile || f.length() <= 0) return null
+            val ss = try { ServerSocket(0, 8, ip) } catch (_: Exception) { return null }
             return try {
-                val ss = ServerSocket(0, 8, java.net.InetAddress.getByName(ip)); sock = ss; file = f; only = tv?.takeIf { it is java.net.Inet4Address }; private = isPrivate
-                token = UUID.randomUUID().toString().replace("-", "")
-                thread(name = "swarm-cast-server", isDaemon = true) { while (!ss.isClosed) { try { val c = ss.accept(); thread(isDaemon = true) { answer(c) } } catch (t: Throwable) { } } }
-                "http://$ip:${ss.localPort}/$token/" + java.net.URLEncoder.encode(f.name, "UTF-8").replace("+", "%20")
-            } catch (t: Throwable) { null }
+                val path = "/${UUID.randomUUID()}/video"
+                val item = Session(ss, f, RandomAccessFile(f, "r"), tv, path, allowed)
+                session = item
+                if (!allowed()) { stop(); return null }
+                thread(name = "swarm-cast-server", isDaemon = true) {
+                    while (session === item && !ss.isClosed) {
+                        val client = try { ss.accept() } catch (_: Exception) { break }
+                        if (!register(item, client)) { runCatching { client.close() }; continue }
+                        thread(name = "swarm-cast-response", isDaemon = true) {
+                            try { answer(item, client) } catch (_: Exception) { }
+                            finally { runCatching { client.close() }; synchronized(this@Server) { item.clients.remove(client) } }
+                        }
+                    }
+                    synchronized(this@Server) { if (session === item) stop() }
+                }
+                "http://${ip.hostAddress}:${ss.localPort}$path"
+            } catch (_: Exception) { stop(); runCatching { ss.close() }; null }
         }
 
-        @Synchronized fun stop() { try { sock?.close() } catch (t: Throwable) { }; sock = null; file = null }
+        @Synchronized private fun register(item: Session, c: Socket): Boolean {
+            if (session !== item || c.inetAddress != item.tv || item.clients.size >= 8) return false
+            item.clients += c
+            return true
+        }
 
-        private fun answer(c: Socket) {
+        @Synchronized fun stop() {
+            val current = session ?: return
+            session = null
+            runCatching { current.socket.close() }
+            for (client in current.clients) runCatching { client.close() }
+            current.clients.clear()
+            runCatching { current.source.close() }
+        }
+
+        private fun answer(item: Session, c: Socket) {
+            fun active() = session === item && item.permitted() && !c.isClosed && c.inetAddress == item.tv
             c.use { s ->
+                if (!active()) return
+                s.soTimeout = 8000
                 val input = BufferedInputStream(s.getInputStream())
                 val lines = ArrayList<String>()
                 val sb = StringBuilder()
-                while (true) { val b = input.read(); if (b < 0) break; if (b == '\n'.code) { val l = sb.toString().trimEnd('\r'); if (l.isEmpty()) break; lines += l; sb.clear() } else sb.append(b.toChar()); if (sb.length > 8192) return }
+                while (true) { val b = input.read(); if (b < 0) break; if (b == '\n'.code) { val l = sb.toString().trimEnd('\r'); if (l.isEmpty()) break; lines += l; sb.clear() } else sb.append(b.toChar()); if (sb.length > 8192 || lines.size > 80) return }
                 val req = lines.firstOrNull()?.split(' ') ?: return
                 val out = s.getOutputStream()
-                val f = file
-                val tv = only
-                val allowed = (tv == null || s.inetAddress?.hostAddress == tv.hostAddress) && !(private && uk.jj.swarm.AppLock.locked.value)
-                if (f == null || !allowed || req.size < 2 || !req[1].startsWith("/$token/")) { out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".toByteArray()); return }
-                val len = f.length()
+                val f = item.file
+                if (!active() || !f.isFile || req.size < 2 || req[0] !in setOf("GET", "HEAD") || req[1] != item.path) {
+                    out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".toByteArray()); return
+                }
+                val len = item.source.length()
                 val range = lines.firstOrNull { it.startsWith("Range:", true) }?.substringAfter("=")?.substringBefore(',')?.trim()
                 var start = 0L; var end = len - 1
                 if (range != null) {
                     val a = range.substringBefore('-').trim().toLongOrNull(); val b = range.substringAfter('-').trim().toLongOrNull()
                     if (a == null && b != null) start = maxOf(0L, len - b)          // "bytes=-500": the last 500 bytes
                     else { if (a != null) start = a; if (b != null) end = minOf(b, len - 1) }
-                    if (start >= len || start > end) { out.write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$len\r\nContent-Length: 0\r\n\r\n".toByteArray()); return }
+                    if (start < 0 || start >= len || start > end) { out.write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$len\r\nContent-Length: 0\r\n\r\n".toByteArray()); return }
                 }
                 val head = (if (range != null) "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes $start-$end/$len\r\n" else "HTTP/1.1 200 OK\r\n") +
-                    "Content-Type: ${mime(f.name)}\r\nAccept-Ranges: bytes\r\nContent-Length: ${end - start + 1}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                    "Content-Type: ${mime(f.name)}\r\nAccept-Ranges: bytes\r\nContent-Length: ${end - start + 1}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
                 out.write(head.toByteArray())
                 if (req[0] == "HEAD") return
-                RandomAccessFile(f, "r").use { raf ->
-                    raf.seek(start); val buf = ByteArray(64 * 1024); var left = end - start + 1
-                    while (left > 0) { val n = raf.read(buf, 0, minOf(buf.size.toLong(), left).toInt()); if (n < 0) break; out.write(buf, 0, n); left -= n }
+                val buf = ByteArray(64 * 1024)
+                var pos = start
+                while (pos <= end && active()) {
+                    val part = java.nio.ByteBuffer.wrap(buf, 0, minOf(buf.size.toLong(), end - pos + 1).toInt())
+                    val n = item.source.channel.read(part, pos)
+                    if (n <= 0 || !active()) return
+                    out.write(buf, 0, n)
+                    pos += n
                 }
                 out.flush()
             }
@@ -310,6 +462,14 @@ fun CastPicker(file: File, title: String, onClose: () -> Unit) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val devices by Cast.devices.collectAsState()
     val status by Cast.status.collectAsState()
+    var confirm by remember(file) { mutableStateOf<Cast.Device?>(null) }
+    val privateFile = remember(file) { Store.isPrivate(ctx, file) }
+    confirm?.let { device ->
+        ConfirmItsYou({
+            confirm = null
+            if (!MediaPrivacy.blocked) Cast.play(ctx, device, file, title)
+        }, { confirm = null })
+    }
     DisposableEffect(Unit) { Cast.startLooking(ctx); onDispose { Cast.stopLooking() } }
     androidx.compose.material3.AlertDialog(onDismissRequest = onClose, title = { androidx.compose.material3.Text("Cast to TV") }, text = {
         Column {
@@ -317,11 +477,11 @@ fun CastPicker(file: File, title: String, onClose: () -> Unit) {
                 fontSize = androidx.compose.ui.unit.TextUnit(14f, androidx.compose.ui.unit.TextUnitType.Sp))
             if (devices.isEmpty() && status == null) androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 12.dp))
             devices.forEach { d ->
-                androidx.compose.material3.TextButton(onClick = { Cast.play(ctx, d, file, title) }, modifier = Modifier.fillMaxWidth()) {
+                androidx.compose.material3.TextButton(onClick = { if (privateFile) confirm = d else Cast.play(ctx, d, file, title) }, modifier = Modifier.fillMaxWidth()) {
                     Icon(androidx.compose.material.icons.Icons.Filled.Tv, null); Spacer(Modifier.width(10.dp)); androidx.compose.material3.Text(d.name, modifier = Modifier.weight(1f))
                 }
             }
-            androidx.compose.material3.Text("The phone and the TV need to be on the same Wi-Fi. The video plays from the phone, so keep Swarm Pro open nearby. Most TVs play MP4 best.",
+            androidx.compose.material3.Text("Choosing a TV sends the video over unencrypted local Wi-Fi. Only use a trusted network and TV. Locking Swarm Pro or changing networks stops the stream. The TV may keep playing buffered video.",
                 fontSize = androidx.compose.ui.unit.TextUnit(12f, androidx.compose.ui.unit.TextUnitType.Sp), color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 12.dp))
         }
     }, confirmButton = { androidx.compose.material3.TextButton(onClick = onClose) { androidx.compose.material3.Text("Close") } },

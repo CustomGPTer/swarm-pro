@@ -103,12 +103,20 @@ object SourcesCsv {
             }
             val type = typeOf(typeText, url, key)
             val finalUrl = if (type == "site") SiteReader.toTemplate(url) else url
-            if (finalUrl == null) { skipped += "Line $line: ${short(url)} has no search word in it (search the site for test and use that results page)"; continue }
+            if (finalUrl == null) { skipped += "Line $line: the address has no search word in it (search the site for test and use that results page)"; continue }
             val nice = name.ifBlank { hostOf(url) }
             val on = onText.lowercase() !in setOf("no", "n", "off", "false", "0", "disabled")
             entries += Entry(type, nice, finalUrl, key, on)
         }
         return Parsed(entries, skipped)
+    }
+
+    /** Preserve compatibility with old CSV syntax, but never install a plaintext or unsafe endpoint. */
+    fun parseForImport(text: String): Parsed {
+        val parsed = parse(text)
+        val accepted = parsed.entries.filter { WebPolicy.secureUrl(it.url) }
+        val rejected = parsed.entries.size - accepted.size
+        return Parsed(accepted, if (rejected == 0) parsed.skipped else parsed.skipped + "$rejected source(s) require an HTTPS address without login details.")
     }
 
     /** Which entries are new, judged by address (ignoring case, a trailing slash and http/https). */

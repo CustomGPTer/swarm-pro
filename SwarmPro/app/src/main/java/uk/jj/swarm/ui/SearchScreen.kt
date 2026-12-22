@@ -34,6 +34,11 @@ import androidx.navigation.NavHostController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
+import uk.jj.swarm.engine.WebGate
+import uk.jj.swarm.engine.Net
+import uk.jj.swarm.search.WebPolicy
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uk.jj.swarm.Actions
@@ -60,7 +65,8 @@ val Red = Color(0xFFD64545)
 object SearchState {
     var query by mutableStateOf("")
     var hits by mutableStateOf<List<Hit>>(emptyList())
-    var live by mutableStateOf<Map<String, Scrape.SL>>(emptyMap())
+    var revision by mutableLongStateOf(0L)
+        private set
     var loading by mutableStateOf(false)
     var progress by mutableStateOf("")
     /** 1.7: why the last search couldn't be sent (the VPN guard), or null. */
@@ -73,42 +79,61 @@ object SearchState {
     private var filterLoaded = false
     private val asked = HashSet<String>()
     private var job: Job? = null
-    private val scope = CoroutineScope(Dispatchers.Main)
+    private val tasks = SupervisorJob()
+    private val scope = CoroutineScope(Dispatchers.Main + tasks)
+    private var generation = 0L
+
+    /** A late result or translation must not put old search text back after a lock or erase. */
+    @Synchronized fun reset() {
+        generation++
+        tasks.cancelChildren()
+        job = null
+        asked.clear()
+        query = ""; hits = emptyList(); english = emptyMap(); progress = ""; paused = null
+        loading = false; searched = false; sort = 0; filter = Filter(); filterLoaded = false
+        files = null; Ui.hit = null; Ui.hitEnglish = null; Ui.browserUrl = null
+        revision++
+    }
+
+    @Synchronized private fun update(id: Long, change: () -> Unit) {
+        if (id == generation) change()
+    }
 
     /** The filters are remembered between visits; read them once, the first time the Search tab is shown. */
     fun loadFilter() { if (!filterLoaded) { filterLoaded = true; filter = Filter.saved("search") } }
     fun useFilter(f: Filter) { filter = f; Filter.save("search", f) }
 
-    fun run(ctx: android.content.Context, q: String) {
-        job?.cancel()
-        query = q; searched = true; loading = true; hits = emptyList(); live = emptyMap(); progress = ""; paused = null
+    @Synchronized fun run(ctx: android.content.Context, q: String) {
+        val id = ++generation
+        tasks.cancelChildren()
+        query = q; searched = true; loading = true; hits = emptyList(); progress = ""; paused = null
         synchronized(asked) { asked.clear() }; english = emptyMap()
         val app = ctx.applicationContext
         job = scope.launch {
             // 1.7: searching follows the VPN guard, like downloads. Nothing is sent, and the words aren't kept.
             val why = withContext(Dispatchers.IO) { uk.jj.swarm.engine.WebGate.message("Searching is") }
-            if (why != null) { paused = why; loading = false; return@launch }
+            if (why != null) { update(id) { paused = why; loading = false }; return@launch }
             if (q.isNotBlank()) withContext(Dispatchers.IO) { Db.get(app).addHistory(q.trim()) }
-            val all = Search.all(app, q) { partial, done, total -> hits = partial; progress = "$done of $total sources answered"; translate(app, partial) }
-            hits = all; loading = false
-            translate(app, all)
-            live = Search.live(all)
+            val all = Search.all(app, q) { partial, done, total ->
+                update(id) { hits = partial; progress = "$done of $total sources answered"; translate(app, partial, id) }
+            }
+            update(id) { hits = all; loading = false; translate(app, all, id) }
         }
     }
 
     /** Puts English under Russian, Chinese and Japanese titles as results arrive (when translation is switched on). */
-    private fun translate(app: android.content.Context, list: List<Hit>) {
+    private fun translate(app: android.content.Context, list: List<Hit>, id: Long) {
         if (!Prefs.translate) return
         val fresh = synchronized(asked) { list.map { it.title }.filter { asked.add(it) } }
         if (fresh.isEmpty()) return
         scope.launch {
             val got = withContext(Dispatchers.IO) { try { Translator.titles(app, fresh) } catch (e: Exception) { emptyMap() } }
-            if (got.isNotEmpty()) english = english + got
+            if (got.isNotEmpty()) update(id) { english = english + got }
         }
     }
 
-    fun seeders(h: Hit): Int = h.hash?.let { live[it]?.seeders }?.let { maxOf(it, h.seeders) } ?: h.seeders
-    fun leechers(h: Hit): Int = h.hash?.let { live[it]?.leechers }?.let { maxOf(it, h.leechers) } ?: h.leechers
+    fun seeders(h: Hit) = h.seeders
+    fun leechers(h: Hit) = h.leechers
 }
 
 @Composable
@@ -116,8 +141,14 @@ fun SearchScreen(nav: NavHostController, openMenu: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val s = SearchState
-    var text by remember { mutableStateOf(s.query) }
-    var history by remember { mutableStateOf<List<String>>(emptyList()) }
+    val held by uk.jj.swarm.engine.VpnGuard.holding.collectAsState()
+    var confirmDirect by remember(s.revision) { mutableStateOf(false) }
+    if (confirmDirect) ConfirmDirect(false) {
+        confirmDirect = false
+        if (WebGate.reason() == null && !uk.jj.swarm.AppLock.locked.value) s.run(ctx, s.query)
+    }
+    var text by remember(s.revision) { mutableStateOf(s.query) }
+    var history by remember(s.revision) { mutableStateOf<List<String>>(emptyList()) }
     var sourceCount by remember { mutableIntStateOf(0) }
     var skipped by remember { mutableIntStateOf(0) }   // Swarm Pro: sources left out because the health check found them dead
     var sortMenu by remember { mutableStateOf(false) }
@@ -125,9 +156,9 @@ fun SearchScreen(nav: NavHostController, openMenu: () -> Unit) {
     var confirm by remember { mutableStateOf<Hit?>(null) }
     LaunchedEffect(Unit) { s.loadFilter() }
     LaunchedEffect(s.sort, s.filter, s.query) { listState.scrollToItem(0) }
-    LaunchedEffect(s.searched) { withContext(Dispatchers.IO) { history = Db.get(ctx).history(); sourceCount = Search.providers(ctx).size; skipped = Search.providers(ctx, includeDead = true).size - sourceCount } }
+    LaunchedEffect(s.searched, s.revision) { withContext(Dispatchers.IO) { history = Db.get(ctx).history(); sourceCount = Search.providers(ctx).size; skipped = Search.providers(ctx, includeDead = true).size - sourceCount } }
 
-    val shown = remember(s.hits, s.live, s.sort, s.filter, s.english) {
+    val shown = remember(s.hits, s.sort, s.filter, s.english) {
         val now = System.currentTimeMillis()
         s.hits.filter { s.filter.matches(it.title, s.english[it.title], Search.categoryOf(it), it.size, s.seeders(it), it.published, it.note.startsWith("Web seeded"), now) }.let { l ->
             when (s.sort) { 1 -> l.sortedByDescending { it.published }; 2 -> l.sortedByDescending { it.size }; 3 -> l.sortedBy { if (it.size < 0) Long.MAX_VALUE else it.size }; else -> l.sortedByDescending { s.seeders(it) } }
@@ -175,8 +206,12 @@ fun SearchScreen(nav: NavHostController, openMenu: () -> Unit) {
                 }
             }
             if (s.loading) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 22.dp).height(2.dp))
-            if (s.paused != null && !s.loading) EmptyState("Search is paused", s.paused!!, if (uk.jj.swarm.engine.VpnGuard.holding.value) "Carry on without VPN" else null) {
-                uk.jj.swarm.engine.VpnGuard.carryOn(); Ui.say("Carrying on without a VPN until your VPN is next connected"); s.run(ctx, s.query) }
+            if (s.paused != null && !s.loading) {
+                val canContinue = held && Prefs.vpnMode == 1 && !Prefs.vpnBind
+                EmptyState("Search is paused", s.paused.orEmpty(), if (canContinue) "Review VPN options" else "Retry") {
+                    if (canContinue) confirmDirect = true else s.run(ctx, s.query)
+                }
+            }
             else if (shown.isEmpty() && !s.loading && s.hits.isNotEmpty()) EmptyState("Nothing matches your filters.", "${s.hits.size} result${if (s.hits.size == 1) " is" else "s are"} hidden.", "Clear filters") { s.useFilter(Filter()) }
             else if (shown.isEmpty() && !s.loading) EmptyState(if (sourceCount == 0) "No search sources are switched on." else "Nothing found.", if (sourceCount == 0) "Add one in Search sources." else "Try fewer words, or the DHT tab.", if (sourceCount == 0) "Search sources" else null) { nav.navigate("sources") }
             else LazyColumn(Modifier.weight(1f), state = listState, contentPadding = PaddingValues(bottom = 16.dp)) {
@@ -323,7 +358,7 @@ fun ResultScreen(nav: NavHostController) {
     var peeking by remember { mutableStateOf(false) }
     var peekFailed by remember { mutableStateOf(false) }
     var dhtPeers by remember { mutableIntStateOf(-2) }
-    var sl by remember { mutableStateOf(h.hash?.let { SearchState.live[it] }) }
+    var sl by remember(h.key) { mutableStateOf<Scrape.SL?>(null) }
     var qr by remember { mutableStateOf(false) }
     var added by remember { mutableStateOf(h.hash?.let { Engine.has(it) } == true) }
     var english by remember { mutableStateOf(Ui.hitEnglish) }
@@ -333,18 +368,25 @@ fun ResultScreen(nav: NavHostController) {
     val magnet = h.magnet ?: h.hash?.let { Magnet.build(it, h.title) }
     LaunchedEffect(h.key) { if (english == null && Prefs.translate) english = withContext(Dispatchers.IO) { try { Translator.titles(ctx, listOf(h.title))[h.title] } catch (e: Exception) { null } } }
 
-    // 1.7: fetching the file list joins the torrent's swarm for a few seconds, so without a VPN it asks first.
-    var askPeek by remember { mutableStateOf(files == null && Prefs.vpnMode != 0 && !uk.jj.swarm.engine.Net.vpn && !Prefs.peekNoticeOff) }
-    var dontAsk by remember { mutableStateOf(false) }
-    LaunchedEffect(h.key, askPeek) {
-        if (magnet != null && h.hash != null && Engine.ready.value && Engine.blocked.value == null && Engine.networkAllowed()) {
-            launch(Dispatchers.IO) { if (sl == null) sl = try { Scrape.scrape(listOf(h.hash), Prefs.trackerList())[h.hash] } catch (e: Exception) { null } }
-            launch(Dispatchers.IO) { dhtPeers = Engine.dhtPeers(h.hash, 12) }
-            if (files == null && !askPeek) {
+    // Only selected, known-public results may initiate public lookups. Consent covers one route.
+    val route by WebGate.changes.collectAsState()
+    var approved by remember(h.key, route) { mutableStateOf(false) }
+    var dontAsk by remember(h.key, route) { mutableStateOf(false) }
+    val askPeek = h.publicLookup && !Net.vpn && !Prefs.peekNoticeOff && !approved
+    LaunchedEffect(h.key, route, askPeek, engineReady, engineBlocked) {
+        fun permitted() = h.publicLookup && !askPeek && WebGate.epoch == route &&
+            (approved || Net.vpn || Prefs.peekNoticeOff) && Engine.networkAllowed() && WebGate.reason() == null
+        if (magnet != null && h.hash != null && engineReady && engineBlocked == null && permitted()) {
+            if (Prefs.addTrackers) launch(Dispatchers.IO) {
+                if (permitted()) sl = try { Scrape.scrape(listOf(h.hash), Prefs.trackerList())[h.hash] } catch (e: Exception) { null }
+            }
+            launch(Dispatchers.IO) { if (permitted()) dhtPeers = Engine.dhtPeers(h.hash, 12) }
+            if (files == null) {
                 peeking = true
-                val meta = withContext(Dispatchers.IO) { Engine.peek(magnet, 35, withTrackers = true) }
-                peeking = false
-                if (meta != null) files = meta.files else peekFailed = true
+                try {
+                    val meta = withContext(Dispatchers.IO) { if (permitted()) Engine.peek(magnet, 35, withTrackers = Prefs.addTrackers) else null }
+                    if (meta != null) files = meta.files else peekFailed = true
+                } finally { peeking = false }
             }
         }
     }
@@ -385,7 +427,7 @@ fun ResultScreen(nav: NavHostController) {
             if (dhtPeers >= 0) Labeled("DHT peers", "$dhtPeers found just now")
             if (h.hash != null) Labeled("Info-hash", h.hash)
             if (h.page != null) Row(Modifier.fillMaxWidth().clickable { Ui.browserUrl = h.page; nav.navigate("browser") }.padding(horizontal = 20.dp, vertical = 8.dp)) {
-                Text("Web page", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp, modifier = Modifier.width(118.dp)); Text(h.page, fontSize = 14.sp, color = MaterialTheme.colorScheme.primary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text("Web page", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp, modifier = Modifier.width(118.dp)); Text(WebPolicy.siteLabel(h.page), fontSize = 14.sp, color = MaterialTheme.colorScheme.primary, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
 
             Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -398,6 +440,16 @@ fun ResultScreen(nav: NavHostController) {
                 }
             }
             if (choosing && files != null) Text("Tick the files you want. Only those are downloaded; the rest are skipped.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 20.dp))
+            if (askPeek && magnet != null && engineReady && engineBlocked == null) {
+                Column(Modifier.padding(horizontal = 20.dp)) {
+                    Text("Live lookups send this torrent’s identifier to the DHT and enabled trackers. Asking peers for missing file details can also reveal your IP address. Connect a VPN or allow this lookup.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(dontAsk, { dontAsk = it })
+                        Text("Don't ask again", fontSize = 13.sp, modifier = Modifier.weight(1f).clickable { dontAsk = !dontAsk })
+                        TextButton(onClick = { if (dontAsk) Prefs.setB("peekNoticeOff", true); approved = true }) { Text("Show anyway") }
+                    }
+                }
+            }
             when {
                 files != null -> files!!.take(if (choosing) 2000 else 200).forEach { (p, sz) ->
                     val on = chosen?.contains(p) ?: true
@@ -410,13 +462,8 @@ fun ResultScreen(nav: NavHostController) {
                 }
                 peeking -> Row(Modifier.padding(horizontal = 20.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)); Text("Asking the swarm for the file list…", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 h.pageOnly -> Text("This source keeps the download link on the result's own page. Tap Download and Swarm Pro fetches it, or opens the page for you to tap the link.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 20.dp))
-                askPeek && magnet != null && engineReady && engineBlocked == null -> Column(Modifier.padding(horizontal = 20.dp)) {
-                    Text("To show the file list, Swarm Pro joins this torrent's swarm for a few seconds, so other people in it can see your IP address. Turn on your VPN first, or show it anyway.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
-                        Checkbox(dontAsk, { dontAsk = it }); Text("Don't show this again", fontSize = 13.sp, modifier = Modifier.weight(1f).clickable { dontAsk = !dontAsk })
-                        TextButton(onClick = { if (dontAsk) Prefs.setB("peekNoticeOff", true); askPeek = false }) { Text("Show anyway") }
-                    }
-                }
+                !h.publicLookup -> Text("For custom sources, live tracker counts and file previews stay off to keep this result private. You can still download it.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 20.dp))
+                askPeek && engineReady && engineBlocked == null -> Unit
                 peekFailed -> Text("No peer answered in time, so the file list is not known. It will appear after you download.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 20.dp))
                 else -> Text(when {
                     magnet == null -> "This source only gives a .torrent file, so the file list shows once the download has started."
@@ -486,11 +533,11 @@ fun DhtScreen(nav: NavHostController, openMenu: () -> Unit) {
         }
         if (rows.isEmpty()) {
             if (!filter.isEmpty && count > 0) EmptyState("Nothing in your index matches these filters.", "The index only holds what the crawler has found so far.", "Clear filters") { filter = Filter(); Filter.save("dht", filter) }
-            else EmptyState(if (query.isBlank()) "Your DHT index is empty so far." else "Nothing in your index matches.", if (query.isBlank()) "It fills while Swarm Pro is open, and overnight on charge and Wi-Fi." else "The index only holds what the crawler has found so far.")
+            else EmptyState(if (query.isBlank()) "Your DHT index is empty so far." else "Nothing in your index matches.", if (query.isBlank()) (if (mode == 0) "Turn on the crawler to discover torrents. It contacts other peers." else "The crawler fills this index according to the schedule in Settings.") else "The index only holds what the crawler has found so far.")
         }
         else LazyColumn(Modifier.weight(1f), state = listState, contentPadding = PaddingValues(bottom = 16.dp)) {
             items(rows, key = { it.hash }) { r ->
-                val hit = Hit("DHT", r.name, Magnet.build(r.hash, r.name), null, r.hash, r.size, r.seeders, r.leechers, r.firstSeen, null, r.kind, files = r.nfiles)
+                val hit = Hit("DHT", r.name, Magnet.build(r.hash, r.name), null, r.hash, r.size, r.seeders, r.leechers, r.firstSeen, null, r.kind, files = r.nfiles, publicLookup = true)
                 val list = remember(r.hash) { r.fileList }
                 val badge = if (Prefs.safety) remember(r.hash) { Safety.badge(r.name, r.size, list.takeIf { it.isNotEmpty() }) } else 0
                 HitRow(r.name, "${r.nfiles} file${if (r.nfiles == 1) "" else "s"}" + (if (r.kind.isNotBlank() && r.kind != "Other") " · ${r.kind}" else ""), r.size, r.seeders, r.leechers, r.firstSeen, "", Engine.has(r.hash), "seen",

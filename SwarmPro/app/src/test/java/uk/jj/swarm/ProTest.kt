@@ -54,18 +54,18 @@ class ProTest {
     @Test fun sourceCheckCarriesOnWhenTheScreenCloses() = runBlocking {
         Prefs.init(ctx)
         SourceHealth.init(ctx)
-        Prefs.setB("src_Internet Archive", false); Prefs.setB("src_Linux Tracker", false)
-        // A local server that accepts connections and never replies, like a site that hangs.
-        val server = java.net.ServerSocket(0)
-        val held = java.util.Collections.synchronizedList(ArrayList<java.net.Socket>())
-        Thread { try { while (true) held += server.accept() } catch (e: Exception) { } }.apply { isDaemon = true }.start()
-        val db = Db.get(ctx)
-        for (i in 1..20) db.addSource("site", "Hang $i", "http://127.0.0.1:${server.localPort}/s$i?q={query}", "")
+        // Exercise the actual scheduling and timeout code with no dependence on device networking.
+        val providers = (1..20).map { i ->
+            object : Provider {
+                override val name = "Hang $i"
+                override fun search(q: String): List<Hit> { Thread.sleep(20_000); return emptyList() }
+            }
+        }
         val old = SourceHealth.limitMs
         SourceHealth.limitMs = 1500
         try {
             Prefs.setLQuiet("healthAt", 0)
-            val caller = kotlinx.coroutines.GlobalScope.launch { SourceHealth.checkAll(ctx, force = true) }
+            val caller = kotlinx.coroutines.GlobalScope.launch { SourceHealth.checkAll(ctx, force = true, providers = providers) }
             Thread.sleep(500)
             assertTrue(SourceHealth.running.value)
             val waiting = SourceHealth.checks.value.values.count { it.health == SourceHealth.Health.WAITING }
@@ -75,13 +75,11 @@ class ProTest {
             while (SourceHealth.running.value && System.currentTimeMillis() - t0 < 30_000) Thread.sleep(100)
             assertFalse("finished", SourceHealth.running.value)
             assertTrue("20 sources in about three rounds: ${System.currentTimeMillis() - t0} ms", System.currentTimeMillis() - t0 < 15_000)
-            val mine = db.sources().map { SourceHealth.keyOf(it) }
+            val mine = providers.map { SourceHealth.keyOf(it) }
             assertTrue("none left checking or waiting", mine.all { SourceHealth.checks.value[it]?.health in setOf(SourceHealth.Health.SLOW, SourceHealth.Health.DEAD) })
             assertTrue("the day's check is recorded", Prefs.getL("healthAt", 0) > 0)
         } finally {
             SourceHealth.limitMs = old
-            for (r in db.sources()) db.deleteSource(r.id)
-            server.close(); held.forEach { try { it.close() } catch (e: Exception) { } }
         }
     }
 
@@ -144,7 +142,7 @@ class ProTest {
         VpnGuard.carryOn(); VpnGuard.update(ctx); assertFalse(VpnGuard.holding.value)
         Net.vpn = true; VpnGuard.update(ctx)
         Prefs.setB("vpnPauseOnDrop", false)
-        Net.vpn = false; VpnGuard.update(ctx); assertFalse(VpnGuard.holding.value)
+        Net.vpn = false; VpnGuard.update(ctx); assertTrue(VpnGuard.holding.value)
         Prefs.setB("vpnPauseOnDrop", true)
     }
 
@@ -167,7 +165,8 @@ class ProTest {
         Net.vpn = false; Net.vpnIface = null
         assertFalse("a polite notice never blocks", VpnGuard.blocking())
         Prefs.setI("vpnMode", 2); assertTrue("strict mode with no VPN", VpnGuard.blocking())
-        Net.vpn = true; assertFalse(VpnGuard.blocking())
+        Net.vpn = true; assertTrue(VpnGuard.blocking())
+        Net.vpnIface = "tun0"; assertFalse(VpnGuard.blocking())
         Prefs.setI("vpnMode", 1); Prefs.setB("vpnBind", true); Net.vpnIface = null
         assertTrue("locked to a VPN that has no interface yet", VpnGuard.blocking())
         Net.vpnIface = "tun0"; assertFalse(VpnGuard.blocking())
@@ -180,7 +179,8 @@ class ProTest {
 
     @Test fun castServerServesOnlyItsFileWithRanges() {
         val f = java.io.File(ctx.cacheDir, "clip.mp4").apply { writeBytes(ByteArray(1000) { (it % 256).toByte() }) }
-        val url = Cast.Server.serve(f, "127.0.0.1")!!
+        val loop = java.net.InetAddress.getByName("127.0.0.1") as java.net.Inet4Address
+        val url = Cast.Server.serve(f, loop, loop) { true }!!
         fun get(u: String, range: String? = null): Pair<Int, ByteArray> {
             val c = java.net.URL(u).openConnection(java.net.Proxy.NO_PROXY) as java.net.HttpURLConnection
             if (range != null) c.setRequestProperty("Range", range)

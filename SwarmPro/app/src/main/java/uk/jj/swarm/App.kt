@@ -20,6 +20,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -43,16 +44,31 @@ class App : Application() {
         super.onCreate()
         Prefs.init(this)
         Notify.channels(this)
-        AppLock.init(this)
+        if (!uk.jj.swarm.secure.SecurePrefs.recoveryRequired) AppLock.init(this)
+        val watcher = kotlinx.coroutines.CoroutineScope(Dispatchers.Default)
+        watcher.launch {
+            uk.jj.swarm.secure.SecurePrefs.recovery.collect { if (it) {
+                uk.jj.swarm.engine.WebGate.onRecovery()
+                PrivacyHooks.onLock()
+                stopService(Intent(this@App, uk.jj.swarm.engine.TorrentService::class.java))
+            } }
+        }
+        if (Prefs.recoveryRequired) return
         // 1.7: web look-ups follow the VPN guard and the SOCKS5 proxy, like the torrent engine.
         uk.jj.swarm.engine.WebGate.init(this)
         // 1.7: the watch folder's old ".added" copies listed everything added; they are tidied away once.
         Thread { try { WatchFolder.tidy(this) } catch (e: Throwable) { } }.start()
+        if (!Prefs.getB("diagnostics18",false)) {
+            val f = File(filesDir,"crash.txt")
+            if (!f.exists() || f.delete()) Prefs.setBQuiet("diagnostics18",true)
+        }
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
             try {
-                val sw = StringWriter(); e.printStackTrace(PrintWriter(sw))
-                File(filesDir, "crash.txt").writeText("Swarm Pro ${BuildConfig.VERSION_NAME} · ${java.util.Date()}\nThread: ${t.name}\n\n$sw")
+                // Exclude exception messages, paths, URLs, request data and thread names.
+                val frames = e.stackTrace.filter { it.className.startsWith("uk.jj.swarm.") }.take(18)
+                File(filesDir, "crash.txt").writeText("Swarm Pro ${BuildConfig.VERSION_NAME} · ${java.util.Date()}\n${e.javaClass.simpleName}\n" +
+                    frames.joinToString("\n") { "${it.className}.${it.methodName} (${it.lineNumber})" })
             } catch (x: Throwable) { }
             prev?.uncaughtException(t, e)
         }
@@ -66,7 +82,7 @@ class App : Application() {
         // 1.0 had a daily GitHub source-list refresh; that list is gone, so make sure its job is too.
         try { androidx.work.WorkManager.getInstance(this).cancelUniqueWork("sourcelist") } catch (e: Exception) { }
         // Labels the DHT index with types for the filters (and translates it, when switched on), in the background.
-        Translator.kickIndex(this)
+        if (uk.jj.swarm.engine.BackgroundTransfers.allowed()) Translator.kickIndex(this)
     }
 }
 
@@ -87,6 +103,12 @@ data class ImageToView(val pics: List<Pic>, val start: Int = 0) {
 
 /** Small pieces of UI state shared between screens. */
 object Ui {
+    // These closures belong to the current unlocked session and must never enter saved state.
+    val pendingExport = MutableStateFlow<(() -> Unit)?>(null)
+    fun requestExport(action: () -> Unit) {
+        if (Prefs.recoveryRequired || AppLock.locked.value) return
+        if (Prefs.lockOn) pendingExport.compareAndSet(null, action) else action()
+    }
     val message = MutableStateFlow<String?>(null)     // shown once as a snackbar
     val tab = MutableStateFlow(0)                     // bottom tab: 0 Torrents, 1 Search, 2 DHT, 3 Video, 4 Music
     val openHash = MutableStateFlow<String?>(null)    // torrent to open from a notification
@@ -106,7 +128,7 @@ object Ui {
      * Swarm Pro 1.3 security: a torrent sent by another app or a web page waits here until you say Add, so nothing
      * can start a download behind your back (or while Swarm Pro is locked).
      */
-    data class Incoming(val text: String?, val uri: android.net.Uri?, val label: String) {
+    data class Incoming(val text: String?, val uri: android.net.Uri?, val label: String, val originHost: String? = null) {
         fun describe(): String {
             val t = text?.trim()
             val what = when {
@@ -185,7 +207,7 @@ object Actions {
         // With the info-hash known, a magnet link starts straight away: no waiting on a site that may be slow or blocked.
         if (hash != null) {
             val mg = h.magnet ?: Magnet.build(hash, h.title)
-            if (Engine.addMagnet(mg, h.source, only) != null) { lastAdded = hash; return@withContext Engine.addedNote() }
+            if (Engine.addMagnet(mg, h.source, only, allowPublicTrackers = h.publicLookup) != null) { lastAdded = hash; return@withContext Engine.addedNote() }
         }
         if (h.pageOnly) {
             // The listing gave no download link, so look on the result's own page. If the page only shows its
@@ -200,8 +222,8 @@ object Actions {
         if (h.torrentUrl != null) {
             Ui.say("Getting the download link from ${h.source}…")
             val (m, bytes) = Http.resolve(h.torrentUrl)
-            if (bytes != null) Engine.addTorrentBytes(bytes, h.source, only = only)?.let { lastAdded = it; return@withContext Engine.addedNote() }
-            if (m != null) Engine.addMagnet(m, h.source, only)?.let { lastAdded = it; return@withContext Engine.addedNote() }
+            if (bytes != null) Engine.addTorrentBytes(bytes, h.source, only = only, allowPublicTrackers = h.publicLookup)?.let { lastAdded = it; return@withContext Engine.addedNote() }
+            if (m != null) Engine.addMagnet(m, h.source, only, allowPublicTrackers = h.publicLookup)?.let { lastAdded = it; return@withContext Engine.addedNote() }
             // The .torrent link didn't work (sites like this are often blocked): try the result's own page for a magnet link.
             if (h.page != null) {
                 val full = try { uk.jj.swarm.search.SiteProvider.resolve(ctx, h.copy(magnet = null, torrentUrl = null, hash = null)) } catch (e: Exception) { null }
@@ -217,11 +239,13 @@ object Actions {
     private suspend fun waitReady() { var n = 0; while (!Engine.ready.value && n++ < 100) delay(100) }
 
     fun copy(ctx: Context, text: String, label: String = "Copied") {
-        (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Swarm", text))
+        (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Swarm", text).apply {
+            description.extras = android.os.PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+        })
         Ui.say(label)
     }
 
-    fun share(ctx: Context, text: String) {
+    fun share(ctx: Context, text: String) = Ui.requestExport {
         try { ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), "Share").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (e: Exception) { }
     }
 
@@ -251,8 +275,8 @@ object Actions {
     }
 
     /** Shares a downloaded file with another app, without it ever going into the gallery. Not for private files. */
-    fun shareFile(ctx: Context, file: File) {
-        if (refusePrivate(ctx, file)) return
+    fun shareFile(ctx: Context, file: File) = Ui.requestExport {
+        if (refusePrivate(ctx, file)) return@requestExport
         try {
             val uri = FileProvider.getUriForFile(ctx, BuildConfig.APPLICATION_ID + ".files", file)
             val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(Kind.ext(file.name)) ?: "*/*"
@@ -277,32 +301,52 @@ object Actions {
     fun exportJson(ctx: Context): String {
         val db = Db.get(ctx)
         val o = JSONObject()
-        o.put("app", "Swarm Pro"); o.put("version", 1)
+        o.put("app", "Swarm Pro"); o.put("version", 2)
         // Swarm Pro: never put the app-lock PIN, the proxy password or the running counters in a backup file.
         val skip = BACKUP_SKIP
-        o.put("settings", JSONObject(Prefs.all().filterKeys { it !in skip && !it.startsWith("st_") }))
+        o.put("settings", JSONObject(Prefs.all().filterKeys { it in Prefs.RESTORABLE && it !in skip }))
         o.put("torrents", JSONArray(Engine.registry().map { Engine.magnetOf(it.hash) }))
-        o.put("sources", JSONArray(db.sources().map { JSONObject().put("type", it.type).put("name", it.name).put("url", it.url).put("apikey", it.apikey) }))
+        o.put("sources", JSONArray(db.sources().map { JSONObject().put("type", it.type).put("name", it.name).put("url", it.url).put("apikey", it.apikey).put("enabled", it.enabled) }))
         o.put("feeds", JSONArray(db.feeds().map { JSONObject().put("name", it.name).put("url", it.url).put("filter", it.filter).put("auto", it.auto) }))
         o.put("watch", JSONArray(db.watches().map { JSONObject().put("query", it.query).put("filters", if (it.filter.isEmpty) "" else it.filter.toJson()) }))
         return o.toString(2)
     }
 
-    fun importJson(ctx: Context, json: String): String {
+    fun importJson(ctx: Context, json: String, legacy: Boolean = false): String {
         return try {
             val o = JSONObject(json)
             if (o.optString("app") != "Swarm Pro" && o.optString("app") != "Swarm") return "That is not a Swarm or Swarm Pro backup file"
+            if (Prefs.recoveryRequired || AppLock.locked.value) return "Unlock Swarm Pro before restoring."
+            if (o.optInt("version",1) != (if (legacy) 1 else 2)) return "Unsupported backup version."
+            fun stillOpen() = !AppLock.locked.value && !Prefs.recoveryRequired
+            val session = uk.jj.swarm.secure.Keyring.epoch
+            fun requireSession() { check(stillOpen() && session == uk.jj.swarm.secure.Keyring.epoch) }
             val db = Db.get(ctx)
+            var skipped = 0
+            requireSession()
             val skipIn = BACKUP_SKIP
-            o.optJSONObject("settings")?.let { s -> Prefs.importAll(s.keys().asSequence().filter { it !in skipIn && !it.startsWith("st_") }.associateWith { k -> s.get(k) }) }
+            o.optJSONObject("settings")?.let { s -> Prefs.importAll(s.keys().asSequence().filter { it in Prefs.RESTORABLE && it !in skipIn }.associateWith { k -> s.get(k) }) }
             val have = db.sources().map { it.url }.toSet()
-            o.optJSONArray("sources")?.let { a -> for (i in 0 until a.length()) { val s = a.getJSONObject(i); if (s.getString("url") !in have) db.addSource(s.getString("type"), s.getString("name"), s.getString("url"), s.optString("apikey")) } }
+            o.optJSONArray("sources")?.let { a -> for (i in 0 until a.length()) {
+                requireSession()
+                val s = a.getJSONObject(i)
+                val url = s.getString("url")
+                if (!uk.jj.swarm.search.WebPolicy.secureUrl(url)) { skipped++; continue }
+                if (url !in have) db.addSource(s.getString("type"), s.getString("name"), url, s.optString("apikey"), !legacy && s.optBoolean("enabled",false))
+            } }
             val feeds = db.feeds().map { it.url }.toSet()
-            o.optJSONArray("feeds")?.let { a -> for (i in 0 until a.length()) { val s = a.getJSONObject(i); if (s.getString("url") !in feeds) db.addFeed(s.getString("name"), s.getString("url"), s.optString("filter"), s.optBoolean("auto")) } }
+            o.optJSONArray("feeds")?.let { a -> for (i in 0 until a.length()) {
+                requireSession()
+                val s = a.getJSONObject(i)
+                val url = s.getString("url")
+                if (!uk.jj.swarm.search.WebPolicy.secureUrl(url) || legacy) { skipped++; continue }
+                if (url !in feeds) db.addFeed(s.getString("name"), url, s.optString("filter"), s.optBoolean("auto"))
+            } }
             val w = db.watches().map { it.query }.toSet()
             o.optJSONArray("watch")?.let { a ->
                 for (i in 0 until a.length()) {
                     // Exports before 1.5 hold just the words; later ones also hold the filters.
+                    requireSession()
                     val item = a.opt(i)
                     val q = if (item is JSONObject) item.optString("query") else a.getString(i)
                     val f = if (item is JSONObject) Filter.fromJson(item.optString("filters")) else Filter()
@@ -310,8 +354,11 @@ object Actions {
                 }
             }
             var n = 0
-            o.optJSONArray("torrents")?.let { a -> for (i in 0 until a.length()) if (Engine.addMagnet(a.getString(i), "Import") != null) n++ }
-            "Imported. $n torrents added."
+            if (!legacy) o.optJSONArray("torrents")?.let { a -> for (i in 0 until a.length()) {
+                requireSession()
+                if (Engine.addMagnet(a.getString(i), "Import", allowPublicTrackers = false) != null) n++
+            } }
+            "Imported. $n torrents added." + if (skipped > 0) " Skipped $skipped unsupported or unencrypted sources or feeds." else ""
         } catch (e: Exception) { "Could not read that file" }
     }
 }
@@ -330,6 +377,7 @@ object Updater {
     /** Reads the signed TorusApps catalogue (at most every 12 hours unless [force]). Sets [available] to version and page. */
     suspend fun check(force: Boolean = false) = withContext(Dispatchers.IO) {
         val last = Prefs.getS("updateChecked", "0").toLongOrNull() ?: 0
+        if (uk.jj.swarm.engine.WebGate.reason()!=null || Prefs.recoveryRequired) return@withContext
         if (!force && System.currentTimeMillis() - last < 12 * 3600_000L) return@withContext
         Prefs.setS("updateChecked", System.currentTimeMillis().toString())
         val v = TorusLinks.latestVersionNow() ?: return@withContext
@@ -352,6 +400,7 @@ object Workers {
 /** Runs only while the phone is charging on Wi-Fi: lets the DHT index grow overnight. */
 class CrawlWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
     override suspend fun doWork(): Result {
+        if (!uk.jj.swarm.engine.BackgroundTransfers.allowed()) return Result.success()
         if (Prefs.crawlMode != 1 && Prefs.crawlMode != 3) return Result.success()
         Engine.start(applicationContext)
         Crawler.want("worker", true)
@@ -363,6 +412,7 @@ class CrawlWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
 /** Hourly: re-runs saved searches and checks RSS feeds. */
 class WatchWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        if (!uk.jj.swarm.engine.BackgroundTransfers.allowed()) return@withContext Result.success()
         val ctx = applicationContext
         val db = Db.get(ctx)
         // 1.7: saved searches and feeds follow the VPN guard: skipped while it says nothing may go out.

@@ -9,17 +9,22 @@ import android.os.Environment
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
 
-/** All app settings. Plain SharedPreferences; [theme] and [tick] are observable. */
+/** All app settings. Encrypted preferences; [theme] and [tick] are observable. */
 object Prefs {
-    private lateinit var sp: SharedPreferences
+    @Volatile private lateinit var sp: SharedPreferences
+    @Volatile private var owner: Context? = null
     val theme = MutableStateFlow(0)          // 0 light, 1 dark, 2 system
     val tick = MutableStateFlow(0)           // bumps whenever any setting changes
 
-    fun init(ctx: Context) {
-        if (::sp.isInitialized) return
+    /** A service and the activity can arrive concurrently. Never share an old application's store. */
+    @Synchronized fun init(ctx: Context) {
+        val application = ctx.applicationContext
+        if (::sp.isInitialized && owner === application) return
         // Swarm Pro 1.2: settings are kept encrypted (see SecurePrefs).
-        sp = uk.jj.swarm.secure.SecurePrefs.open(ctx, "swarm")
-        theme.value = sp.getInt("theme", 0)
+        sp = uk.jj.swarm.secure.SecurePrefs.open(application, "swarm")
+        owner = application
+        if (!recoveryRequired && getI("vpnMode", 1)==0) setI("vpnMode",1)
+        theme.value = runCatching { sp.getInt("theme", 0) }.getOrDefault(0)
     }
 
     private fun put(block: SharedPreferences.Editor.() -> Unit) {
@@ -32,7 +37,18 @@ object Prefs {
     fun getF(k: String, d: Float) = sp.getFloat(k, d)
     fun setB(k: String, v: Boolean) = put { putBoolean(k, v) }
     fun setI(k: String, v: Int) { put { putInt(k, v) }; if (k == "theme") theme.value = v }
-    fun setS(k: String, v: String) = put { putString(k, v) }
+    fun setS(k: String, v: String) = put {
+        if (k in setOf("proxyHost", "proxyPort", "proxyUser") && getS(k, "") != v) remove("proxyPass")
+        putString(k, v)
+    }
+    val recoveryRequired: Boolean get() = uk.jj.swarm.secure.SecurePrefs.networkBlocked
+    fun setBChecked(k: String, v: Boolean): Boolean = runCatching { sp.edit().putBoolean(k, v).commit() }.getOrDefault(false)
+    fun saveProxy(enabled: Boolean, host: String, port: String, user: String, password: String): Boolean {
+        val ok = sp.edit().putBoolean("proxyOn",enabled).putString("proxyHost",host.trim())
+            .putString("proxyPort",port.trim()).putString("proxyUser",user.trim()).putString("proxyPass",password).commit()
+        tick.value++
+        return ok && !recoveryRequired
+    }
     fun setF(k: String, v: Float) = put { putFloat(k, v) }
     /** Saves without telling the torrent engine that a setting changed (for remembered filters and counters). */
     fun setQuiet(k: String, v: String) { sp.edit().putString(k, v).apply() }
@@ -67,7 +83,7 @@ object Prefs {
     val seedWifiOnly get() = getB("seedWifiOnly", true)
     /** Stop seeding a finished torrent after this many hours of seeding. 0 is no time limit (the default). */
     val seedHours get() = getI("seedHours", 0)
-    val vpnMode get() = getI("vpnMode", 1)         // 0 nothing, 1 warn, 2 strict (block)
+    val vpnMode get() = getI("vpnMode", 1)         // 1 automatic, 2 strict
     /** Swarm Pro: pause every download and seed the moment a VPN that was on disconnects, and carry on when it's back. */
     val vpnPauseOnDrop get() = getB("vpnPauseOnDrop", true)
     /** Swarm Pro: the "No VPN detected" notice was hidden for good with "Don't show again". */
@@ -118,7 +134,7 @@ object Prefs {
     val chargingOnly get() = getB("chargingOnly", false)
 
     // DHT crawler: 0 off, 1 charging + Wi-Fi and while open, 2 only while open, 3 always
-    val crawlMode get() = getI("crawlMode", 1)
+    val crawlMode get() = getI("crawlMode", 0)
     val indexMax get() = getI("indexMax", 300_000)
     /** How many DHT nodes the crawler keeps in touch with, as a step on the slider (see [Dht.levels]). 2 (Normal) is the amount used before the slider. */
     val dhtLevel get() = getI("dhtLevel", 2).coerceIn(0, Dht.levels.size - 1)
@@ -155,15 +171,28 @@ udp://explodie.org:6969/announce"""
 
     /** Everything, for export. */
     fun all(): Map<String, *> = sp.all
+    val RESTORABLE = setOf("theme","dlLimitKb","ulLimitKb","activeLimit","maxConnections","minFreeMb",
+        "dhtLevel","indexMax","autoSort","sequentialDefault","seedHours","seedRatio","seedMode","batterySaver",
+        "chargingOnly","schedOn","schedStart","schedEnd","autoRemove","autoShutdown","adultFilter","altStart","altEnd",
+        "altDlKb","altUlKb","altOn")
+    /** Restore only known, correctly typed values. A backup never sets network or lock policy. */
     fun importAll(m: Map<String, Any?>) {
+        val ranges = mapOf(
+            "theme" to 0..2, "seedMode" to 0..2, "seedHours" to 0..100000,
+            "activeLimit" to 0..10000, "maxConnections" to 0..100000, "minFreeMb" to 0..10000000,
+            "indexMax" to 0..5000000, "dhtLevel" to Dht.levels.indices, "batterySaver" to 0..100,
+            "schedStart" to 0..23, "schedEnd" to 0..23, "altStart" to 0..23, "altEnd" to 0..23,
+            "dlLimitKb" to 0..2000000, "ulLimitKb" to 0..2000000,
+            "altDlKb" to 0..2000000, "altUlKb" to 0..2000000)
         put {
-            for ((k, v) in m) when (v) {
-                is Boolean -> putBoolean(k, v)
-                is Int -> putInt(k, v)
-                is Long -> putInt(k, v.toInt())
-                is Double -> putFloat(k, v.toFloat())
-                is Float -> putFloat(k, v)
-                is String -> putString(k, v)
+            for ((k, v) in m) {
+                if (k !in RESTORABLE) continue
+                val range = ranges[k]
+                when {
+                    k == "seedRatio" -> (v as? Number)?.toFloat()?.takeIf { it in 0f..10000f }?.let { putFloat(k, it) }
+                    range != null -> if (v is Int && v in range) putInt(k, v)
+                    v is Boolean -> putBoolean(k, v)
+                }
             }
         }
         theme.value = sp.getInt("theme", 0)
