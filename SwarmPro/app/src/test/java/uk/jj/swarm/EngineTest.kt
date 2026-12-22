@@ -4,6 +4,7 @@
 package uk.jj.swarm
 
 import android.app.Application
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -49,9 +50,11 @@ class EngineTest {
     private fun downloadSortStreamRestoreRemove() {
         org.robolectric.shadows.ShadowLog.stream = System.out
         val ctx = RuntimeEnvironment.getApplication()
-        val tmp = Files.createTempDirectory("swarmtest").toFile()
+        val tmp = Files.createTempDirectory(android.os.Environment.getExternalStorageDirectory().toPath(), "swarmtest").toFile()
         val base = File(tmp, "Download/Swarm")
-        Prefs.init(ctx)
+        prepareExistingInstall(ctx)
+        prepareLocalNetwork(ctx)
+        Prefs.setB("seedWifiOnly", false) // the Android test default network is metered
         Prefs.setS("baseDir", base.absolutePath); Prefs.setB("privateDownloads", false); Prefs.setB("wifiOnly", false); Prefs.setI("vpnMode", 0); Prefs.setI("minFreeMb", 0); Prefs.setB("addTrackers", false); Prefs.setI("seedMode", 0)
 
         // --- the other side: a torrent made from a folder, being seeded
@@ -61,8 +64,8 @@ class EngineTest {
         val bytes = TorrentBuilder().path(folder).creator("test").generate().entry().bencode()
         val ti = TorrentInfo.bdecode(bytes)
         val seeder = SessionManager(false)
-        val sp = SettingsPack().listenInterfaces("127.0.0.1:0"); sp.setEnableDht(false); sp.setEnableLsd(false)
-        seeder.start(SessionParams(sp))
+        val sp = SettingsPack().listenInterfaces("127.0.0.1:0"); sp.setEnableDht(false); sp.setEnableLsd(false); sp.setBoolean(org.libtorrent4j.swig.settings_pack.bool_types.enable_ip_notifier.swigValue(), false)
+        seeder.start(SessionParams(sp)); seeder.resume()
         try {
         seeder.download(ti, folder.parentFile)
         waitFor("seeder ready", 30) { seeder.find(ti.infoHash())?.status()?.isSeeding == true }
@@ -137,8 +140,8 @@ class EngineTest {
         assertEquals(hash, saved.infoHashes.best.toHex())
         assertTrue("resume path ${saved.savePath}", saved.savePath.endsWith("/Movies"))
         val again = SessionManager(false)
-        val sp2 = SettingsPack().listenInterfaces("127.0.0.1:0"); sp2.setEnableDht(false); sp2.setEnableLsd(false)
-        again.start(SessionParams(sp2))
+        val sp2 = SettingsPack().listenInterfaces("127.0.0.1:0"); sp2.setEnableDht(false); sp2.setEnableLsd(false); sp2.setBoolean(org.libtorrent4j.swig.settings_pack.bool_types.enable_ip_notifier.swigValue(), false)
+        again.start(SessionParams(sp2)); again.resume()
         try {
             SessionHandle(again.swig()).asyncAddTorrent(saved)
             waitFor("restored torrent is complete", 20) { again.find(ti.infoHash())?.status()?.let { it.hasMetadata() && it.totalWantedDone() == it.totalWanted() && it.totalWanted() > 0 && (it.isSeeding || it.isFinished) } == true }
@@ -217,16 +220,23 @@ class EngineTest {
         assertNotNull("added to gallery", gal)
         println("gallery file $gal")
         assertTrue(gal!!.absolutePath.contains("/Swarm Pro/") && !Store.isPrivate(ctx, gal) && gal.length() == data.size.toLong() && !pf.exists())
-        assertEquals(5000L, Db.get(ctx).position(gal.absolutePath))
-        assertEquals(gal.absolutePath, Engine.allFiles(hash).first { it.name.endsWith(".mkv") }.absolutePath)
-        val back = Engine.toPrivate(hash, vIdx)
-        assertNotNull("made private", back)
-        assertTrue(back!!.absolutePath.startsWith(priv.absolutePath) && back.length() == data.size.toLong() && !gal.exists())
-        assertEquals(back.absolutePath, pf.absolutePath)
-        val g2 = Engine.toGallery(hash, vIdx)!!
+        // 1.9.0 exports detach private data and its play position. Reimport
+        // through the loose-file route, including a verified encrypted copy.
+        assertArrayEquals(data, gal.readBytes())
+        assertEquals(0L, Db.get(ctx).position(pf.absolutePath))
+        assertEquals(0L, Db.get(ctx).position(gal.absolutePath))
+        assertTrue(Engine.allFiles(hash).none { it == gal || it == pf })
+        assertTrue(Store.moveLoose(ctx, gal, pf))
+        assertTrue(uk.jj.swarm.secure.PrivateDisk.managed(pf))
+        assertFalse(gal.exists())
+        assertArrayEquals(data, uk.jj.swarm.secure.PrivateDisk.input(pf).use { it.readBytes() })
+        val g2 = VaultActions.moveOut(ctx, pf, null, -1)!!
         Db.get(ctx).savePosition(g2.absolutePath, 7000, 10000)
-        Engine.remove(hash, true)
-        waitFor("everything gone", 20) { !g2.exists() && priv.walkTopDown().none { it.isFile && it.name != ".nomedia" } }
+        assertTrue(Engine.remove(hash, true).left.isEmpty())
+        waitFor("private files removed", 20) { priv.walkTopDown().none { it.isFile && it.name != ".nomedia" } }
+        assertArrayEquals(data, g2.readBytes())
+        assertTrue(Store.wipe(ctx, listOf(g2)).isEmpty())
+        assertFalse(g2.exists())
         assertEquals(0L, Db.get(ctx).position(g2.absolutePath))
         waitFor("no empty Swarm folder left in the gallery", 10) { !g2.parentFile!!.exists() }
         waitFor("no private folders left", 10) { priv.walkTopDown().none { it.isDirectory && it != priv } }
@@ -272,8 +282,8 @@ class EngineTest {
         val (ti, dir, hash) = make("Open.Documentary.2019.720p", "Open.Documentary.2019.720p.mp4")
         val (ti2, dir2, hash2) = make("Some.XXX.Clip", "clip.mp4")
         val peer = SessionManager(false)
-        val sp = SettingsPack().listenInterfaces("127.0.0.1:0"); sp.setEnableDht(false); sp.setEnableLsd(false)
-        peer.start(SessionParams(sp))
+        val sp = SettingsPack().listenInterfaces("127.0.0.1:0"); sp.setEnableDht(false); sp.setEnableLsd(false); sp.setBoolean(org.libtorrent4j.swig.settings_pack.bool_types.enable_ip_notifier.swigValue(), false)
+        peer.start(SessionParams(sp)); peer.resume()
         try {
             peer.download(ti, dir); peer.download(ti2, dir2)
             waitFor("peer seeding", 30) { peer.find(ti.infoHash())?.status()?.isSeeding == true && peer.find(ti2.infoHash())?.status()?.isSeeding == true }

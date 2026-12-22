@@ -157,15 +157,16 @@ fun TorrentsScreen(nav: NavHostController, openMenu: () -> Unit) {
 /** What to tell the user once a delete has finished: what went, or which files could not be deleted. */
 fun deleteSummary(count: Int, withFiles: Boolean, res: List<Engine.Removed>): String {
     val t = if (count == 1) "the torrent" else "$count torrents"
-    if (!withFiles) return "Deleted $t. ${if (count == 1) "Its" else "Their"} downloaded files are still on this phone."
     val left = res.flatMap { it.left }
-    if (left.isEmpty()) {
-        val n = res.sumOf { it.files }
-        return if (n == 0) "Deleted $t. Nothing had been downloaded yet." else "Deleted $t and $n file${if (n == 1) "" else "s"}, with nothing left behind"
+    if (left.isNotEmpty()) {
+        val extra = if (left.size > 1) " and ${left.size - 1} more" else ""
+        val label = if (uk.jj.swarm.AppLock.locked.value) "" else " (${left.first().name}$extra)"
+        return "Cleanup could not be verified$label. Check your downloads and any shared folders."
     }
-    val names = left.first().name + if (left.size > 1) " and ${left.size - 1} more" else ""
-    return "${left.size} file${if (left.size == 1) "" else "s"} couldn't be deleted ($names). " +
-        if (!hasAllFiles()) "Turn on All files access for Swarm Pro in your phone's settings, then delete ${if (left.size == 1) "it" else "them"} in your Files app." else "Delete ${if (left.size == 1) "it" else "them"} in your phone's Files app."
+    if (!withFiles) return "Removed $t from the list. Downloaded files were kept."
+    val n = res.sumOf { it.files }
+    return if (n == 0) "Removed $t. No downloaded files were found."
+        else "Removed $t and $n file${if (n == 1) "" else "s"}. Check separate copies and backups."
 }
 
 @Composable
@@ -176,7 +177,7 @@ fun DeleteDialog(count: Int, onNo: () -> Unit, onYes: (Boolean) -> Unit) {
             Text("And downloaded files", fontSize = 16.sp, modifier = Modifier.weight(1f))
             Switch(files, { files = it })
         }
-        Text(if (files) "The torrent and everything it downloaded will be deleted from this phone, your gallery included, with nothing left behind." else "Only the torrent is removed. Downloaded files stay on this phone.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
+        Text(if (files) "Delete the torrent and its tracked files, including any in shared folders. Separate copies, backups and sealed Vault items remain." else "Only the torrent is removed. Downloaded files stay on this phone.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
     }
 }
 

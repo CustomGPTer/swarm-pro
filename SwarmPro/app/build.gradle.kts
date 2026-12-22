@@ -21,8 +21,8 @@ android {
         applicationId = "uk.jj.swarmpro"
         minSdk = 29
         targetSdk = 34
-        versionCode = 18
-        versionName = "1.8.0"
+        versionCode = 19
+        versionName = "1.9.0"
         // -Pemu builds a copy for a PC's Android emulator (x86_64) to check screens on. Releases are arm64 only.
         ndk { abiFilters += if (project.hasProperty("emu")) listOf("x86_64") else listOf("arm64-v8a") }
     }
@@ -110,7 +110,7 @@ dependencies {
     // 1.3: the built-in engine for every other video type (LGPL 2.1+). Runs inside Swarm Pro; no other app is used.
     implementation("org.videolan.android:libvlc-all:3.7.8")
     implementation("org.libtorrent4j:libtorrent4j:2.1.0-39")
-    implementation("org.libtorrent4j:libtorrent4j-android-arm64:2.1.0-39")
+    // The arm64 JNI library is built with the private POSIX storage backend. See native/BUILD.md.
     if (project.hasProperty("emu")) implementation("org.libtorrent4j:libtorrent4j-android-x86_64:2.1.0-39")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jsoup:jsoup:1.21.1")

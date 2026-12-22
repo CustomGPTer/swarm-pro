@@ -40,7 +40,7 @@ class Release17Test {
     private val ctx: Context get() = ApplicationProvider.getApplicationContext<Application>()
 
     @Before fun setUp() {
-        Prefs.init(ctx)
+        prepareExistingInstall(ctx)
         Prefs.setI("vpnMode", 1); Prefs.setB("vpnPauseOnDrop", true); Prefs.setB("vpnBind", false); Prefs.setB("proxyOn", false)
         Prefs.setB("vpnUser", false); Prefs.setBQuiet("vpnHold", false); Prefs.setBQuiet("vpnHoldWait", false)
         Net.connected = true; Net.vpn = false; Net.vpnRaw = false; Net.vpnIface = null

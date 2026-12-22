@@ -218,8 +218,8 @@ private fun RunBulkJob(b: BulkJob, folders: List<String>, onCancel: () -> Unit, 
                 val withTorrent = remember(b) { b.items.count { VaultActions.torrentOf(it) != null } }
                 ChoiceDialog("Delete ${files(n)}?", "Cancel", "Delete", onCancel, { go = true }) {
                     Text(Fmt.size(total), fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 8.dp))
-                    Text("They're wiped and deleted from this phone. There's no copy anywhere else, and they can't be got back." +
-                        (if (withTorrent > 0) " The torrents they came from come off your Torrents list too. One still downloading other files keeps going." else ""),
+                    Text("The selected vault files will be removed and active shares revoked. Any copies already exported or saved by another app remain." +
+                        (if (withTorrent > 0) " Completed source torrents are removed from your list. Other downloads can continue." else ""),
                         fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
                 }
             }
@@ -248,13 +248,15 @@ private fun RunBulkJob(b: BulkJob, folders: List<String>, onCancel: () -> Unit, 
             when (b.kind) {
                 BulkKind.DELETE -> VaultActions.deleteMany(ctx, b.items) { done = it }.let { r ->
                     buildString {
-                        append(if (r.failed == 0) "Deleted ${files(r.ok)} from the vault" else "Deleted ${files(r.ok)}. ${files(r.failed)} couldn't be deleted. Try again.")
+                        append(if (r.failed == 0) "Deleted ${files(r.ok)} from the vault" else "Deleted ${files(r.ok)}. Cleanup could not be verified for ${files(r.failed)}. Check the vault.")
                         if (r.torrentsRemoved > 0) append(if (r.torrentsRemoved == 1) ". 1 torrent came off your list" else ". ${r.torrentsRemoved} torrents came off your list")
                         if (r.torrentsKept > 0) append(if (r.torrentsKept == 1) ". 1 torrent is still downloading other files, so it stays" else ". ${r.torrentsKept} torrents are still downloading other files, so they stay")
                     }
                 }
                 BulkKind.MOVE_OUT -> VaultActions.moveOutMany(ctx, b.items) { done = it }.let { (r, last) ->
-                    when { r.ok == 0 -> VaultActions.outFailed()
+                    when {
+                        r.copiedOnly > 0 -> "Moved ${files(r.ok)}. ${files(r.copiedOnly)} copied to Gallery without verified vault cleanup. Check both locations."
+                        r.ok == 0 -> VaultActions.outFailed()
                         r.failed > 0 -> "Moved ${files(r.ok)} out. ${files(r.failed)} couldn't be moved: ${VaultActions.outFailed()}"
                         else -> "Moved ${files(r.ok)} out of the vault" + (last?.let { " into ${VaultActions.where(it)}" + if (n > 1) " and the other gallery folders" else "" } ?: "") }
                 }
@@ -337,18 +339,25 @@ fun RunVaultJob(j: VaultJob, onFinished: () -> Unit) {
     var done by remember { mutableLongStateOf(0L) }
     if (j.kind == OutKind.DELETE) {
         ChoiceDialog("Delete this sealed file?", "Cancel", "Delete", onFinished, {
-            scope.launch { val ok = withContext(Dispatchers.IO) { Vault.remove(ctx, j.item) }; Ui.say(if (ok) "Deleted from the vault" else "Couldn't delete it. Try again."); onFinished() }
-        }) { Text(j.item.name + "\n\nIt is deleted from this phone. There's no copy anywhere else.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp)) }
+            scope.launch {
+                val result = withContext(Dispatchers.IO) { VaultActions.deleteMany(ctx, listOf(j.item)) }
+                Ui.say(if (result.failed == 0) "Deleted from the vault" else "Cleanup could not be verified. Check the vault.")
+                onFinished()
+            }
+        }) { Text(j.item.name + "\n\nRemove this vault item and revoke active shares. Exported copies remain. Its completed source torrent may be removed from your list.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp)) }
         return
     }
     if (!confirmed) { ConfirmItsYou({ confirmed = true }, onFinished); return }
     LaunchedEffect(Unit) {
         run {
-            val f = withContext(Dispatchers.IO) {
-                if (j.kind == OutKind.MOVE) VaultActions.vaultMoveOut(ctx, j.item) { done = it } else VaultActions.vaultCopyOut(ctx, j.item) { done = it }
+            val result = withContext(Dispatchers.IO) {
+                if (j.kind == OutKind.MOVE) VaultActions.moveVerified(ctx, j.item) { done = it }
+                else VaultActions.Move(VaultActions.vaultCopyOut(ctx, j.item) { done = it }, false)
             }
+            val f = result.exported
             Ui.say(when {
                 f == null -> VaultActions.outFailed()
+                j.kind == OutKind.MOVE && !result.removed -> "Copied to ${VaultActions.where(f)}. Vault cleanup could not be verified. Check both locations."
                 j.kind == OutKind.MOVE -> "Moved out of the vault into ${VaultActions.where(f)}"
                 else -> "Copied to ${VaultActions.where(f)}. The sealed copy stays in the vault."
             })
@@ -369,14 +378,14 @@ fun RunFileJob(j: FileJob, onFinished: () -> Unit) {
     if (j.kind == OutKind.SEAL) {
         if (!VaultActions.canSeal()) {
             ChoiceDialog("Turn on App lock first?", "Not now", "Open Settings", onFinished, { onFinished(); Ui.go.value = "settings" }) {
-                Text("The vault uses your app lock PIN or password as its key, so it needs App lock on.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
+                Text("Turn on App lock to protect the vault with your PIN or password.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
             }
             return
         }
         if (!confirmed) {
             ChoiceDialog("Seal into the vault?", "Cancel", "Seal", onFinished, { confirmed = true }) {
                 Text(j.file.name, fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 8.dp))
-                Text("It's encrypted into the vault, checked, and then the plain copy is deleted." +
+                Text("Swarm Pro encrypts a vault copy, checks it and attempts to remove the original." +
                     (if (j.hash != null) " The torrent stops sharing this file, because it can't seed from the vault." else "") +
                     " You can play it in Swarm Pro, or Copy out or Move out later.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
             }
@@ -389,7 +398,7 @@ fun RunFileJob(j: FileJob, onFinished: () -> Unit) {
                 when (j.kind) {
                     OutKind.SEAL -> VaultActions.seal(ctx, j.file, j.hash, j.index) { done = it } ?: "Sealed into the vault"
                     OutKind.COPY -> VaultActions.copyOut(ctx, j.file)?.let { "Copied to ${VaultActions.where(it)}. Swarm Pro keeps its private copy." } ?: VaultActions.outFailed()
-                    else -> VaultActions.moveOut(ctx, j.file, j.hash, j.index)?.let { "Moved out to ${VaultActions.where(it)}" + if (j.hash != null) ". It carries on seeding from there." else "" } ?: VaultActions.outFailed()
+                    else -> VaultActions.moveOut(ctx, j.file, j.hash, j.index)?.let { "Moved out to ${VaultActions.where(it)}. Other apps can access the exported file." } ?: VaultActions.outFailed()
                 }
             }
             Ui.say(msg); onFinished()

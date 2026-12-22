@@ -56,15 +56,16 @@ class StreamTest {
     @Test fun playsWhileDownloading() {
         val ctx = RuntimeEnvironment.getApplication()
         val tmp = Files.createTempDirectory("swarmstream").toFile()
-        Prefs.init(ctx)
+        prepareExistingInstall(ctx)
+        prepareLocalNetwork(ctx)
         Prefs.setS("baseDir", File(tmp, "Download/Swarm").absolutePath); Prefs.setB("wifiOnly", false); Prefs.setI("vpnMode", 0); Prefs.setI("minFreeMb", 0); Prefs.setB("addTrackers", false); Prefs.setI("seedMode", 0); Prefs.setI("crawlMode", 0)
         val folder = File(tmp, "seed/Big.Film.2021.1080p").apply { mkdirs() }
         val data = Random(11).nextBytes(120 * 1024 * 1024 + 4321)
         File(folder, "Big.Film.2021.1080p.mp4").writeBytes(data)
         val ti = TorrentInfo.bdecode(TorrentBuilder().path(folder).pieceSize(1 shl 20).creator("test").generate().entry().bencode())
         val seeder = SessionManager(false)
-        val sp = SettingsPack().listenInterfaces("127.0.0.1:0"); sp.setEnableDht(false); sp.setEnableLsd(false)
-        seeder.start(SessionParams(sp))
+        val sp = SettingsPack().listenInterfaces("127.0.0.1:0"); sp.setEnableDht(false); sp.setEnableLsd(false); sp.setBoolean(org.libtorrent4j.swig.settings_pack.bool_types.enable_ip_notifier.swigValue(), false)
+        seeder.start(SessionParams(sp)); seeder.resume()
         try {
             seeder.download(ti, folder.parentFile)
             waitFor("seeder ready", 60) { seeder.find(ti.infoHash())?.status()?.isSeeding == true }
@@ -83,7 +84,11 @@ class StreamTest {
             read(si, 600_000, 4 * 1024 * 1024, data, "back near the start, 4 MB")
             read(si, 60L * 1024 * 1024, 1024 * 1024, data, "jump to the middle, 1 MB")
             read(si, 5L * 1024 * 1024, 20 * 1024 * 1024, data, "read on, 20 MB")
-            assertTrue("the download itself stalled", (Engine.torrents.value.first { it.hash == hash }.dl) > 200_000)
+            // Completed downloads correctly report zero speed. Require continued
+            // transfer or completion after all five byte-for-byte assertions.
+            waitFor("download still progressing or complete", 8) {
+                Engine.torrents.value.first { it.hash == hash }.let { it.completed || it.dl > 200_000 }
+            }
         } finally { try { seeder.stop() } catch (t: Throwable) { }; Engine.stopSession() }
     }
 }

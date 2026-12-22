@@ -129,7 +129,30 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
 
     fun saveTorrent(r: TRow) { store.change { torrents[r.hash] = uk.jj.swarm.secure.PrivateStore.Torrent(r.hash, r.name, r.added, r.userPaused, r.seedDone, r.forceSeed, r.sorted, r.completed, r.source) } }
 
-    fun deleteTorrent(hash: String) { store.change { torrents.remove(hash) } }
+    fun deleteTorrent(hash: String): Boolean {
+        val title = store.change {
+            moved.keys.removeAll { it.startsWith("$hash/") }
+            torrents.remove(hash)?.name ?: downloaded[hash]?.first.orEmpty()
+        }
+        return store.forgetRecords(hash = hash, title = title)
+    }
+
+    /** Clear user translation history and any legacy tables left by a partially
+     * completed migration. The independently collected public DHT index remains. */
+    fun clearPrivateCaches(): Boolean = try {
+        val db = writableDatabase
+        val tables = listOf("tr_cache", "torrents", "history", "positions", "moved", "watch", "rss", "rss_seen", "sources")
+        db.beginTransaction()
+        try {
+            for (table in tables) db.execSQL("DELETE FROM $table")
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        tidy()
+        val old = java.io.File(appCtx.filesDir, "downloaded.txt")
+        (!old.exists() || old.delete()) && tables.all { table ->
+            db.rawQuery("SELECT 1 FROM $table LIMIT 1", null).use { !it.moveToFirst() }
+        }
+    } catch (_: Exception) { false }
 
     // ---- DHT index
     fun dhtHas(hash: String): Boolean = writableDatabase.rawQuery("SELECT 1 FROM dht WHERE hash=?", arrayOf(hash)).use { it.moveToFirst() }
@@ -263,10 +286,12 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
         return out
     }
     fun trPut(m: Map<String, String>) {
+        if (uk.jj.swarm.secure.SecurePrefs.networkBlocked) return
         trTidy()
         val k = uk.jj.swarm.secure.DataKey.get(appCtx)
         val db = writableDatabase; db.beginTransaction()
         try {
+            if (uk.jj.swarm.secure.SecurePrefs.networkBlocked) return
             val now = System.currentTimeMillis()
             for ((src, v) in m) {
                 val key = trKey(k, src)
@@ -336,7 +361,13 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
 
     // ---- 1.5: files of a torrent that were sealed into the vault or deleted (kept beside the moved records, with an
     // empty "now" so they are never taken for a moved file). The Files tab shows them, and Download all leaves them out.
-    fun markGone(hash: String, idx: Int, why: String) { store.change { moved["$hash/$idx"] = uk.jj.swarm.secure.PrivateStore.Moved(hash, idx, "#$why", "") } }
+    fun markGone(hash: String, idx: Int, why: String): Boolean {
+        val title = store.change {
+            moved["$hash/$idx"] = uk.jj.swarm.secure.PrivateStore.Moved(hash, idx, "#$why", "")
+            torrents[hash]?.name.orEmpty()
+        }
+        return store.forgetRecords(hash = hash, title = title)
+    }
     fun goneFiles(hash: String): Map<Int, String> = store.read {
         moved.values.filter { it.hash == hash && it.now.isEmpty() && it.orig.startsWith("#") }.associate { it.idx to it.orig.removePrefix("#") }
     }
@@ -345,20 +376,35 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
     /** A file moved: its play position goes with it. */
     fun movePath(from: String, to: String) { store.change { positions.remove(from)?.let { positions[to] = it } } }
     /** Files deleted: Swarm forgets everything it knew about them. */
-    fun forgetPaths(paths: Collection<String>) { store.change { paths.forEach { positions.remove(it) } } }
+    fun forgetPaths(paths: Collection<String>): Boolean = store.forgetRecords(paths)
 
     // ---- playback positions
     fun position(path: String): Long = store.read { positions[path]?.get(0) ?: 0L }
-    fun savePosition(path: String, pos: Long, dur: Long) { store.change { positions.remove(path); positions[path] = longArrayOf(pos, dur) } }
+    fun savePosition(path: String, pos: Long, dur: Long) {
+        // A delayed callback from a player closing after deletion must not
+        // recreate the removed path.
+        store.change {
+            val missing = when {
+                path.startsWith("vault:") -> !java.io.File(uk.jj.swarm.secure.Vault.root(appCtx), path.substringAfter("vault:") + ".data").isFile
+                path.startsWith(appCtx.filesDir.absolutePath + "/") || path.startsWith("/storage/") -> !java.io.File(path).isFile
+                else -> false
+            }
+            positions.remove(path)
+            if (!missing) positions[path] = longArrayOf(pos, dur)
+        }
+    }
 
     // ---- search history
     fun history(): List<String> = store.read { history.entries.sortedByDescending { it.value }.take(20).map { it.key } }
     fun addHistory(q: String) { store.change { history[q] = System.currentTimeMillis() } }
-    fun clearHistory() { store.change { history.clear() } }
+    fun clearHistory() {
+        store.change { history.clear() }
+        if (!store.flush()) Ui.say("Could not verify removal of search history. Try clearing it again.")
+    }
 
     // ---- torrents downloaded before (for the duplicate warning)
     fun downloadedBefore(hash: String): Pair<String, Long>? = store.read { downloaded[hash] }
-    fun markDownloaded(hash: String, name: String) { store.change { if (hash !in downloaded) downloaded[hash] = name.replace('\t', ' ').replace('\n', ' ') to System.currentTimeMillis() } }
+    fun markDownloaded(hash: String, name: String) { store.change { if (hash !in downloaded && moved.values.none { it.hash == hash && it.orig == "#deleted" }) downloaded[hash] = name.replace('\t', ' ').replace('\n', ' ') to System.currentTimeMillis() } }
 }
 
 /** Turns free text into an FTS4 MATCH expression: every word must appear, last word is a prefix. */

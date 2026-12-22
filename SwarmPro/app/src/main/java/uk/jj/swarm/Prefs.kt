@@ -104,6 +104,9 @@ object Prefs {
     val proxyPass get() = getS("proxyPass", "")
     /** Swarm Pro: app lock with a PIN, and fingerprint if the phone has one. */
     val lockOn get() = getB("lockOn", false)
+    // Only clean installations are enrolled. An explicit choice to disable App lock after
+    // setup survives a restart. These flags are never imported from a backup.
+    val lockSetupRequired get() = getB("initialLockRequired", false) && !getB("initialLockComplete", false)
     val lockBio get() = getB("lockBio", true)
     /** 1.4: when finished private downloads are sealed into the vault. 0 as soon as they finish, 1 after seeding ends, 2 off. See AutoSeal. */
     val autoSeal get() = getI("autoSeal", 0)
@@ -146,7 +149,7 @@ object Prefs {
     val bgVideo get() = getB("bgVideo", false)
     val resumeMusic get() = getB("resumeMusic", true)
 
-    val onboarded get() = getB("onboarded", false)
+    val onboarded get() = !lockSetupRequired && getB("onboarded", false)
     val blocklistUrl get() = getS("blocklistUrl", "")
 
     /** Steps on the speed-limit sliders, in KB/s. 0 is no limit and sits at the right-hand end. */

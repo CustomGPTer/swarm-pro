@@ -72,6 +72,7 @@ import uk.jj.swarm.Ui
 import uk.jj.swarm.engine.Engine
 import uk.jj.swarm.engine.TFile
 import uk.jj.swarm.secure.Keyring
+import uk.jj.swarm.secure.PrivateDisk
 import uk.jj.swarm.secure.Vault
 import java.io.File
 import java.nio.ByteBuffer
@@ -98,17 +99,24 @@ object Pictures {
     @Volatile var work: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO.limitedParallelism(3)
 
     /** Wipes every preview from memory. Called when Swarm Pro locks. */
-    fun wipe() { previews.evictAll(); generation.value = generation.value + 1 }
+    fun wipe() { synchronized(previews) { previews.evictAll(); generation.value = generation.value + 1 } }
 
     fun isPicture(name: String) = uk.jj.swarm.Kind.ext(name) in uk.jj.swarm.Kind.IMAGE
 
     /** A small preview of [p], from memory if it was made already. Null when it can't be made (or shouldn't be). */
     suspend fun preview(ctx: Context, p: Pic): Bitmap? {
+        val epoch = generation.value
         val key = p.key.ifEmpty { return null }
         previews.get(key)?.let { return it }
         if (p.item != null && (p.item.size > VAULT_PREVIEW_LIMIT || !Keyring.unlocked)) return null
         if (p.file != null && !p.file.isFile) return null
-        return withContext(work) { decode(ctx, p, PREVIEW_PX)?.also { previews.put(key, it) } }
+        return withContext(work) {
+            val image = decode(ctx, p, PREVIEW_PX) ?: return@withContext null
+            synchronized(previews) {
+                if (epoch != generation.value || (p.item != null && (!Keyring.unlocked || !Vault.available(ctx, p.item.id))) || p.file?.isFile == false) null
+                else image.also { previews.put(key, it) }
+            }
+        }
     }
 
     /** Decodes [p] into memory, no bigger than [maxSide] pixels on its longest side. Null if it can't be shown. */
@@ -118,6 +126,19 @@ object Pictures {
             if (p.item != null) {
                 if (p.item.size > VAULT_LIMIT) return null
                 bytes = readSealed(ctx, p.item)
+            } else if (p.file != null && PrivateDisk.managed(p.file)) {
+                // Bound memory use when sampling large encrypted originals.
+                if (p.file.length() > 16L * 1024 * 1024) {
+                    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    PrivateDisk.input(p.file).use { BitmapFactory.decodeStream(it, null, opts) }
+                    if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
+                    opts.inJustDecodeBounds = false
+                    var sample = 1
+                    while (maxOf(opts.outWidth, opts.outHeight) / sample > maxSide) sample *= 2
+                    opts.inSampleSize = sample
+                    return PrivateDisk.input(p.file).use { BitmapFactory.decodeStream(it, null, opts) }
+                }
+                bytes = PrivateDisk.input(p.file).use { it.readBytes() }
             }
             decodeAny(p.file, bytes, maxSide)
         } catch (t: Throwable) { null } finally { bytes?.fill(0) }
@@ -125,8 +146,10 @@ object Pictures {
 
     private fun readSealed(ctx: Context, item: Vault.Item): ByteArray = Vault.reader(ctx, item).use { r ->
         val out = ByteArray(item.size.toInt()); var p = 0
-        while (p < out.size) { val n = r.read(p.toLong(), out, p, out.size - p); if (n <= 0) break; p += n }
-        out
+        try {
+            while (p < out.size) { val n = r.read(p.toLong(), out, p, out.size - p); check(n > 0); p += n }
+            out
+        } catch (error: Throwable) { out.fill(0); throw error }
     }
 
     /** The phone's own decoder first (it turns photos the right way up and reads HEIC); the older one if it can't. */
@@ -443,14 +466,14 @@ fun PicturesScreen(nav: NavHostController, hash: String?) {
             scope.launch {
                 val left = withContext(Dispatchers.IO) { if (h != null && c.pic.index >= 0) Engine.deleteFile(h, c.pic.index) else Store.wipe(ctx, listOf(file)) }
                 delay(400); reload++
-                Ui.say(if (left.isEmpty()) "Picture deleted" else "Couldn't delete this picture. Try again.")
+                Ui.say(if (left.isEmpty()) "Picture deleted" else "Picture cleanup could not be verified. Check the original folder.")
             }
         }) {
             Text(file.name, fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 8.dp))
             Text(when {
-                whole -> "It is deleted from this phone, along with its torrent. Nothing is left behind."
-                h != null -> "It is deleted from this phone, with nothing left behind. The rest of the torrent stays, but stops sharing this picture."
-                else -> "It is deleted from this phone, with nothing left behind."
+                whole -> "Delete the picture and remove its torrent. Separate copies and backups remain."
+                h != null -> "Delete this picture and leave the rest of the torrent in place. Separate copies and backups remain."
+                else -> "Delete this picture from its current folder. Separate copies and backups remain."
             }, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
         }
     }

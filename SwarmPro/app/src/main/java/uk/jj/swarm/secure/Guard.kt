@@ -10,9 +10,9 @@ import java.nio.file.StandardCopyOption
 import java.util.UUID
 
 /**
- * Wrong-PIN limits for the app lock and vault (the same rules as Torus File Manager's vault).
+ * Wrong PIN and password limits for App lock and the vault.
  *
- * Waits grow with each wrong PIN and are timed with the phone's monotonic clock
+ * Waits start after the fourth wrong attempt, grow to three hours and use the phone's monotonic clock
  * ([elapsed], which the user cannot change). A restart of the phone does not shorten a wait:
  * when a new boot is detected the wait starts again in full. The record lives in the app's
  * private storage, outside the vault folder, so it is not part of backups.
@@ -24,7 +24,7 @@ class Guard(private val file:File,private val elapsed:()->Long,private val bootI
      */
     @Volatile var enforced:()->Boolean={false}
     class LockedOut(val remainingMs:Long):IllegalStateException("Too many wrong PINs. Try again in ${describe(remainingMs)}.")
-    class Erased:IllegalStateException("Too many wrong PINs. Swarm Pro has erased its private files, as set in its options.")
+    class Erased:IllegalStateException("Too many wrong attempts. Swarm Pro started erasing private data. Check the cleanup status.")
     companion object {
         const val ERASE_AFTER=10
         /** Wait after the given number of consecutive wrong PINs. */
@@ -63,7 +63,7 @@ class Guard(private val file:File,private val elapsed:()->Long,private val bootI
         return (s.waitMs-(now-s.start)).coerceAtLeast(0)
     }
     @Synchronized fun check(){val r=remaining();if(r>0)throw LockedOut(r)}
-    /** Records a wrong PIN. Returns true when the vault must now be erased. */
+    /** Records a wrong attempt. Returns true when the app must start private data erase. */
     @Synchronized fun failed():Boolean{val s=read();val n=s.failures+1;write(State(n,waitFor(n),elapsed(),bootId(),s.erase));return s.erase&&n>=ERASE_AFTER}
     @Synchronized fun succeeded(){val s=read();if(s.failures!=0||s.waitMs!=0L)write(State(0,0,0,-1,s.erase))}
     @Synchronized fun resetAfterErase(){val s=read();write(State(0,0,0,-1,s.erase))}

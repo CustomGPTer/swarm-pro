@@ -54,6 +54,36 @@ class PrivateStore(private val ctx: Context, val file: File = File(ctx.filesDir,
     val rssSeen = LinkedHashSet<String>()
     val sources = ArrayList<Source>()
     val downloaded = LinkedHashMap<String, Pair<String, Long>>()   // hash to (name, when)
+    // A locked history cannot be rewritten without unlocking. Store only keyed
+    // deletion markers, apply them before publishing the unlocked snapshot,
+    // and retire them after the updated protected section reaches disk.
+    private val forgetOnUnlock = HashSet<String>()
+    private fun marker(kind: String, value: String): String {
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+        mac.init(javax.crypto.spec.SecretKeySpec(DataKey.get(ctx), "HmacSHA256"))
+        return android.util.Base64.encodeToString(mac.doFinal("swarm-forget-v1/$kind/$value".toByteArray()), android.util.Base64.NO_WRAP)
+    }
+
+    /** Forgets only exact matches. A generic search or a different file with
+     * the same basename in another directory is independent of this deletion. */
+    fun forgetRecords(paths: Collection<String> = emptyList(), hash: String = "", title: String = ""): Boolean =
+        synchronized(ioLock) {
+            try {
+                synchronized(lock) {
+                    val exact = listOf(hash, title).map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+                    if (!sectionLoaded) {
+                        paths.forEach { forgetOnUnlock.add(marker("path", it)) }
+                        if (hash.isNotBlank()) forgetOnUnlock.add(marker("hash", hash.lowercase()))
+                        exact.forEach { forgetOnUnlock.add(marker("query", it)) }
+                    }
+                    paths.forEach { positions.remove(it) }
+                    if (hash.isNotBlank()) downloaded.keys.removeAll { it.equals(hash, true) }
+                    if (exact.isNotEmpty()) history.keys.removeAll { it.trim().lowercase() in exact }
+                }
+                writeNow()
+            } catch (_: Exception) { false }
+        }
+
     var nextId = 1L
     /** True when the store had nothing saved yet, so the old database tables should be copied in. */
     var fresh = false; private set
@@ -74,6 +104,7 @@ class PrivateStore(private val ctx: Context, val file: File = File(ctx.filesDir,
             return
         }
         nextId = o.optLong("nextId", 1)
+        o.optJSONArray("forget")?.let { a -> for (i in 0 until a.length()) forgetOnUnlock.add(a.getString(i)) }
         o.optJSONArray("torrents")?.forEachObj { t -> torrents[t.getString("h")] = Torrent(t.getString("h"), t.optString("n"), t.optLong("a"), t.optBoolean("up"), t.optBoolean("sd"), t.optBoolean("fs"), t.optBoolean("so"), t.optBoolean("co"), t.optString("src")) }
         o.optJSONArray("history")?.forEachObj { history[it.getString("q")] = it.optLong("t") }
         o.optJSONArray("positions")?.forEachObj { positions[it.getString("p")] = longArrayOf(it.optLong("pos"), it.optLong("dur")) }
@@ -112,6 +143,11 @@ class PrivateStore(private val ctx: Context, val file: File = File(ctx.filesDir,
                         o?.optJSONArray("history")?.forEachObj { history[it.getString("q")] = it.optLong("t") }
                         o?.optJSONArray("positions")?.forEachObj { positions[it.getString("p")] = longArrayOf(it.optLong("pos"), it.optLong("dur")) }
                         o?.optJSONArray("downloaded")?.forEachObj { x -> downloaded[x.getString("h")] = x.optString("n") to x.optLong("t") }
+                        if (forgetOnUnlock.isNotEmpty()) {
+                            positions.keys.removeAll { marker("path", it) in forgetOnUnlock }
+                            downloaded.keys.removeAll { marker("hash", it.lowercase()) in forgetOnUnlock }
+                            history.keys.removeAll { marker("query", it.trim().lowercase()) in forgetOnUnlock }
+                        }
                         history.putAll(h); positions.putAll(p); for ((k2, v) in d) if (k2 !in downloaded) downloaded[k2] = v
                     }
                 }
@@ -144,6 +180,7 @@ class PrivateStore(private val ctx: Context, val file: File = File(ctx.filesDir,
         while (positions.size > 3000) positions.remove(positions.keys.first())
         while (history.size > 200) history.remove(history.entries.minByOrNull { it.value }!!.key)
         val o = JSONObject().put("v", 1).put("nextId", nextId)
+        if (forgetOnUnlock.isNotEmpty()) o.put("forget", JSONArray(forgetOnUnlock.toList()))
         o.put("torrents", JSONArray().apply { torrents.values.forEach { t -> put(JSONObject().put("h", t.hash).put("n", t.name).put("a", t.added).put("up", t.userPaused).put("sd", t.seedDone).put("fs", t.forceSeed).put("so", t.sorted).put("co", t.completed).put("src", t.source)) } })
         if (withSection) o.put("history", JSONArray().apply { history.forEach { (q, t) -> put(JSONObject().put("q", q).put("t", t)) } })
         if (withSection) o.put("positions", JSONArray().apply { positions.forEach { (p, v) -> put(JSONObject().put("p", p).put("pos", v[0]).put("dur", v[1])) } })
@@ -172,6 +209,7 @@ class PrivateStore(private val ctx: Context, val file: File = File(ctx.filesDir,
             val key = if (lockedMode() && sectionLoaded && !leaving) vaultKey() else null
             if (key != null) {
                 try { Crypto.atomicWrite(lockedFile, Crypto.gcmEncrypt(synchronized(lock) { sectionJson().toString().toByteArray(Charsets.UTF_8) }, key, "swarmpro-private-locked-v1")) } finally { key.fill(0) }
+                synchronized(lock) { forgetOnUnlock.clear() }
             }
             Crypto.atomicWrite(file, Crypto.gcmEncrypt(snapshot(withSection = key == null), DataKey.get(ctx), "swarmpro-private-v1")); fresh = false; true
         } catch (e: Exception) { android.util.Log.w("SwarmPro", "private store", e); false }
@@ -187,17 +225,24 @@ class PrivateStore(private val ctx: Context, val file: File = File(ctx.filesDir,
      * Forgets the history (after too many wrong PINs, with Erase turned on): searches, saved searches, play positions,
      * RSS items seen and the downloaded-before list. The torrent list, feeds and search sites stay.
      */
-    fun eraseHistory() { synchronized(ioLock) { lockedFile.delete(); sectionLoaded = true }; change { history.clear(); positions.clear(); watches.clear(); rssSeen.clear(); downloaded.clear() } }
+    fun eraseHistory() { synchronized(ioLock) { lockedFile.delete(); sectionLoaded = true }; change { history.clear(); positions.clear(); watches.clear(); rssSeen.clear(); downloaded.clear(); forgetOnUnlock.clear() } }
 
     /** Called only after the engine is quiescent. Retain the public torrent list. */
     fun eraseSensitive(): Boolean = synchronized(ioLock) {
         if (lockedFile.exists() && !lockedFile.delete()) return@synchronized false
         sectionLoaded = true
         synchronized(lock) {
-            history.clear(); positions.clear(); watches.clear(); rssSeen.clear(); downloaded.clear()
+            history.clear(); positions.clear(); watches.clear(); rssSeen.clear(); downloaded.clear(); forgetOnUnlock.clear()
             sources.clear(); feeds.clear()
+            moved.entries.removeAll { (_, record) -> record.hash !in torrents }
         }
-        writeNow() && !lockedFile.exists()
+        if (!writeNow() || lockedFile.exists()) return@synchronized false
+        try {
+            val bytes = Crypto.gcmDecrypt(file.readBytes(), DataKey.get(ctx), "swarmpro-private-v1")
+            val json = try { JSONObject(String(bytes, Charsets.UTF_8)) } finally { bytes.fill(0) }
+            listOf("history", "positions", "watch", "rssSeen", "downloaded", "sources", "feeds", "forget")
+                .all { !json.has(it) || json.getJSONArray(it).length() == 0 }
+        } catch (_: Exception) { false }
     }
 
     private inline fun JSONArray.forEachObj(f: (JSONObject) -> Unit) { for (i in 0 until length()) f(getJSONObject(i)) }

@@ -2,7 +2,7 @@
 
 <h1 align="center">Swarm Pro</h1>
 
-<p align="center"><b>Swarm with a VPN safety net, app lock and casting.</b><br>A free Android app. No adverts, no tracking.</p>
+<p align="center"><b>BitTorrent for Android with VPN controls, App lock and casting.</b><br>Free, with no adverts or advertising trackers.</p>
 
 <p align="center"><a href="https://torusapps.com/swarm-pro/"><b>Download Swarm Pro APK</b></a> &nbsp;·&nbsp; <a href="https://torusapps.com/apps/">All Torus apps</a> &nbsp;·&nbsp; <a href="https://torusapps.com/privacy/">Privacy policy</a></p>
 
@@ -12,28 +12,39 @@
 
 Swarm Pro is free and open source under the [GNU GPL version 3](LICENSE), with the additional terms in [NOTICE](NOTICE). Anyone can read the code, check what it does and build it themselves.
 
-- **Source code:** the [`SwarmPro/`](SwarmPro/) folder.
-- **How it is secured:** [SECURITY.md](SECURITY.md) explains what it protects against and how.
+- [Android source and build instructions](SwarmPro/) include the [native torrent storage backend](SwarmPro/native/BUILD.md).
+- [Security and privacy](SECURITY.md) explains how private storage, deletion and networking work.
 - **Every release is checked:** the [Verify release](../../actions/workflows/verify.yml) workflow builds Swarm Pro from this code and confirms the published APK matches it file for file, apart from its signature and Android's start-up speed hints (`assets/dexopt/`), which the build tools write slightly differently on each machine. Neither holds app code.
 - **Forks are welcome,** but they must keep the credit "Based on Swarm Pro by Jonathan Jackson – torusapps.com" in their About screen, use their own name and icon, and stay under GPL-3.0.
-- **Questions and ideas:** [Torus Apps community](https://github.com/CustomGPTer/torus-community/discussions).
+- Join the [Torus Apps community](https://github.com/CustomGPTer/torus-community/discussions) for questions and ideas.
 
 ### Build it yourself
 
-JDK 21 and the Android SDK (platform 36, build tools 35.0.0):
+Use JDK 21 and the Android SDK with platform 36 and build tools 35.0.0. From the repository root, run the following commands after substituting your SDK path.
 
 ```
 cd SwarmPro
 echo "sdk.dir=/path/to/android-sdk" > local.properties
 ./gradlew assembleRelease
-python3 ../.github/verify_apk.py SwarmPro.apk app/build/outputs/apk/release/app-release-unsigned.apk
 ```
 
-Without a `keystore.properties` file the build is left unsigned. The last line compares your build with an APK downloaded from torusapps.com or the Releases page.
+Without a `keystore.properties` file the build is unsigned. Gradle packages the bundled ARM64 native libraries. See the [native build notes](SwarmPro/native/BUILD.md) to rebuild the torrent engine from source.
 
 ## About Swarm Pro
 
-Everything in Swarm, plus a pause on every download and seed if your VPN drops, lock to the VPN, app lock, a player for every video type, casting to a TV, health checks for your sources, a second set of speed limits and stats.
+Swarm Pro 1.9.0 is an Android BitTorrent client with VPN controls, encrypted private downloads, a vault, built-in media players and casting.
+
+### What stays on your phone
+
+**Keep downloads private** is on by default. The ARM64 app encrypts new private file contents as they arrive, including incomplete pieces. They stay in app storage, outside the normal gallery. Older downloads may still be in their original format or location. Check Settings for migration options.
+
+**BitTorrent can upload pieces while you download**, even with App lock on. Peers can receive file contents and see a connecting IP address. Storage encryption does not stop this. Public downloads, exported files and saved backups can remain after uninstall. Sharing gives another app access and casting sends video over local Wi-Fi.
+
+### Deleting files
+
+- Removing a torrent leaves downloaded files in place by default. Choose **And downloaded files** to delete its tracked files, including any in public folders. Sealed vault items are separate.
+- In Settings, **Erase all private data** stops transfers and removes private downloads, vault items, history, saved credentials and most settings. Review the warning, type `ERASE` and verify your identity if App lock is on. Follow any restart prompt and wait for **Private data erased**.
+- A normal uninstall that removes app data also removes app-private storage. Neither uninstall nor private erase recalls copies outside the app or guarantees that every physical flash cell has been wiped. See [what deletion covers](SECURITY.md#deleting-files-and-uninstalling).
 
 ### Only in Swarm Pro
 
@@ -42,56 +53,55 @@ Everything in Swarm, plus a pause on every download and seed if your VPN drops, 
 - **Background transfers** can continue after you close the interface. Exit offers a separate stop action. Eligible unfinished downloads can resume after a device restart where Android permits.
 - **Search privacy** keeps the optional DHT crawler off on new installations. Live public tracker counts are requested only for eligible public results you open. HTTPS is required for custom search sites and feeds.
 - **Manual encrypted backups** use a separate password. They include app records and may contain source API keys. They exclude downloaded files, vault contents, lock credentials, proxy settings and VPN policy.
-- **App lock:** Optional. A PIN, a password or your fingerprint to open Swarm Pro, with Argon2id for the main secret and hardware protection where available. Wrong tries wait longer each time, with an optional erase after 10. A strength meter shows how long a new PIN or password would hold, and an optional fingerprint step asks for your fingerprint or screen lock before each try.
-- **Vault:** With the app lock on, each finished private download is sealed into the vault by itself, even while Swarm Pro is locked, encrypted with a key only your PIN, password or fingerprint opens. A sealed file can't seed, so you can let it seed first, or switch this off, in Settings. Sealed videos, music and pictures play inside Swarm Pro. Press and hold in the vault to pick many files at once, then delete them for good, move them out to your gallery, sort them into vault folders or share them.
-- **Private picture viewer:** Pictures open inside Swarm Pro only: pinch or double-tap to zoom, swipe to the next one. Previews are kept in memory only and wiped the moment Swarm Pro locks, and with the app lock on, screenshots are blocked. A Pictures screen in the menu shows every picture you downloaded.
-- **SOCKS5 proxy:** Optional. For VPN services that give you a proxy address rather than an app.
-- **Nothing shouted to your Wi-Fi:** Local discovery and router port opening are off unless you turn them on for home Wi-Fi.
-- **Health dots for your sources:** Green, amber or red for every search source. Dead ones are left out of searches until they work again.
-- **Second speed limits:** Optional. Slow in the day, full speed overnight, or switch with one tap on the Torrents tab.
-- **Storage guard, duplicates and a watch folder:** Pauses before the phone fills up, says when you've downloaded something before, and adds .torrent files saved in a folder by themselves.
-- **Drag to reorder the queue:** Put the one you want first at the top of the Downloading tab.
-- **Plays every video type:** Two players built in. Common types open in the main one; WMV, RMVB, VOB, MPEG, M2TS, DivX, OGM, MXF and unusual picture or sound formats switch by themselves to the all-formats player. Both run inside Swarm Pro, with a separate confirmation for sharing private content.
-- **Cast to TV:** Cast to a verified local receiver on compatible Wi-Fi. Casting is blocked under a VPN or proxy. Locking closes access to the stream.
-- **Album covers and stats:** Covers in the Music tab, and your totals, ratio and a 12-month chart.
+- **App lock** requires a PIN or password during first setup on new installations. Updates preserve your previous choice. Strong biometric unlock is optional. You can disable App lock after verifying your identity and emptying the vault. Delays start after four wrong attempts. You can opt into private erase after ten consecutive wrong attempts.
+- **Vault** adds App lock protection to finished private files. By default, Swarm Pro tries to seal them when the download finishes, even while locked. Playback or low space can delay sealing. You can wait until seeding ends or seal manually. A sealed item cannot seed from the vault. Check for pending cleanup before assuming the original has gone.
+- **Private picture viewer** opens pictures inside Swarm Pro. Pinch or double-tap to zoom, then swipe to the next one. Locking closes the viewer and clears the app’s previews.
+- **SOCKS5 proxy** supports services that supply a proxy address.
+- **Local discovery and router port mapping** are off by default. You can enable them on trusted Wi-Fi.
+- **Source health** uses green, amber or red indicators to help you spot search sources that are unavailable.
+- **Alternative speed limits** let you schedule slower daytime transfers or switch from the Torrents tab.
+- **Storage and queue controls** include low-space pauses, duplicate warnings and a watch folder for .torrent files.
+- **Drag to reorder** on the Downloading tab to put the torrent you want first.
+- **Built-in players** use Media3 and VLC for a range of formats. Format support varies by device and storage type.
+- **Cast to TV** sends video over unencrypted local HTTP to a compatible receiver. Use trusted Wi-Fi. Casting is blocked under a VPN or proxy. Locking stops access to the stream, though the receiver may retain buffered video.
+- **Music and statistics** include album covers, transfer totals, ratio and a 12-month chart.
 
 ### Finding
 
-- **Search built in:** The Internet Archive and Linux Tracker out of the box, with your own Torznab or Jackett sources if you add them.
-- **Your sources in a file:** Save the search sources you've added to a CSV file and load it on a new install or another phone, so you never type them in twice. It opens in any spreadsheet, and the same file works in Swarm.
-- **The DHT tab:** Swarm Pro quietly learns which torrents exist on the DHT network and builds a searchable index on your phone.
-- **Filters:** Video, Audio, Images, Books, Software, Games or Archives, plus size, age, seeders, video quality and words to leave out, on both Search and the DHT tab.
-- **English titles:** Russian, Chinese and Japanese names shown in English, translated on your phone.
-- **Magnets, files and QR codes:** Open a magnet link or a .torrent file from anywhere, or scan one.
+- **Built-in search** covers the Internet Archive and Linux Tracker. Add your own HTTPS sources, including Torznab or Jackett.
+- **CSV export** saves eligible public search sources without API keys. Treat the exported file as public.
+- **The optional DHT crawler** builds a searchable index on your phone. It is off by default on new installations.
+- **Filters** narrow searches by file type, size, age, seeders, video quality and words to exclude.
+- **On-device translation** uses optional language packs for Russian, Chinese and Japanese titles.
+- **Add torrents** from magnet links, .torrent files or QR codes.
 
 ### Downloading
 
-- **A full torrent client:** Choose files before you start, set the order, pause and resume, limit speed and connections, seed to a ratio or for a set time.
-- **Find and change files fast:** Filter a torrent's files by status and type, search them, and sort by name, size or % downloaded. Download all or Skip all change the files showing; Select picks them by hand.
-- **Wi-Fi only if you like:** Nothing downloaded or uploaded on mobile data unless you say so, with an optional monthly data limit.
-- **Keeps going:** Downloads carry on in the background, with a home-screen widget.
+- **Torrent controls** let you choose files, set their order, pause and resume, limit speed and connections, and seed to a ratio or for a set time.
+- **File filters** help you find files by status, type or name and change download priorities.
+- **Wi-Fi only** and an optional monthly mobile data limit help manage network use.
+- **Background downloads** can continue while you use other apps. A home-screen widget shows progress.
 
 ### Playing
 
-- **Private until you share:** Downloads stay in Swarm Pro's own storage, out of your gallery, other apps and USB, and open only inside Swarm Pro until you copy or move one out. Your torrent list, history and settings are stored encrypted. Delete leaves nothing behind.
-- **Play while downloading:** A built-in player with subtitles, audio-track choice, speed and picture-in-picture.
+- **Play while downloading** supports subtitles, audio-track selection, playback speed and picture-in-picture for compatible files.
 
 ## Download the Swarm Pro APK
 
-- **Official download:** [torusapps.com/swarm-pro](https://torusapps.com/swarm-pro/), where you confirm you have read the note above before the APK downloads.
-- **Needs:** Android 10 or later. **Works on:** phones, tablets, foldables.
-- **Updates:** the free [Torus Apps](https://torusapps.com/torusapps/) app installs every Torus app and keeps them up to date.
+- Get the [official APK from Torus Apps](https://torusapps.com/swarm-pro/).
+- The release supports ARM64 devices running Android 10 or later.
+- The free [Torus Apps](https://torusapps.com/torusapps/) app can install updates.
 
 ## Privacy
 
-| Adverts | Trackers | Internet access |
+| Adverts | Advertising trackers | Internet access |
 | :---: | :---: | :---: |
 | None | None | Yes |
 
-Full details: [privacy policy](https://torusapps.com/privacy/) and [terms of use](https://torusapps.com/terms/).
+Read the [privacy policy](https://torusapps.com/privacy/) and [terms of use](https://torusapps.com/terms/).
 
 ---
 
-Swarm Pro is developed by Jonathan Jackson, is open source under GPL-3.0, and is one of the free Android apps at [Torus Apps](https://torusapps.com/), all with no adverts and no tracking. Questions: [hello@torusapps.com](mailto:hello@torusapps.com).
+Jonathan Jackson develops Swarm Pro, one of the free Android apps at [Torus Apps](https://torusapps.com/). Contact [hello@torusapps.com](mailto:hello@torusapps.com).
 
-If it's useful to you, you can [buy me a coffee](https://torusapps.com/coffee?from=github). Even one helps, and nothing is ever locked.
+If it’s useful to you, you can [buy me a coffee](https://torusapps.com/coffee?from=github).

@@ -49,7 +49,7 @@ class ExpiringShareProvider : ContentProvider() {
             val app = ctx.applicationContext
             synchronized(grants) {
                 val g = Grant(item, Keyring.epoch, SystemClock.elapsedRealtime() + TTL)
-                check(usable(g))
+                check(usable(g) && Vault.available(app, item.id)) { "The vault item is no longer available" }
                 grants[uri] = g
             }
             worker.postDelayed({ revokeOne(app, uri) }, TTL)
@@ -61,9 +61,20 @@ class ExpiringShareProvider : ContentProvider() {
             try { ctx.revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
         }
 
-        fun revoke(ctx: Context) {
-            val active = synchronized(grants) { grants.keys.toList() }
-            active.forEach { revokeOne(ctx, it) }
+        fun revoke(ctx: Context) = revokeMatching(ctx, null)
+        internal fun revokeItem(ctx: Context, id: String) = revokeMatching(ctx, id)
+
+        private fun revokeMatching(ctx: Context, id: String?) {
+            // Revoke in the provider first, so even an open descriptor cannot
+            // read during system permission cleanup or after a Binder failure.
+            val uris = synchronized(grants) {
+                grants.filterValues { id == null || it.item.id == id }.keys.toList().also { selected ->
+                    selected.forEach { grants.remove(it)?.close() }
+                }
+            }
+            uris.forEach { uri ->
+                try { ctx.revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
+            }
         }
     }
 
@@ -119,7 +130,10 @@ class ExpiringShareProvider : ContentProvider() {
             }
             override fun onRelease() { synchronized(grants) { if (--g.opens <= 0) g.close() } }
         }
-        synchronized(grants) { g.opens++ }
+        synchronized(grants) {
+            if (lookup(uri) !== g) throw FileNotFoundException()
+            g.opens++
+        }
         return try {
             app.getSystemService(StorageManager::class.java).openProxyFileDescriptor(
                 ParcelFileDescriptor.MODE_READ_ONLY, callback, worker)

@@ -26,7 +26,12 @@ class NetworkPolicy18Test {
 
     @Test fun bootRequiresConsentAnUnfinishedRowAndNoExplicitStop() {
         val db = Db.get(context)
+        AppLock.init(context)
+        uk.jj.swarm.secure.Keyring.testKdf = listOf(uk.jj.swarm.secure.Argon2.Params(256, 1, 1))
         Prefs.setB("onboarded", true)
+        assertTrue(Prefs.lockSetupRequired)
+        assertFalse(BackgroundTransfers.allowed())
+        AppLock.turnOn("842693")
         Prefs.setB("resumeBoot", true)
         assertFalse(BackgroundTransfers.prepareBoot(context))
         val row = TRow("c".repeat(40), "Test", 1L, true, false, false, false, false, "Test")

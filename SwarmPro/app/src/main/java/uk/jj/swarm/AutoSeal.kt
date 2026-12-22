@@ -157,7 +157,7 @@ object AutoSeal {
         return true
     }
 
-    private fun warn() = Ui.say("An unencrypted original may still be in private storage. Swarm Pro will retry removal.")
+    private fun warn() = Ui.say("The original may still be in private storage. Swarm Pro will retry removal.")
     private fun retryPending(ctx: Context) {
         for (entry in pending(ctx).listFiles().orEmpty().filter { it.extension == "pending" }) {
             if (!active(ctx) || !Engine.settled()) return

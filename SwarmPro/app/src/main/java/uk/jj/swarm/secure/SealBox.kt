@@ -51,7 +51,12 @@ object SealBox {
     }
 
     /** Removes the key pair (app lock turned off, or erased). */
-    fun wipe(ctx: Context) { pubFile(ctx).delete(); keyFile(ctx).delete() }
+    @Synchronized fun wipe(ctx: Context) {
+        for (file in listOf(keyFile(ctx), pubFile(ctx))) {
+            check(!file.exists() || file.delete())
+            check(!file.exists())
+        }
+    }
 
     private fun hkdf(ikm: ByteArray, info: String): ByteArray {
         val mac = Mac.getInstance("HmacSHA256")

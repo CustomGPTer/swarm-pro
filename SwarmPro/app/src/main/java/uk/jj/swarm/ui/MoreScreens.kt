@@ -30,10 +30,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -411,6 +413,7 @@ fun AboutScreen(nav: NavHostController) {
     val crashFile = remember { File(ctx.filesDir, "crash.txt") }
     var crash by remember { mutableStateOf(if (crashFile.exists()) crashFile.readText() else "") }
     var showCrash by remember { mutableStateOf(false) }
+    var showNotices by remember { mutableStateOf(false) }
     val engine = remember { try { LibTorrent.version() } catch (e: Throwable) { "?" } }
     val update by uk.jj.swarm.Updater.available.collectAsState()
     var checking by remember { mutableStateOf(false) }
@@ -437,14 +440,43 @@ fun AboutScreen(nav: NavHostController) {
             SectionTitle(Icons.Filled.BugReport, "Problems")
             ValueRow("Last crash report", if (crash.isBlank()) "None" else "View", "Review the diagnostic details saved on this phone before sharing them") { if (crash.isNotBlank()) showCrash = true }
             SectionTitle(Icons.Filled.Gavel, "Open source licences")
+            ValueRow("Native torrent engine", "", "Third-party notices, licences and source links") { showNotices = true }
             Text("Swarm Pro by Jonathan Jackson – torusapps.com. Free software under GPL-3.0.\n\nSwarm Pro is built on these open-source projects:\n\n• libtorrent (Arvid Norberg and contributors), BSD 3-Clause\n• libtorrent4j (Alden Torres), MIT\n• AndroidX, Jetpack Compose and Media3 (Google), Apache 2.0\n• FFmpeg audio decoders via the Jellyfin Media3 build, LGPL 2.1+ / GPL 3\n• OkHttp (Square), Apache 2.0\n• jsoup (Jonathan Hedley), MIT\n• ZXing and ZXing Android Embedded, Apache 2.0\n• Kotlin and kotlinx.coroutines (JetBrains), Apache 2.0\n• Firefox translations / Bergamot and Marian (Mozilla and contributors), MPL 2.0, with SentencePiece and Ruy, Apache 2.0, for the optional title translation\n• zxcvbn4j (Nulab Inc. and the zxcvbn authors, Dropbox), MIT, for the PIN and password strength meter, with the UK National Cyber Security Centre's 100,000 most-used passwords from SecLists (Daniel Miessler), MIT, and the EFF Large Wordlist for Passphrases (Joseph Bonneau and the Electronic Frontier Foundation), CC BY 3.0 US",
                 fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 22.dp))
             Text("BitTorrent is a way of moving files. What you move with it is your responsibility: only download and share things you have the right to.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 22.dp, vertical = 16.dp))
         }
     }
+    if (showNotices) NativeNoticesDialog { showNotices = false }
     if (showCrash) AlertDialog(onDismissRequest = { showCrash = false }, title = { Text("Last crash report") }, text = { Text(crash.take(6000), fontSize = 11.sp, modifier = Modifier.verticalScroll(rememberScrollState())) },
         confirmButton = { TextButton(onClick = { Actions.copy(ctx, crash, "Crash report copied"); showCrash = false }) { Text("Copy") } },
         dismissButton = { TextButton(onClick = { crashFile.delete(); crash = ""; showCrash = false }) { Text("Delete") } })
+}
+
+@Composable
+private fun NativeNoticesDialog(close: () -> Unit) {
+    val assets = LocalContext.current.assets
+    val paragraphs by produceState(listOf("Loading…"), assets) {
+        value = withContext(Dispatchers.IO) {
+            try {
+                assets.open("native-notices.txt").bufferedReader().use { it.readText() }
+                    .split("\n\n").filter { it.isNotBlank() }
+            } catch (_: java.io.IOException) {
+                listOf("The notices could not be opened. See the native/licenses folder in the Swarm Pro source.")
+            }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text("Third-party notices") },
+        text = {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 480.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                items(paragraphs.size) { index ->
+                    SelectionContainer { Text(paragraphs[index], style = MaterialTheme.typography.bodySmall) }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = close) { Text("Close") } }
+    )
 }
 
 // ------------------------------------------------------------------------------------------- browser

@@ -43,6 +43,10 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         Prefs.init(this)
+        if (!uk.jj.swarm.secure.SecurePrefs.recoveryRequired) {
+            try { uk.jj.swarm.secure.PrivateDisk.init(this) }
+            catch (_: Throwable) { uk.jj.swarm.secure.SecurePrefs.requireRecovery() }
+        }
         Notify.channels(this)
         if (!uk.jj.swarm.secure.SecurePrefs.recoveryRequired) AppLock.init(this)
         val watcher = kotlinx.coroutines.CoroutineScope(Dispatchers.Default)
@@ -54,10 +58,18 @@ class App : Application() {
             } }
         }
         if (Prefs.recoveryRequired) return
+        startAfterSetup()
+    }
+
+    private var started = false
+    @Synchronized internal fun startAfterSetup() {
+        if (started || Prefs.recoveryRequired || Prefs.lockSetupRequired || !Prefs.onboarded) return
+        started = true
         // 1.7: web look-ups follow the VPN guard and the SOCKS5 proxy, like the torrent engine.
         uk.jj.swarm.engine.WebGate.init(this)
         // 1.7: the watch folder's old ".added" copies listed everything added; they are tidied away once.
-        Thread { try { WatchFolder.tidy(this) } catch (e: Throwable) { } }.start()
+        Thread { try { if (!SafeExport.recover(this)) Ui.say("Some temporary Gallery files still need cleanup. Check the export folder.")
+            WatchFolder.tidy(this) } catch (e: Throwable) { } }.start()
         if (!Prefs.getB("diagnostics18",false)) {
             val f = File(filesDir,"crash.txt")
             if (!f.exists() || f.delete()) Prefs.setBQuiet("diagnostics18",true)
@@ -419,6 +431,7 @@ class WatchWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
         if (uk.jj.swarm.engine.WebGate.reason() != null) return@withContext Result.success()
         try {
             for (w in db.watches()) {
+                if (!uk.jj.swarm.engine.BackgroundTransfers.allowed()) return@withContext Result.success()
                 val f = w.filter
                 val fromSources = Search.all(ctx, w.query) { _, _, _ -> }
                     .filter { f.matches(it.title, null, Search.categoryOf(it), it.size, it.seeders, it.published, it.note.startsWith("Web seeded")) }
@@ -427,12 +440,15 @@ class WatchWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
                 val hits = fromSources + fromDht
                 val seen = w.seen.split('\n').filter { it.isNotBlank() }.toMutableSet()
                 val fresh = hits.filter { it.key !in seen && (it.source != "DHT" || it.published > w.lastCheck) }
+                if (!uk.jj.swarm.engine.BackgroundTransfers.allowed()) return@withContext Result.success()
                 if (w.lastCheck > 0 && fresh.isNotEmpty()) Notify.alert(ctx, 5000 + w.id.toInt(), "${fresh.size} new for \"${w.query}\"", fresh.take(5).joinToString("\n") { it.title }, private = true)
                 seen.addAll(hits.map { it.key })
                 db.updateWatch(w.id, seen.toList().takeLast(800).joinToString("\n"))
             }
             for (f in db.feeds()) {
+                if (!uk.jj.swarm.engine.BackgroundTransfers.allowed()) return@withContext Result.success()
                 val xml = Http.text(f.url) ?: continue
+                if (!uk.jj.swarm.engine.BackgroundTransfers.allowed()) return@withContext Result.success()
                 val items = Rss.parse(xml).filter { Rss.matches(f.filter, it.title) }
                 val fresh = items.filter { !db.rssSeen(f.id.toString() + "|" + it.link) }
                 if (f.lastCheck > 0 && fresh.isNotEmpty()) {
@@ -442,6 +458,7 @@ class WatchWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
                         if (n > 0) Notify.alert(ctx, 6000 + f.id.toInt(), "${f.name}: $n new download${if (n == 1) "" else "s"} started", fresh.take(5).joinToString("\n") { it.title }, private = true)
                     } else Notify.alert(ctx, 6000 + f.id.toInt(), "${f.name}: ${fresh.size} new", fresh.take(5).joinToString("\n") { it.title }, private = true)
                 }
+                if (!uk.jj.swarm.engine.BackgroundTransfers.allowed()) return@withContext Result.success()
                 for (it in items) db.rssMark(f.id.toString() + "|" + it.link)
                 db.touchFeed(f.id)
             }

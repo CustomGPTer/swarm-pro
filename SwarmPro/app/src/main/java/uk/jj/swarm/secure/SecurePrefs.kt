@@ -35,6 +35,8 @@ class SecurePrefs private constructor(private val ctx: Context, private val file
         @Volatile private var current: SecurePrefs? = null
         private val clearing = MutableStateFlow(false)
         val erasing = clearing.asStateFlow()
+        private val closeBrowser = MutableStateFlow(false)
+        val restartForBrowser = closeBrowser.asStateFlow()
         val inErasure get() = clearing.value
         val networkBlocked get() = inErasure || recoveryRequired || review.value
 
@@ -42,6 +44,11 @@ class SecurePrefs private constructor(private val ctx: Context, private val file
         fun requireRecovery() { invalid.value = true }
         private fun marker(ctx: Context) = File(ctx.filesDir, "secure/erase-pending")
         fun erasurePending(ctx: Context) = marker(ctx).isFile
+        @Synchronized fun reserveErasure(): Boolean {
+            if (networkBlocked || current == null) return false
+            clearing.value = true
+            return true
+        }
         fun beginErasure(ctx: Context) {
             clearing.value = true
             review.value = true
@@ -53,22 +60,33 @@ class SecurePrefs private constructor(private val ctx: Context, private val file
             val p = current ?: return false
             return p.edit().apply(change).commit()
         }
-        fun finishErasure(ctx: Context) {
+        fun finishErasure(ctx: Context, browserPending: Boolean = false) {
             val p = checkNotNull(current)
+            check(inErasure && erasurePending(ctx))
             // Preserve the user's restrictive network choices. Remove all private endpoints
             // and secrets. An enabled proxy stays enabled and blocked until reconfigured.
-            val keep = setOf("onboarded", "vpnMode", "vpnBind", "vpnPauseOnDrop", "vpnUser",
+            val keep = setOf("initialLockRequired", "vpnMode", "vpnBind", "vpnPauseOnDrop", "vpnUser",
                 "vpnHold", "vpnHoldWait", "wifiOnly", "proxyOn", "encryption", "theme")
-            check(persist {
+            check(p.editor(erasureChange = true).apply {
                 for (key in p.all.keys) if (key !in keep) remove(key)
                 putBoolean("postEraseReview", true)
-            })
+            }.commit())
+            check(p.all.keys.all { it in keep || it == "postEraseReview" })
+            check(p.getBoolean("postEraseReview", false))
+            if (browserPending) {
+                // Keep the durable erase marker. The next clean process will finish
+                // the browser profile sweep before any browsing, setup or transfer.
+                closeBrowser.value = true
+                return
+            }
             check(marker(ctx).delete())
+            closeBrowser.value = false
             clearing.value = false
         }
         fun completeReview(): Boolean {
             if (!review.value || inErasure || recoveryRequired) return false
-            if (!persist { remove("postEraseReview") }) return false
+            val p = current ?: return false
+            if (!p.editor(erasureChange = true).remove("postEraseReview").commit()) return false
             review.value = false
             return true
         }
@@ -88,6 +106,7 @@ class SecurePrefs private constructor(private val ctx: Context, private val file
                         previous.writer.shutdown()
                     }
                     clearing.value = false
+                    closeBrowser.value = false
                     review.value = false
                     invalid.value = false
                 }
@@ -119,6 +138,9 @@ class SecurePrefs private constructor(private val ctx: Context, private val file
                 val old = app.getSharedPreferences(name, Context.MODE_PRIVATE)
                 val all = old.all
                 synchronized(map) { for ((k, v) in all) if (v != null) map[k] = v }
+                // A real first creation has neither a settings file nor legacy preferences.
+                // Existing encrypted installs never enter this branch, even with App lock off.
+                if (main && all.isEmpty()) synchronized(map) { map["initialLockRequired"] = true }
                 check(writeNow())
                 if (all.isNotEmpty()) {
                     check(old.edit().clear().commit())
@@ -133,6 +155,15 @@ class SecurePrefs private constructor(private val ctx: Context, private val file
                 val identity = File(file.parentFile, "identity").isFile
                 val legacy = !getString("lockHash", "").isNullOrEmpty()
                 if (!inErasure) {
+                    // A process death between the atomic identity write and the settings
+                    // commit must resume at the lock screen, never create a second identity.
+                    if (identity && !getBoolean("lockOn", false) && getBoolean("startingLock", false)) {
+                        val type = getString("lockType", "")
+                        val length = getInt("lockLen", -1)
+                        check((type == "pin" && length in 4..12) || (type == "password" && length == 0))
+                        check(edit().putBoolean("lockOn", true).putBoolean("initialLockComplete", true)
+                            .remove("startingLock").commit())
+                    }
                     check(getBoolean("lockOn", false) == (identity || legacy))
                     check(identity || File(app.filesDir, "vault").listFiles().isNullOrEmpty())
                 }
@@ -202,7 +233,11 @@ class SecurePrefs private constructor(private val ctx: Context, private val file
     override fun registerOnSharedPreferenceChangeListener(l: SharedPreferences.OnSharedPreferenceChangeListener) { listeners += l }
     override fun unregisterOnSharedPreferenceChangeListener(l: SharedPreferences.OnSharedPreferenceChangeListener) { listeners -= l }
 
-    override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+    override fun edit(): SharedPreferences.Editor = editor()
+
+    // Late lifecycle callbacks and queued workers cannot write private state back during
+    // a wipe or while the result is waiting to be acknowledged.
+    private fun editor(erasureChange: Boolean = false): SharedPreferences.Editor = object : SharedPreferences.Editor {
         private val puts = LinkedHashMap<String, Any?>()   // null removes
         private var clear = false
         override fun putString(k: String, v: String?): SharedPreferences.Editor { puts[k] = v; return this }
@@ -224,7 +259,7 @@ class SecurePrefs private constructor(private val ctx: Context, private val file
         private fun tell(keys: List<String>) { for (k in keys) for (l in listeners) try { l.onSharedPreferenceChanged(this@SecurePrefs, k) } catch (e: Exception) { } }
         override fun commit(): Boolean {
             val c = synchronized(this@SecurePrefs) {
-                if (failed) return false
+                if (failed || (this@SecurePrefs === current && networkBlocked && !erasureChange)) return false
                 synchronized(map) {
                     val old = HashMap(map)
                     val changed = merge()
@@ -237,7 +272,7 @@ class SecurePrefs private constructor(private val ctx: Context, private val file
         }
         override fun apply() {
             val changes = synchronized(this@SecurePrefs) {
-                if (failed) return
+                if (failed || (this@SecurePrefs === current && networkBlocked && !erasureChange)) return
                 merge().also { writer.execute { writeNow() } }
             }
             tell(changes)

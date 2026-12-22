@@ -11,7 +11,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import org.json.JSONObject
-import java.io.DataInputStream
+import java.io.FileOutputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
@@ -28,7 +28,7 @@ import javax.crypto.spec.GCMParameterSpec
 /**
  * Swarm Pro 1.2: the app lock's PIN and the vault key, built the same way as Torus File Manager's vault.
  *
- *  - A random 256-bit vault key encrypts everything in the vault.
+ *  - A random 256-bit vault key protects item records. New files also require their own Keystore keys.
  *  - The PIN never gets stored. Argon2id (64 MB, 3 passes; 32 MB, 4 passes on a phone short of memory) turns it into
  *    the key that wraps the vault key.
  *  - That wrapped record is then sealed by the phone's security chip ([ChipSeal]), so it can only be tried on this
@@ -295,6 +295,7 @@ object Keyring {
         // Outside the monitor: the hook writes records with the vault key, on a path that can also be waiting for this monitor.
         if (master != null) try { beforeLock?.invoke() } catch (e: Exception) { }
         synchronized(this) { master?.fill(0); master = null; layer?.fill(0); layer = null; epoch++ }
+        Vault.closeReaders()
     }
 
     /** A copy of the vault key for one job; the caller wipes it. Throws when locked. */
@@ -304,9 +305,17 @@ object Keyring {
     fun destroy() {
         lockNow()
         synchronized(this) {
-            idFile().delete()
-            BioKey.disable(app); PresenceKey.delete()
-            if (!Crypto.testRun) (seal() as? ChipSeal)?.delete()
+            val aliases = listOf("swarmpro-lock-v1", "swarmpro-lock-v2", "swarmpro-bio-v1", "swarmpro-presence-v1")
+            for (alias in aliases) {
+                if (Crypto.testRun) {
+                    val f = File(app.filesDir, "secure/test-$alias.key")
+                    check(!f.exists() || f.delete())
+                } else VaultItemKeys.deleteAndCheck(alias)
+            }
+            for (file in listOf(File(app.filesDir, "secure/bio"), idFile())) {
+                check(!file.exists() || file.delete())
+                check(!file.exists())
+            }
         }
     }
 }
@@ -393,282 +402,480 @@ object BioKey {
 }
 
 /**
- * The vault: files sealed inside Swarm Pro, encrypted with the vault key. Each file is two records in Swarm Pro's
- * own storage: "<id>.data" (the file, encrypted in 1 MB blocks so the player can jump to any point) and "<id>.meta"
- * (its name, size and where it came from, also encrypted). Same layout as Torus File Manager's vault.
+ * Data is encrypted in 1 MiB records for seeking. The PIN-protected .meta file
+ * (or pending .box) encloses a separate Keystore envelope for each new item.
+ * A pre-1.9 record remains readable without creating keys or changing its body.
  */
 object Vault {
     const val BLOCK = 1024 * 1024
     private const val REC = 4 + BLOCK + 28
-    /**
-     * UI records carry no file key. A reader resolves its own key for a single operation.
-     * 1.6: [folder] is the vault folder it is sorted into ("" for none); [hash] and [index] say which torrent file it
-     * was (set for files sealed from 1.6 on; older ones only know the torrent's name, in [torrent]).
-     */
     class Item(val id: String, val name: String, val size: Long, val added: Long, val torrent: String, val autoSealed: Boolean = false,
                val folder: String = "", val hash: String = "", val index: Int = -1)
 
-    fun root(ctx: Context) = File(ctx.applicationContext.filesDir, "vault").apply { mkdirs() }
-    /** Sealed files, including ones sealed while locked that are waiting for the next unlock to be listed. */
-    fun count(ctx: Context): Int = root(ctx).listFiles { f -> f.name.endsWith(".meta") || f.name.endsWith(".box") }?.size ?: 0
-    /** How many were sealed while Swarm Pro was locked and will appear at the next unlock. */
-    fun waiting(ctx: Context): Int = root(ctx).listFiles { f -> f.name.endsWith(".box") }?.size ?: 0
+    private val state = Any()
+    private val writing = mutableSetOf<String>()
+    private val deleting = mutableSetOf<String>()
+    private val readers = java.util.concurrent.ConcurrentHashMap.newKeySet<Reader>()
+    private var wiping = false
 
+    fun root(ctx: Context) = File(ctx.applicationContext.filesDir, "vault").apply { mkdirs() }
+    fun count(ctx: Context): Int = synchronized(state) {
+        val ids = root(ctx).listFiles()?.filter { it.extension in setOf("meta", "box", "delete") }
+            ?.mapTo(mutableSetOf()) { it.nameWithoutExtension } ?: return@synchronized 1 // fail closed on unreadable vault
+        ids.addAll(writing)
+        ids.size
+    }
+    fun waiting(ctx: Context): Int = root(ctx).listFiles { f -> f.name.endsWith(".box") }?.size ?: 0
     private fun bodyAad(id: String, block: Long, n: Int) = "$id/body/$block/$n"
 
+    internal fun available(ctx: Context, id: String): Boolean = synchronized(state) {
+        VaultItemKeys.validId(id) && !wiping && id !in deleting && id !in writing &&
+            !File(root(ctx), "$id.delete").exists() && File(root(ctx), "$id.data").isFile && File(root(ctx), "$id.meta").isFile
+    }
+
+    /** The per-item key is binary, never part of a String or a UI object. */
+    private class Details(val fields: JSONObject, val contentKey: ByteArray?, val modern: Boolean) : AutoCloseable {
+        override fun close() { contentKey?.fill(0) }
+        fun item(id: String) = Item(id, fields.getString("name"), fields.getLong("size"), fields.optLong("added"),
+            fields.optString("torrent"), if (modern) fields.getBoolean("auto") else fields.has("fk"),
+            fields.optString("folder"), fields.optString("hash"), fields.optInt("index", -1))
+
+        fun encode(id: String): ByteArray {
+            val text = fields.toString().toByteArray(Charsets.UTF_8)
+            if (!modern) return text
+            val data = checkNotNull(contentKey) + text
+            text.fill(0)
+            return try { VaultItemKeys.wrap(id, data) } finally { data.fill(0) }
+        }
+    }
+
+    private fun decode(id: String, record: ByteArray): Details {
+        if (VaultItemKeys.wrapped(record)) {
+            val data = VaultItemKeys.open(id, record)
+            try {
+                require(data.size > 32)
+                val fields = JSONObject(String(data, 32, data.size - 32, Charsets.UTF_8))
+                return Details(fields, data.copyOfRange(0, 32), true)
+            } finally { data.fill(0) }
+        }
+        // Legacy manual files used the vault key directly. Legacy automatic
+        // files stored a base64 content key inside the PIN-encrypted JSON.
+        val fields = JSONObject(String(record, Charsets.UTF_8))
+        val fk = if (fields.has("fk")) android.util.Base64.decode(fields.getString("fk"), android.util.Base64.NO_WRAP) else null
+        require(fk == null || fk.size == 32)
+        return Details(fields, fk, false)
+    }
+
+    private fun details(ctx: Context, id: String, key: ByteArray): Details {
+        val plain = Crypto.gcmDecrypt(File(root(ctx), "$id.meta").readBytes(), key, "$id/meta")
+        return try { decode(id, plain) } finally { plain.fill(0) }
+    }
+
+    fun find(ctx: Context, id: String): Item? {
+        if (!available(ctx, id)) return null
+        val epoch = Keyring.epoch
+        val k = Keyring.key()
+        return try {
+            val item = details(ctx, id, k).use { it.item(id) }
+            item.takeIf { Keyring.epoch == epoch && available(ctx, id) }
+        } catch (_: Exception) { null } finally { k.fill(0) }
+    }
+
     fun list(ctx: Context): List<Item> {
-        val k = Keyring.key()
+        check(Keyring.unlocked) { "Swarm Pro is locked" }
+        val epoch = Keyring.epoch
+        val items = root(ctx).listFiles { f -> f.name.endsWith(".meta") }.orEmpty().mapNotNull { f ->
+            if (Keyring.epoch != epoch) return emptyList()
+            find(ctx, f.nameWithoutExtension)
+        }
+        return if (Keyring.epoch == epoch) items.sortedByDescending { it.added } else emptyList()
+    }
+
+    fun add(ctx: Context, src: File, torrent: String = "", progress: (Long) -> Unit = {}, hash: String = "", index: Int = -1): Item =
+        seal(ctx, src, torrent, progress, hash, index, UUID.randomUUID().toString(), false)
+
+    fun addBoxed(ctx: Context, src: File, torrent: String = "", progress: (Long) -> Unit = {}, hash: String = "", index: Int = -1,
+                 id: String = UUID.randomUUID().toString()): String =
+        seal(ctx, src, torrent, progress, hash, index, id, true).id
+
+    /** Both entry points use the same content format and verification, including while locked. */
+    private fun seal(ctx: Context, src: File, torrent: String, progress: (Long) -> Unit, hash: String, index: Int,
+                     id: String, boxed: Boolean): Item {
+        require(src.isFile) { "That file isn't there" }
+        require(VaultItemKeys.validId(id))
+        val epoch = Keyring.epoch
+        val dir = root(ctx)
+        val body = File(dir, "$id.data")
+        val record = File(dir, if (boxed) "$id.box" else "$id.meta")
+        val part = File(dir, "$id.partial")
+        val pub = if (boxed) SealBox.publicKey(ctx) ?: throw IOException("Unlock Swarm Pro once before sealing.") else null
+        val key = Crypto.random(32)
+        var created = false
+        var committed = false
+        synchronized(state) {
+            check(!wiping && !SecurePrefs.inErasure && id !in deleting && id !in writing)
+            check(listOf("data", "meta", "box", "partial", "delete").none { File(dir, "$id.$it").exists() })
+            check(!VaultItemKeys.exists(id))
+            writing.add(id)
+        }
         try {
-            return root(ctx).listFiles { f -> f.name.endsWith(".meta") }.orEmpty().mapNotNull { m ->
-                val id = m.name.removeSuffix(".meta")
+            val size = src.length()
+            val want = MessageDigest.getInstance("SHA-256")
+            var total = 0L
+            fun active() {
+                check(!SecurePrefs.inErasure && (boxed || Keyring.unlocked && Keyring.epoch == epoch)) { "Sealing interrupted" }
+            }
+            active()
+            FileOutputStream(part).use { destination ->
+                val out = DataOutputStream(destination.buffered(BLOCK))
+                PrivateDisk.input(src).use { input ->
+                    val buf = ByteArray(BLOCK)
+                    var block = 0L
+                    try {
+                        while (true) {
+                            active()
+                            var n = 0
+                            while (n < BLOCK) {
+                                val r = input.read(buf, n, BLOCK - n)
+                                if (r < 0) break
+                                if (r == 0) throw IOException("Could not read a download")
+                                n += r
+                            }
+                            out.writeInt(n)
+                            val chunk = if (n == BLOCK) buf else buf.copyOf(n)
+                            try {
+                                want.update(chunk)
+                                out.write(Crypto.gcmEncrypt(chunk, key, bodyAad(id, block, n)))
+                            } finally { chunk.fill(0) }
+                            total += n
+                            block++
+                            progress(total)
+                            if (n == 0) break
+                        }
+                    } finally { buf.fill(0) }
+                }
+                out.flush()
+                destination.fd.sync()
+            }
+            require(total == size && src.length() == size) { "The file changed while it was being sealed" }
+            val got = MessageDigest.getInstance("SHA-256")
+            Reader(part, id, key.clone(), epoch, !boxed).use { r ->
+                val b = ByteArray(BLOCK)
+                var pos = 0L
                 try {
-                    val clear = Crypto.gcmDecrypt(m.readBytes(), k, "$id/meta")
-                    val o = try { JSONObject(String(clear, Charsets.UTF_8)) } finally { clear.fill(0) }
-                    val boxed = o.remove("fk") != null
-                    if (File(root(ctx), "$id.data").isFile) Item(id, o.getString("name"), o.getLong("size"), o.optLong("added"), o.optString("torrent"), boxed,
-                        o.optString("folder"), o.optString("hash"), o.optInt("index", -1)) else null
-                } catch (e: Exception) { null }
-            }.sortedByDescending { it.added }
-        } finally { k.fill(0) }
-    }
-
-    /**
-     * Seals [src] into the vault. Every block is read back and checked against the original before this returns,
-     * so the original can then be deleted safely. [progress] gets the bytes done so far.
-     */
-    fun add(ctx: Context, src: File, torrent: String = "", progress: (Long) -> Unit = {}, hash: String = "", index: Int = -1): Item {
-        require(src.isFile) { "That file isn't there" }
-        val k = Keyring.key()
-        val id = UUID.randomUUID().toString()
-        val dir = root(ctx)
-        val body = File(dir, "$id.data"); val meta = File(dir, "$id.meta"); val part = File(dir, "$id.partial")
-        var ok = false
-        try {
-            val want = MessageDigest.getInstance("SHA-256")
-            var total = 0L
-            DataOutputStream(part.outputStream().buffered(1 shl 20)).use { out ->
-                src.inputStream().buffered(1 shl 20).use { input ->
-                    val buf = ByteArray(BLOCK); var block = 0L
-                    try {
-                        while (true) {
-                            var n = 0
-                            while (n < BLOCK) { val r = input.read(buf, n, BLOCK - n); if (r < 0) break; n += r }
-                            out.writeInt(n)
-                            val chunk = buf.copyOf(n)
-                            want.update(chunk)
-                            out.write(Crypto.gcmEncrypt(chunk, k, bodyAad(id, block, n))); chunk.fill(0)
-                            total += n; block++; progress(total)
-                            if (n == 0) break
-                        }
-                    } finally { buf.fill(0) }
-                }
+                    while (pos < total) {
+                        active()
+                        val n = r.read(pos, b, 0, b.size)
+                        check(n > 0)
+                        got.update(b, 0, n)
+                        pos += n
+                    }
+                    if (total == 0L) check(r.read(0, b, 0, 1) == -1)
+                } finally { b.fill(0) }
             }
-            require(total == src.length()) { "The file changed while it was being sealed" }
-            // Read the sealed copy back and check it matches before anything else happens.
-            val got = MessageDigest.getInstance("SHA-256")
-            reader(part, id, k.clone()).use { r -> val b = ByteArray(1 shl 16); var pos = 0L; while (pos < total) { val n = r.read(pos, b, 0, b.size); if (n <= 0) break; got.update(b, 0, n); pos += n } }
             require(MessageDigest.isEqual(want.digest(), got.digest())) { "The sealed copy didn't match. The original is untouched." }
-            val o = JSONObject().put("name", src.name).put("size", total).put("added", System.currentTimeMillis()).put("torrent", torrent)
-            if (hash.isNotEmpty()) o.put("hash", hash).put("index", index)
-            Crypto.atomicWrite(meta, Crypto.gcmEncrypt(o.toString().toByteArray(Charsets.UTF_8), k, "$id/meta"))
-            if (!part.renameTo(body)) throw IOException("Could not finish sealing")
-            ok = true
-            return Item(id, src.name, total, o.getLong("added"), torrent, false, "", hash, index)
+            val fields = JSONObject().put("name", src.name).put("size", total).put("added", System.currentTimeMillis())
+                .put("torrent", torrent).put("auto", boxed)
+            if (hash.isNotEmpty()) fields.put("hash", hash).put("index", index)
+            active()
+            VaultItemKeys.create(id)
+            created = true
+            val details = Details(fields, key, true)
+            val inner = details.encode(id)
+            val outer = try {
+                if (pub != null) SealBox.seal(pub, inner, id)
+                else {
+                    val master = Keyring.key()
+                    try { Crypto.gcmEncrypt(inner, master, "$id/meta") } finally { master.fill(0) }
+                }
+            } finally { inner.fill(0) }
+            synchronized(state) {
+                active()
+                check(!wiping)
+                if (boxed) check(SealBox.publicKey(ctx)?.contentEquals(pub!!) == true)
+                Crypto.atomicWrite(record, outer)
+                check(MessageDigest.isEqual(record.readBytes(), outer))
+                if (!part.renameTo(body)) throw IOException("Could not finish sealing")
+                committed = true
+            }
+            return details.item(id)
         } finally {
-            part.delete()
-            if (!ok) { body.delete(); meta.delete() }
-            k.fill(0)
+            key.fill(0)
+            try {
+                if (!committed) {
+                    if (created) VaultItemKeys.destroy(id)
+                    listOf(part, body, record).forEach { check(!it.exists() || it.delete()) }
+                }
+            } finally { synchronized(state) { writing.remove(id) } }
         }
     }
 
-    /**
-     * 1.4: seals [src] without needing the vault key, so a download can be sealed while Swarm Pro is locked.
-     * The file gets its own random key; that key and the file's details are locked into "<id>.box" with the vault's
-     * public key ([SealBox]), which only the vault key can open. At the next unlock [adopt] turns each box into an
-     * ordinary vault record. As with [add], the sealed copy is read back and checked before this returns.
+    /** A sealed copy only commits when the synced partial is renamed to .data.
+     * Active writers own their partials. A stopped writer never removed the source.
      */
-    fun addBoxed(ctx: Context, src: File, torrent: String = "", progress: (Long) -> Unit = {}, hash: String = "", index: Int = -1, id: String = UUID.randomUUID().toString()): String {
-        require(src.isFile) { "That file isn't there" }
-        val pub = SealBox.publicKey(ctx) ?: throw IOException("The vault isn't ready to seal files yet. Unlock Swarm Pro once.")
-        val k = Crypto.random(32)
-        require(UUID.fromString(id).toString() == id)
-        val dir = root(ctx)
-        val body = File(dir, "$id.data"); val box = File(dir, "$id.box"); val part = File(dir, "$id.partial")
-        var ok = false
-        try {
-            val want = MessageDigest.getInstance("SHA-256")
-            var total = 0L
-            DataOutputStream(part.outputStream().buffered(1 shl 20)).use { out ->
-                src.inputStream().buffered(1 shl 20).use { input ->
-                    val buf = ByteArray(BLOCK); var block = 0L
-                    try {
-                        while (true) {
-                            var n = 0
-                            while (n < BLOCK) { val r = input.read(buf, n, BLOCK - n); if (r < 0) break; n += r }
-                            out.writeInt(n)
-                            val chunk = buf.copyOf(n)
-                            want.update(chunk)
-                            out.write(Crypto.gcmEncrypt(chunk, k, bodyAad(id, block, n))); chunk.fill(0)
-                            total += n; block++; progress(total)
-                            if (n == 0) break
-                        }
-                    } finally { buf.fill(0) }
+    private fun cleanInterruptedSeals(dir: File) {
+        val partials = dir.listFiles { f -> f.extension == "partial" }.orEmpty()
+        for (part in partials) {
+            val id = part.nameWithoutExtension
+            if (!VaultItemKeys.validId(id)) continue
+            synchronized(state) {
+                if (wiping || id in writing || id in deleting || !part.isFile) return@synchronized
+                // Check existence positively. Never destroy a committed key if
+                // directory access failed or if a deletion owns the records.
+                if (!java.nio.file.Files.notExists(File(dir, "$id.data").toPath()) ||
+                    !java.nio.file.Files.notExists(File(dir, "$id.delete").toPath())) return@synchronized
+                VaultItemKeys.destroy(id)
+                for (file in listOf(File(dir, "$id.box"), File(dir, "$id.meta"), part)) {
+                    java.nio.file.Files.deleteIfExists(file.toPath())
                 }
             }
-            require(total == src.length()) { "The file changed while it was being sealed" }
-            val got = MessageDigest.getInstance("SHA-256")
-            Reader(part, id, k.clone(), Keyring.epoch, false).use { r -> val b = ByteArray(1 shl 16); var pos = 0L; while (pos < total) { val n = r.read(pos, b, 0, b.size); if (n <= 0) break; got.update(b, 0, n); pos += n } }
-            require(MessageDigest.isEqual(want.digest(), got.digest())) { "The sealed copy didn't match. The original is untouched." }
-            val o = JSONObject().put("name", src.name).put("size", total).put("added", System.currentTimeMillis()).put("torrent", torrent)
-            if (hash.isNotEmpty()) o.put("hash", hash).put("index", index)
-            o.put("fk", android.util.Base64.encodeToString(k, android.util.Base64.NO_WRAP))
-            Crypto.atomicWrite(box, SealBox.seal(pub, o.toString().toByteArray(Charsets.UTF_8), id))
-            if (!part.renameTo(body)) throw IOException("Could not finish sealing")
-            ok = true
-            return id
-        } finally {
-            part.delete()
-            if (!ok) { body.delete(); box.delete() }
-            k.fill(0)
         }
     }
 
-    /** Turns files sealed while locked into ordinary vault records. Needs Swarm Pro unlocked. Returns how many. */
+    /** Finish interrupted item removals and convert boxes under the current vault key. */
     fun adopt(ctx: Context): Int {
-        val boxes = root(ctx).listFiles { f -> f.name.endsWith(".box") }.orEmpty()
+        val dir = root(ctx)
+        try { cleanInterruptedSeals(dir) } catch (_: Exception) {
+            uk.jj.swarm.Ui.say("An unfinished vault copy could not be cleared. Unlock again to retry.")
+        }
+        for (marker in dir.listFiles { f -> f.extension == "delete" }.orEmpty()) {
+            val id = marker.nameWithoutExtension
+            if (VaultItemKeys.validId(id) && !eraseItem(ctx, id, 0L, {})) {
+                uk.jj.swarm.Ui.say("A vault deletion is still pending. Unlock again to retry.")
+            }
+        }
+        val boxes = dir.listFiles { f -> f.extension == "box" }.orEmpty()
         if (boxes.isEmpty()) return 0
+        val epoch = Keyring.epoch
         val k = Keyring.key()
         var n = 0
         try {
             for (b in boxes) try {
-                val id = b.name.removeSuffix(".box")
-                if (!File(root(ctx), "$id.data").isFile) { b.delete(); continue }
-                val clear = SealBox.open(ctx, k, b.readBytes(), id)
-                JSONObject(String(clear, Charsets.UTF_8)).getString("name")       // must parse before it replaces the box
-                Crypto.atomicWrite(File(root(ctx), "$id.meta"), Crypto.gcmEncrypt(clear, k, "$id/meta"))
-                clear.fill(0); b.delete(); n++
-            } catch (e: Exception) { android.util.Log.w("SwarmPro", "vault box", e) }
+                val id = b.nameWithoutExtension
+                if (!VaultItemKeys.validId(id)) continue
+                if (Keyring.epoch != epoch || SecurePrefs.inErasure) break
+                synchronized(state) {
+                    if (wiping || id in writing || id in deleting || File(dir, "$id.delete").exists()) return@synchronized
+                    if (!File(dir, "$id.data").isFile) {
+                        // No partial means this is not a known interrupted seal.
+                        // Preserve the record for recovery if storage is unavailable.
+                        return@synchronized
+                    }
+                    val clear = SealBox.open(ctx, k, b.readBytes(), id)
+                    try {
+                        decode(id, clear).use { it.item(id) }
+                        check(Keyring.epoch == epoch && Keyring.unlocked)
+                        val meta = File(dir, "$id.meta")
+                        val sealed = Crypto.gcmEncrypt(clear, k, "$id/meta")
+                        Crypto.atomicWrite(meta, sealed)
+                        check(MessageDigest.isEqual(meta.readBytes(), sealed))
+                        check(b.delete())
+                        n++
+                    } finally { clear.fill(0) }
+                }
+            } catch (_: Exception) {
+                uk.jj.swarm.Ui.say("A sealed download could not be opened. Its encrypted copy was retained.")
+            }
         } finally { k.fill(0) }
         return n
     }
 
-    /** Puts a normal copy of [item] in [dir], under a free name. Returns the new file. */
-    fun export(ctx: Context, item: Item, dir: File, progress: (Long) -> Unit = {}): File {
-        dir.mkdirs()
-        val out = uk.jj.swarm.Store.freeName(dir, item.name)
-        val part = File(dir, ".${out.name}.swarm-part")
-        try {
+    /** The caller has approved a public copy. SafeExport owns destination cleanup. */
+    fun export(ctx: Context, item: Item, dir: File, progress: (Long) -> Unit = {}): File =
+        uk.jj.swarm.SafeExport.write(ctx, dir, item.name, item.size) { out ->
             reader(ctx, item).use { r ->
-                part.outputStream().buffered(1 shl 20).use { o ->
-                    val b = ByteArray(1 shl 20); var pos = 0L
-                    while (pos < item.size) { val n = r.read(pos, b, 0, b.size); if (n <= 0) break; o.write(b, 0, n); pos += n; progress(pos) }
-                    b.fill(0)
-                }
+                val b = ByteArray(BLOCK)
+                var pos = 0L
+                try {
+                    while (pos < item.size) {
+                        val n = r.read(pos, b, 0, b.size)
+                        if (n <= 0) throw IOException("Could not read the complete file")
+                        out.write(b, 0, n)
+                        pos += n
+                        progress(pos)
+                    }
+                } finally { b.fill(0) }
             }
-            require(part.length() == item.size) { "The copy came out the wrong size" }
-            if (!part.renameTo(out)) throw IOException("Could not save the copy")
-            return out
-        } finally { part.delete() }
-    }
+        }
 
     /**
-     * Deletes an item from the vault. 1.6: the record is overwritten before it is deleted. Its details (and, for a file
-     * sealed by itself, its own key) are overwritten with random bytes, and with [wipeBody] the encrypted file itself
-     * is overwritten with zeros, so nothing of it can be read back from the phone's storage afterwards.
-     * [progress] gets the bytes overwritten so far.
+     * All callers, including Pictures and Move out, use identical deletion. Keep
+     * [wipeBody] for source compatibility. It can no longer weaken an operation.
      */
-    fun remove(ctx: Context, item: Item, wipeBody: Boolean = false, progress: (Long) -> Unit = {}): Boolean {
-        val d = File(root(ctx), "${item.id}.data"); val m = File(root(ctx), "${item.id}.meta"); val b = File(root(ctx), "${item.id}.box")
-        for (f in listOf(m, b)) overwrite(f, true) {}
-        if (wipeBody) overwrite(d, false, progress)
-        d.delete(); m.delete(); b.delete()
-        return !d.exists() && !m.exists() && !b.exists()
-    }
+    @Suppress("UNUSED_PARAMETER")
+    fun remove(ctx: Context, item: Item, wipeBody: Boolean = true, progress: (Long) -> Unit = {}): Boolean =
+        eraseItem(ctx, item.id, item.size, progress)
 
-    /** Writes over [f] in place (random bytes, or zeros for big files), then flushes it to storage. */
-    private fun overwrite(f: File, random: Boolean, progress: (Long) -> Unit) {
-        if (!f.isFile) return
+    private fun eraseItem(ctx: Context, id: String, size: Long, progress: (Long) -> Unit): Boolean {
+        if (!VaultItemKeys.validId(id)) return false
+        synchronized(state) {
+            if (wiping || id in writing || !deleting.add(id)) return false
+        }
         try {
-            java.io.RandomAccessFile(f, "rw").use { raf ->
-                val len = raf.length(); val buf = ByteArray(1 shl 20); var pos = 0L
-                while (pos < len) {
-                    val n = minOf(buf.size.toLong(), len - pos).toInt()
-                    if (random) java.security.SecureRandom().nextBytes(buf)
-                    raf.write(buf, 0, n); pos += n; progress(pos)
-                }
-                raf.fd.sync()
+            // Do not hold state when entering the grant or reader monitors.
+            ExpiringShareProvider.revokeItem(ctx, id)
+            closeReaders(id)
+            uk.jj.swarm.ui.Pictures.wipe()
+            val dir = root(ctx)
+            val marker = File(dir, "$id.delete")
+            val files = listOf("data", "meta", "box", "partial").map { File(dir, "$id.$it") }
+            check(files.all { !it.exists() || it.isFile })
+            if (!marker.exists()) {
+                val flag: Byte = if (VaultItemKeys.exists(id)) 1 else 0
+                Crypto.atomicWrite(marker, byteArrayOf(flag))
             }
-        } catch (e: Exception) { }
+            val flag = marker.readBytes().single().toInt()
+            check(flag in 0..1)
+            VaultItemKeys.destroy(id)
+            for (file in files) {
+                if (flag == 0 && file.isFile) {
+                    // Legacy ciphertext could depend on a shared vault key. Do
+                    // not claim that overwriting its logical blocks erases flash.
+                    if (file.extension == "data") overwrite(file) { progress(minOf(it, size)) }
+                    else overwrite(file) {}
+                }
+                check(!file.exists() || file.delete())
+                check(!file.exists())
+            }
+            check(!VaultItemKeys.exists(id))
+            check(marker.delete() && !marker.exists())
+            progress(size)
+            return true
+        } catch (_: Exception) {
+            // A durable marker survives failure or process death. Only a verified
+            // completion unblocks the id. A subsequent unlock retries cleanup.
+            return false
+        } finally { synchronized(state) { deleting.remove(id) } }
     }
 
-    /**
-     * 1.6: puts [item] in vault folder [folder] ("" takes it out of any folder). Only its encrypted details change;
-     * the file itself is not touched. Returns false if it couldn't be done.
-     */
+    /** Legacy fallback. Verify the entire logical overwrite, including the final partial block. */
+    private fun overwrite(file: File, progress: (Long) -> Unit) {
+        RandomAccessFile(file, "rw").use { f ->
+            val length = f.length()
+            val zero = ByteArray(minOf(BLOCK.toLong(), length).toInt())
+            var pos = 0L
+            while (pos < length) {
+                val n = minOf(zero.size.toLong(), length - pos).toInt()
+                f.write(zero, 0, n)
+                pos += n
+                progress(pos)
+            }
+            f.fd.sync()
+            check(f.length() == length)
+            f.seek(0)
+            var left = length
+            while (left > 0) {
+                val n = minOf(zero.size.toLong(), left).toInt()
+                f.readFully(zero, 0, n)
+                for (i in 0 until n) check(zero[i].toInt() == 0)
+                left -= n
+            }
+        }
+    }
+
     fun setFolder(ctx: Context, item: Item, folder: String): Boolean {
-        val m = File(root(ctx), "${item.id}.meta")
-        if (!m.isFile) return false
-        val k = Keyring.key()
+        val epoch = Keyring.epoch
+        val k = try { Keyring.key() } catch (_: Exception) { return false }
         return try {
-            val clear = Crypto.gcmDecrypt(m.readBytes(), k, "${item.id}/meta")
-            val o = JSONObject(String(clear, Charsets.UTF_8)); clear.fill(0)
-            if (folder.isBlank()) o.remove("folder") else o.put("folder", folder.trim())
-            Crypto.atomicWrite(m, Crypto.gcmEncrypt(o.toString().toByteArray(Charsets.UTF_8), k, "${item.id}/meta"))
-            true
-        } catch (e: Exception) { false } finally { k.fill(0) }
+            synchronized(state) {
+                if (!available(ctx, item.id) || Keyring.epoch != epoch) return false
+                details(ctx, item.id, k).use { d ->
+                    if (folder.isBlank()) d.fields.remove("folder") else d.fields.put("folder", folder.trim())
+                    val record = d.encode(item.id)
+                    try {
+                        val sealed = Crypto.gcmEncrypt(record, k, "${item.id}/meta")
+                        check(Keyring.epoch == epoch)
+                        Crypto.atomicWrite(File(root(ctx), "${item.id}.meta"), sealed)
+                    } finally { record.fill(0) }
+                }
+                true
+            }
+        } catch (_: Exception) { false } finally { k.fill(0) }
     }
 
-    /** 1.6: the vault's folders, in name order. A folder exists while something is in it. */
     fun folders(items: List<Item>): List<String> = items.map { it.folder }.filter { it.isNotBlank() }.distinct().sortedWith(String.CASE_INSENSITIVE_ORDER)
 
-    /** Everything in the vault goes (after too many wrong PINs, with Erase turned on). */
-    fun wipe(ctx: Context) { root(ctx).listFiles()?.forEach { it.delete() } }
+    /** AppLock handles recovery after any failure. Sweep orphaned aliases as well as known records. */
+    fun wipe(ctx: Context) {
+        synchronized(state) {
+            check(!wiping && writing.isEmpty() && deleting.isEmpty()) { "A vault operation is still active" }
+            wiping = true
+        }
+        try {
+            ExpiringShareProvider.revoke(ctx)
+            closeReaders()
+            uk.jj.swarm.ui.Pictures.wipe()
+            VaultItemKeys.destroyAll()
+            val dir = root(ctx)
+            checkNotNull(dir.listFiles()).forEach { f -> check(f.isFile && f.delete()) }
+            check(checkNotNull(dir.listFiles()).isEmpty())
+        } finally { synchronized(state) { wiping = false } }
+    }
 
     fun reader(ctx: Context, item: Item): Reader {
         val epoch = Keyring.epoch
-        val key = Keyring.key()
-        val data = File(root(ctx), "${item.id}.data")
-        val k = if (!item.autoSealed) key else try {
-            val clear = Crypto.gcmDecrypt(File(root(ctx), "${item.id}.meta").readBytes(), key, "${item.id}/meta")
-            try {
-                val encoded = JSONObject(String(clear, Charsets.UTF_8)).getString("fk")
-                android.util.Base64.decode(encoded, android.util.Base64.NO_WRAP)
-            } finally { clear.fill(0) }
-        } finally { key.fill(0) }
-        return try {
-            check(Keyring.unlocked && epoch == Keyring.epoch)
-            Reader(data, item.id, k, epoch)
-        } catch (e: Exception) { k.fill(0); throw e }
+        val master = Keyring.key()
+        try {
+            synchronized(state) {
+                check(available(ctx, item.id))
+                details(ctx, item.id, master).use { d ->
+                    check(d.fields.getLong("size") == item.size)
+                    val k = (d.contentKey ?: master).clone()
+                    try {
+                        val r = Reader(File(root(ctx), "${item.id}.data"), item.id, k, epoch)
+                        readers.add(r)
+                        if (Keyring.epoch != epoch || !Keyring.unlocked || SecurePrefs.inErasure) {
+                            r.close()
+                            throw IOException("Swarm Pro locked")
+                        }
+                        return r
+                    } catch (e: Exception) { k.fill(0); throw e }
+                }
+            }
+        } finally { master.fill(0) }
     }
-    private fun reader(f: File, id: String, key: ByteArray) = Reader(f, id, key, Keyring.epoch)
 
-    /**
-     * Reads a sealed file from any point, a block at a time. Stops working as soon as Swarm Pro locks (the vault key
-     * changes epoch), so a sealed video can't keep playing behind the lock screen.
-     */
-    class Reader(file: File, private val id: String, private val key: ByteArray, private val epoch: Long, private val stopOnLock: Boolean = true) : AutoCloseable {
+    internal fun closeReaders(id: String? = null) {
+        readers.filter { id == null || it.itemId == id }.forEach { it.close() }
+    }
+
+    /** Deletion and locking end open reads and clear both keys and cached plaintext blocks. */
+    class Reader(file: File, internal val itemId: String, private val key: ByteArray, private val epoch: Long, private val stopOnLock: Boolean = true) : AutoCloseable {
         private val raf = RandomAccessFile(file, "r")
         private var cached = -1L
         private var clear = ByteArray(0)
-        fun read(pos: Long, buf: ByteArray, off: Int, len: Int): Int {
-            if (stopOnLock && Keyring.epoch != epoch) throw IOException("Swarm Pro locked")
+        private var closed = false
+        @Synchronized fun read(pos: Long, buf: ByteArray, off: Int, len: Int): Int {
+            if (closed || stopOnLock && Keyring.epoch != epoch) throw IOException("Vault closed")
+            require(pos >= 0 && off >= 0 && len >= 0 && off <= buf.size - len)
+            if (len == 0) return 0
             val block = pos / BLOCK
             if (block != cached) load(block)
-            val at = (pos - block * BLOCK).toInt()
+            if (stopOnLock && Keyring.epoch != epoch) throw IOException("Vault closed")
+            val at = (pos % BLOCK).toInt()
             if (at >= clear.size) return -1
             val n = minOf(len, clear.size - at)
             System.arraycopy(clear, at, buf, off, n)
             return n
         }
         private fun load(block: Long) {
-            raf.seek(block * REC)
+            raf.seek(Math.multiplyExact(block, REC.toLong()))
             val n = raf.readInt()
             if (n !in 0..BLOCK) throw IOException("This sealed file is damaged")
-            val enc = ByteArray(n + 28); raf.readFully(enc)
+            val enc = ByteArray(n + 28)
+            raf.readFully(enc)
             clear.fill(0)
-            clear = Crypto.gcmDecrypt(enc, key, bodyAad(id, block, n))
+            cached = -1L
+            clear = Crypto.gcmDecrypt(enc, key, bodyAad(itemId, block, n))
             cached = block
         }
-        override fun close() { clear.fill(0); key.fill(0); try { raf.close() } catch (e: Exception) { } }
+        @Synchronized override fun close() {
+            if (closed) return
+            closed = true
+            clear.fill(0)
+            key.fill(0)
+            readers.remove(this)
+            try { raf.close() } catch (_: Exception) {}
+        }
     }
 }

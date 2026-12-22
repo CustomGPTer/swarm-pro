@@ -1,29 +1,56 @@
-# Swarm Pro security
+# Swarm Pro security and privacy
 
-A torrent app handles what you download and who can see you doing it. This page explains how Swarm Pro protects both, in plain terms.
+Swarm Pro 1.9.0 protects new private downloads on the phone. BitTorrent still allows other peers to receive pieces while a download is in progress or seeding. A VPN can change the address peers see, but peers still receive the data you send.
 
-## Network protection in 1.8.0
+## Private storage and App lock
 
-Automatic mode warns people using an ordinary internet connection. Once Swarm Pro sees a VPN it remembers the requirement, including across launches. Automatic mode allows a deliberate override with a warning. Strict mode requires the VPN. Changing or losing a route invalidates pending work, closes active app-managed connections and pauses the native session until a usable route is available. An unusable proxy blocks traffic that depends on it.
+**Keep downloads private** is on by default. The ARM64 release encrypts the contents of new internal downloads as they arrive, including incomplete files and the torrent engine’s skipped-file pieces. The engine stores authenticated 16 KiB pages with AES-256-GCM. Each file has its own content key protected by a separate Android Keystore entry. Hardware protection depends on the phone. File names and sizes can still exist inside app storage.
 
-Swarm Pro checks Android’s active network locally. A firewall can occupy the VPN slot and a provider may exclude this app or particular destinations. Android's VPN indicator alone cannot establish which public address every peer sees. Check provider settings and consider Android’s always-on VPN with blocking outside the VPN. A manual public IP check discloses the outgoing web address to ipinfo.io after confirmation. It cannot verify peer, DNS or UDP routes.
+**App lock** requires a PIN or password during first setup on new installations. Upgrades preserve your previous lock choice. The interface locks five seconds after the app goes out of sight. The torrent engine can still use the storage keys for background transfers. Enabling the lock also protects private history and restricts access to the vault. To disable it, empty the vault, verify your identity and confirm the warning.
 
-Peers and trackers can observe a connecting address and torrent identifiers. Live counts for a public search result may contact trackers when the result is opened. The optional crawler contacts DHT peers. Custom search sources and feeds require HTTPS. The app can also contact update and language-pack servers, user-selected websites and configured services. Google Cast uses the Google SDK and a local HTTP stream on compatible Wi-Fi. Casting stays unavailable with a VPN or proxy. Trusted Wi-Fi discovery and router port mapping expire on connection change.
+The lock uses Argon2id and Android Keystore. There is no recovery code. Strong biometric unlock is optional. The separate **Fingerprint step on unlock** requires Android authentication before a PIN or password attempt. Changing or removing the phone’s screen lock can invalidate that step’s key and make the vault inaccessible. Delays begin after four wrong attempts. **Erase after 10 wrong tries** is optional and starts the private erase procedure after ten consecutive wrong PIN or password attempts.
 
-## Local records and sharing
+**Vault sealing** adds protection tied to App lock. New vault items have separate Keystore entries. The default is to try sealing completed private downloads, even while locked. Sealing needs room for a second copy. Playback, low space or a failed cleanup can leave the original in place. Sealing can also wait for seeding to finish or be switched off. A sealed copy cannot seed from the vault. Check the vault and any cleanup warning before relying on that protection.
 
-App settings use Android Keystore. Protection may be software-backed. Unreadable settings block network access and require recovery. A PIN or password protects the optional vault with Argon2id. The vault encrypts private files, and hardware protection is reported only when confirmed. Auto-seal applies to completed private downloads according to the selected seeding option. Incomplete or unsealed files have app storage protection only. Clearing app data or losing the phone’s keys can destroy access.
+**Upgrading** does not immediately convert every old file. Older internal downloads can remain unencrypted until a write migrates them or sealing succeeds. Earlier vault items may still use a shared key. Look in Settings for **Hide older private downloads from USB** and **Make older downloads private**. Review previous public folders and exports separately.
 
-An app lock protects the interface while downloads can continue. Sensitive exports and changes require fresh authentication when the lock is on. Locking revokes access to temporary vault shares and interrupts private playback. Recipients may retain data already received. Manual encrypted backups use a separate password and can contain API keys, torrent links and feeds. Vault files and downloaded data are excluded. Backups do not replace VPN, proxy or lock settings. Imported legacy sources start disabled.
+## Deleting files and uninstalling
 
-## Background transfers
+| Action | What happens |
+| --- | --- |
+| Remove a torrent | The downloaded files stay by default. **And downloaded files** includes the torrent’s tracked files, even in shared folders. Separate copies and sealed vault items remain. |
+| Delete a private file or vault item | For new protected files, Swarm Pro removes the file’s Keystore entry and checks removal along with the stored files. Older formats may require a best-effort overwrite and deletion. Check the result for failures. |
+| Delete a history entry | Removes that record. It does not delete downloaded files or give each deleted record a separate key. |
+| **Erase all private data** in Settings | Stops transfers and removes private downloads, the vault, private torrent records, search and playback history, saved searches, sources, feeds, credentials and most settings. It resets App lock. Public files, recognised public torrent records, the public DHT index and selected network restrictions can remain. |
+| Uninstall and remove app data | Android normally removes app-private files and the app’s Keystore entries. Swarm Pro cannot run its own cleanup checks after removal. Keeping app data or archiving the app is different from deleting it. |
 
-Closing the interface leaves eligible transfers running in a foreground service. The explicit stop action suppresses automatic restarts until the next manual launch. Boot recovery respects user pauses and current restrictions. Android or the phone manufacturer can still stop the service or require the user to reopen the app.
+To use **Erase all private data**, review the warning, continue, type `ERASE` and confirm. With App lock on, verify your identity again. The app blocks transfers during cleanup. If asked, close and reopen the app to finish clearing browser files. If interrupted, reopen the app to retry. Wait for **Private data erased**, then tap **Acknowledge and close**. On reopening, complete any required setup and review network protections. A previously enabled proxy needs its details entered again.
 
-## Check the APK matches this code
+Neither key deletion nor an overwrite proves that all traces have disappeared from physical flash storage. A failed or interrupted operation may leave files behind. Clearing Android app data can permanently remove access to the vault. If protected storage is unavailable, unlock the phone, check free space and reopen the app before considering a reset.
 
-The **Verify release** workflow builds Swarm Pro from this source and compares every file inside the published APK with its own build. The only files allowed to differ are the signature files, which only the original signing key can make, and Android's start-up speed hints (`assets/dexopt/`), which the build tools write slightly differently on each machine. Neither holds app code. You can run the same check yourself with `.github/verify_apk.py`.
+## Copies outside the app
+
+- **Public downloads and exports** are ordinary files. Copy out leaves the private original. Move out removes it after export. Other apps may read, index or back up the exported file. Public files, exports, manually saved backups and copies held by other people can survive private erase and uninstall.
+- **Interrupted exports** can leave hidden fragments in shared storage. The app uses private receipts to identify its own unfinished exports for cleanup. Earlier exports may have no receipt. Check **Review interrupted exports** in Settings if shown. Inspect hidden files ending in `.swarm-part` under the Swarm Pro folders in Movies, Music, Pictures and Download. Delete only fragments you recognise.
+- **Vault sharing** gives a receiving app read access for up to 30 minutes. Locking, restarting, sharing again or deleting the item can end access sooner. A recipient can keep or forward data already read.
+- **Casting** uses the Google Cast SDK and an unencrypted local HTTP stream. Use a trusted receiver and private Wi-Fi. Casting is unavailable with a VPN or proxy. Locking stops the stream, but a receiver can keep buffered data.
+- **Backups** use a separate password and can contain torrent links, feeds and source API keys. They exclude downloaded files, vault contents, App lock credentials, proxy settings and VPN policy. The manifest disables automatic Android backup and excludes app data from cloud and device transfer in its extraction rules. Manual backups remain wherever you saved them.
+- **Metadata** can outlast the app. Examples include copied links on the clipboard, notification history, exported filenames and records kept by services you contacted. Private storage cannot protect a compromised operating system.
+
+## Network and background transfers
+
+Automatic mode warns when no VPN is detected. After Swarm Pro detects a VPN, it remembers the requirement across launches. Automatic mode permits a deliberate override after a warning. Strict mode requires a VPN. A route change invalidates pending work, closes app-managed connections and pauses the torrent session until an allowed route is available. A failed proxy blocks connections that require it.
+
+Swarm Pro checks Android’s active network locally. A firewall may occupy the VPN slot and a VPN may exclude particular apps or destinations. Check your provider’s split-tunnel settings. Android’s always-on VPN with blocking outside the VPN can add protection. An optional public IP check contacts ipinfo.io after confirmation. It shows the address used for that web request and cannot verify peer, DNS or UDP routes.
+
+Peers and trackers can observe a connecting address and torrent identifiers. Opening an eligible public search result may contact trackers for live counts. The optional DHT crawler is off by default on new installations. This setting is separate from peer discovery for active torrents. Custom search sources and feeds require HTTPS. The app can contact update and language-pack servers, websites you open and services you configure. Trusted Wi-Fi discovery and router port mapping expire on connection change.
+
+Closing the interface leaves eligible transfers running in a foreground service. The explicit stop action suppresses automatic restarts until the next manual launch. Boot recovery respects user pauses and current restrictions. Android or the phone manufacturer can stop the service or require the app to be reopened.
+
+## Reviewing the build
+
+Gradle packages the bundled ARM64 torrent library. See the [native build instructions](SwarmPro/native/BUILD.md) to rebuild that library and review what the desktop checks cover. Desktop tests use a different native engine or a substitute key provider. Device testing is needed to verify Android Keystore, transfers, interrupted cleanup and uninstall behaviour on a particular phone.
 
 ## Reporting a problem
 
-If you find a security problem, please email **hello@torusapps.com** with "Swarm Pro security" in the subject, rather than opening a public issue. Reports are read by the developer, and confirmed issues are fixed and credited (with your permission) on torusapps.com.
+Please report security problems privately to [hello@torusapps.com](mailto:hello@torusapps.com) with “Swarm Pro security” in the subject. Include the app version, Android version and steps to reproduce the problem. Leave out passwords, API keys and private torrent links.

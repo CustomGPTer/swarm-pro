@@ -53,6 +53,7 @@ import uk.jj.swarm.play.Music
 import uk.jj.swarm.play.PlayerActivity
 import uk.jj.swarm.play.Track
 import java.io.File
+import uk.jj.swarm.secure.PrivateDisk
 
 /** A video inside a torrent that is still downloading. Tapping it plays it now, reading through the torrent. */
 data class DlVideo(val hash: String, val index: Int, val name: String, val path: String, val size: Long, val done: Long)
@@ -101,7 +102,8 @@ internal fun swarmFiles(ctx: Context, want: (String) -> Boolean): List<SwVideo> 
 }
 
 private val thumbs = android.util.LruCache<String, Bitmap>(80)
-internal fun clearMediaThumbnails() { synchronized(thumbs) { thumbs.evictAll() } }
+private val thumbGeneration = kotlinx.coroutines.flow.MutableStateFlow(0L)
+internal fun clearMediaThumbnails() { synchronized(thumbs) { thumbGeneration.value++; thumbs.evictAll() } }
 
 private fun loadTracks(ctx: Context): List<Track> {
     val out = ArrayList<Track>()
@@ -129,14 +131,24 @@ private fun NeedPermission(what: String, onGrant: () -> Unit) {
 
 @Composable
 private fun Thumb(path: String) {
-    var bmp by remember(path) { mutableStateOf(thumbs.get(path)) }
-    LaunchedEffect(path) {
+    val generation by thumbGeneration.collectAsState()
+    var bmp by remember(path, generation) { mutableStateOf(thumbs.get(path)) }
+    LaunchedEffect(path, generation) {
         val epoch = uk.jj.swarm.MediaPrivacy.generation
         if (bmp == null && !uk.jj.swarm.MediaPrivacy.blocked) bmp = withContext(Dispatchers.IO) {
             try {
-                val image = android.media.ThumbnailUtils.createVideoThumbnail(File(path), Size(240, 240), null)
+                val file = File(path)
+                val image = if (PrivateDisk.managed(file)) {
+                    PrivateDisk.media(file).use { source ->
+                        val retriever = android.media.MediaMetadataRetriever()
+                        try {
+                            retriever.setDataSource(source)
+                            retriever.getScaledFrameAtTime(-1L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 240, 240)
+                        } finally { retriever.release() }
+                    } ?: return@withContext null
+                } else android.media.ThumbnailUtils.createVideoThumbnail(file, Size(240, 240), null)
                 synchronized(thumbs) {
-                    if (epoch != uk.jj.swarm.MediaPrivacy.generation || uk.jj.swarm.MediaPrivacy.blocked) null
+                    if (epoch != uk.jj.swarm.MediaPrivacy.generation || generation != thumbGeneration.value || uk.jj.swarm.MediaPrivacy.blocked || !File(path).isFile) null
                     else image.also { thumbs.put(path, it) }
                 }
             } catch (_: Exception) { null }
@@ -264,14 +276,14 @@ fun VideoScreen(openMenu: () -> Unit) {
                     else uk.jj.swarm.Store.wipe(ctx, listOf(File(v.path)))
                 }
                 thumbs.remove(v.path); kotlinx.coroutines.delay(600); reload++
-                Ui.say(if (left.isEmpty()) "Video deleted" else if (!uk.jj.swarm.hasAllFiles()) "Couldn't delete this video. Turn on All files access for Swarm Pro in your phone's settings, then delete it in your Files app." else "Couldn't delete this video. Delete it in your phone's Files app.")
+                Ui.say(if (left.isEmpty()) "Video deleted" else "Video cleanup could not be verified. Check your downloads and any shared folders.")
             }
         }) {
             Text(v.name, fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 8.dp))
             Text(when {
-                whole -> "It is deleted from this phone, along with its torrent \"${v.torrent}\". Nothing is left behind: not in Swarm Pro, not in your gallery, and no thumbnail."
-                v.hash != null -> "It is deleted from this phone, gallery included, with nothing left behind. The rest of \"${v.torrent}\" stays, but it stops sharing."
-                else -> "It is deleted from this phone, gallery included, with nothing left behind."
+                whole -> "Delete this video and remove its torrent. Separate copies and backups remain."
+                v.hash != null -> "Delete this video and keep the rest of its torrent. Separate copies and backups remain."
+                else -> "Delete this video from its current folder. Separate copies and backups remain."
             }, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
         }
     }

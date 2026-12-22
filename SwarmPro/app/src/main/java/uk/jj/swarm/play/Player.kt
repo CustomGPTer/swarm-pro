@@ -46,7 +46,8 @@ import uk.jj.swarm.engine.StreamInfo
 import java.io.File
 import java.io.IOException
 import java.io.InterruptedIOException
-import java.io.RandomAccessFile
+import uk.jj.swarm.secure.PrivateDisk
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 
 /**
  * Lets the video player read a file that is still downloading. When the player asks for a part that has not
@@ -55,7 +56,8 @@ import java.io.RandomAccessFile
 @UnstableApi
 class TorrentDataSource(private val info: StreamInfo) : BaseDataSource(true) {
     private val cache = uk.jj.swarm.engine.PieceCache.of(info)
-    private var raf: RandomAccessFile? = null
+    private var raf: PrivateDisk.Reader? = null
+    private val access = PlaybackAccess(setOf(info.file.absolutePath))
     private var uri: Uri? = null
     private var pos = 0L
     private var remaining = 0L
@@ -71,7 +73,8 @@ class TorrentDataSource(private val info: StreamInfo) : BaseDataSource(true) {
         if (remaining > 0) waitPiece(((info.fileOffset + pos) / info.pieceLength).toInt())
         var waited = 0
         while (!info.file.exists()) { sleep(200); waited += 200; if (waited > 90000) throw IOException("The file has not started downloading yet") }
-        raf = RandomAccessFile(info.file, "r")
+        access.checkOpen()
+        raf = try { PrivateDisk.reader(info.file) } catch (e: Exception) { throw IOException("Could not open download", e) }
         opened = true
         transferStarted(dataSpec)
         return remaining
@@ -90,8 +93,15 @@ class TorrentDataSource(private val info: StreamInfo) : BaseDataSource(true) {
         val f = raf ?: throw IOException("closed")
         var r = -1; var tries = 0
         while (r <= 0) {
-            f.seek(pos)
-            r = f.read(buffer, offset, n)
+            access.checkOpen()
+            try {
+                f.seek(pos)
+                r = f.read(buffer, offset, n)
+                access.checkAfter(buffer, offset, r)
+            } catch (e: Exception) {
+                buffer.fill(0, offset, offset + n)
+                throw IOException("Could not read download", e)
+            }
             if (r <= 0) { if (++tries > 100) throw IOException("Could not read downloaded data"); sleep(100) }
         }
         pos += r; remaining -= r
@@ -114,7 +124,7 @@ class TorrentDataSource(private val info: StreamInfo) : BaseDataSource(true) {
         } finally { StreamStatus.arrived(info, p) }
     }
 
-    private fun sleep(ms: Long) { try { Thread.sleep(ms) } catch (e: InterruptedException) { throw InterruptedIOException() } }
+    private fun sleep(ms: Long) { access.checkOpen(); try { Thread.sleep(ms) } catch (e: InterruptedException) { throw InterruptedIOException() } }
 
     override fun getUri(): Uri? = uri
 
@@ -144,7 +154,8 @@ class VaultDataSource(private val ctx: Context, private val item: uk.jj.swarm.se
         pos = dataSpec.position
         if (pos > item.size) throw IOException("Position past end of file")
         remaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) minOf(dataSpec.length, item.size - pos) else item.size - pos
-        reader = uk.jj.swarm.secure.Vault.reader(ctx, item)
+        reader = try { uk.jj.swarm.secure.Vault.reader(ctx, item) }
+        catch (e: Exception) { throw IOException("Could not open sealed media", e) }
         opened = true
         transferStarted(dataSpec)
         return remaining
@@ -154,7 +165,8 @@ class VaultDataSource(private val ctx: Context, private val item: uk.jj.swarm.se
         if (length == 0) return 0
         if (remaining <= 0L) return C.RESULT_END_OF_INPUT
         val r = reader ?: throw IOException("closed")
-        val n = r.read(pos, buffer, offset, minOf(length.toLong(), remaining).toInt())
+        val n = try { r.read(pos, buffer, offset, minOf(length.toLong(), remaining).toInt()) }
+        catch (e: Exception) { throw IOException("Could not read sealed media", e) }
         if (n <= 0) return C.RESULT_END_OF_INPUT
         pos += n; remaining -= n
         bytesTransferred(n)
@@ -256,6 +268,24 @@ class PlayerActivity : ComponentActivity() {
         // Keep weak references because a new player can be opened before Android destroys the old one.
         private val activities = java.util.WeakHashMap<PlayerActivity, Unit>()
 
+        /** Revoke only media being deleted. May be called from a storage worker. */
+        fun revokePaths(paths: Collection<String>) {
+            if (paths.isEmpty()) return
+            val removing = paths.toSet()
+            PlaybackAccess.revoke(removing)
+            val release = Runnable {
+                if (pending?.let { it in removing } == true) pending = null
+                if (showing?.let { it in removing } == true) showing = null
+                activities.keys.toList().filter { activity ->
+                    activity.path in removing || activity.inSubs.any { it.absolutePath in removing }
+                }.forEach { it.closeImmediately() }
+                Music.revokePaths(removing)
+            }
+            val main = android.os.Looper.getMainLooper()
+            if (main == android.os.Looper.myLooper()) release.run()
+            else android.os.Handler(main).postAtFrontOfQueue(release)
+        }
+
         fun closeForPrivacy() {
             pending = null
             showing = null
@@ -331,10 +361,10 @@ class PlayerActivity : ComponentActivity() {
         val isContent = path.startsWith("content://")
         // Swarm Pro 1.2: a sealed file plays straight from the vault. With the app lock on, the player is kept out of
         // screenshots and the recent-apps preview, and closes as soon as Swarm Pro locks.
-        val vaultItem = if (path.startsWith("vault:")) try { uk.jj.swarm.secure.Vault.list(this).firstOrNull { "vault:" + it.id == path } } catch (e: Exception) { null } ?: run { finish(); return } else null
-        val private = vaultItem != null || (!isContent && uk.jj.swarm.Store.isPrivate(this, file))
-        isPrivate = private; inVault = vaultItem
-        if (Prefs.lockOn) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        val fromVault = path.startsWith("vault:")
+        val private = fromVault || (!isContent && uk.jj.swarm.Store.isPrivate(this, file))
+        isPrivate = private
+        if (private || Prefs.lockOn) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         lockWatch = ui.let { h -> object : Runnable { override fun run() { if (MediaPrivacy.blocked) closeImmediately() else h.postDelayed(this, 300) } } }.also { ui.post(it) }
         val mediaUri = if (isContent) Uri.parse(path) else Uri.fromFile(file)
 
@@ -391,13 +421,20 @@ class PlayerActivity : ComponentActivity() {
             // A video opened from the Video tab or another app may still be downloading. If it belongs to one of
             // Swarm's torrents, read it through the torrent so it plays now rather than once it has finished.
             var h = hash; var ix = index
-            if (vaultItem != null) {
+            if (fromVault) {
+                val vaultItem = try { uk.jj.swarm.secure.Vault.find(this, path.removePrefix("vault:")) }
+                    catch (_: Exception) { null }
+                if (vaultItem == null) {
+                    ui.post { if (!isDestroyed && !isFinishing && player === p) finish() }
+                    return@Thread
+                }
                 val saved = try { Db.get(this).position(path) } catch (t: Throwable) { 0L }
                 ui.post {
                     if (MediaPrivacy.blocked || isFinishing || isDestroyed || player !== p) return@post
+                    inVault = vaultItem
                     if (Formats.allFormatsFirst(vaultItem.name)) { opened = true; switchToAllFormats(saved); return@post }
                     p.setMediaSource(ProgressiveMediaSource.Factory(DataSource.Factory { VaultDataSource(applicationContext, vaultItem) })
-                        .createMediaSource(MediaItem.Builder().setUri(Uri.parse("vault://" + vaultItem.id + "/" + Uri.encode(vaultItem.name))).build()))
+                        .createMediaSource(MediaItem.Builder().setUri(Uri.parse("vault://" + vaultItem.id)).build()))
                     if (saved > 5000) p.seekTo(saved)
                     p.prepare(); p.playWhenReady = true; opened = true
                 }
@@ -409,7 +446,7 @@ class PlayerActivity : ComponentActivity() {
             if (stream == null && !isContent) try {
                 val base = file.nameWithoutExtension
                 file.parentFile?.listFiles()?.forEach { f ->
-                    if (f.isFile && f.name.startsWith(base) && f != file) {
+                    if (f.isFile && f.name.startsWith(base) && f != file && !java.nio.file.Files.isSymbolicLink(f.toPath())) {
                         val mime = when (f.extension.lowercase()) { "srt" -> MimeTypes.APPLICATION_SUBRIP; "vtt" -> MimeTypes.TEXT_VTT; "ass", "ssa" -> MimeTypes.TEXT_SSA; else -> null }
                         if (mime != null) subs += MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(f)).setMimeType(mime).setLabel(f.name.removePrefix(base).trim('.', ' ').ifBlank { "Subtitles" }).setSelectionFlags(0).build()
                     }
@@ -434,7 +471,13 @@ class PlayerActivity : ComponentActivity() {
                 } else {
                     val b = MediaItem.Builder().setUri(mediaUri)
                     if (subs.isNotEmpty()) b.setSubtitleConfigurations(subs)
-                    p.setMediaItem(b.build())
+                    if (private) {
+                        // Route sidecar subtitles through the same private reader as the video.
+                        val allowed = (inSubs + file).associateBy { Uri.fromFile(it) }
+                        val access = PlaybackAccess(allowed.values.map { it.absolutePath }.toSet())
+                        val source = DefaultMediaSourceFactory(DataSource.Factory { PrivatePlayback(allowed, access) })
+                        p.setMediaSource(source.createMediaSource(b.build()))
+                    } else p.setMediaItem(b.build())
                 }
                 if (saved > 5000) p.seekTo(saved)
                 p.prepare()
@@ -484,9 +527,15 @@ class PlayerActivity : ComponentActivity() {
                     vault != null -> { reader = SeqReader(vault.size) { VaultDataSource(app, vault) }; n = reader.read(0, head, head.size) }
                     stream != null -> { reader = SeqReader(stream.size) { TorrentDataSource(stream) }; n = reader.read(0, head, head.size) }
                     path.startsWith("content://") -> contentResolver.openInputStream(Uri.parse(path))?.use { s -> while (n < head.size) { val r = s.read(head, n, head.size - n); if (r < 0) break; n += r } }
-                    else -> java.io.RandomAccessFile(File(path), "r").use { f -> n = maxOf(0, f.read(head, 0, head.size)) }
+                    isPrivate -> {
+                        val input = File(path)
+                        val access = PlaybackAccess((subs + input).map { it.absolutePath }.toSet())
+                        reader = SeqReader(input.length()) { PrivatePlayback(input, access) }
+                        n = reader.read(0, head, head.size)
+                    }
+                    else -> PrivateDisk.input(File(path)).use { f -> n = maxOf(0, f.read(head, 0, head.size)) }
                 }
-                val links = Formats.isLinkList(head, n)
+                val links = try { Formats.isLinkList(head, n) } finally { head.fill(0) }
                 val r = reader
                 ui.post {
                     if (MediaPrivacy.blocked || isFinishing || isDestroyed || vlc !== v) { r?.close(); return@post }
@@ -494,7 +543,7 @@ class PlayerActivity : ComponentActivity() {
                     try {
                         v.start({ l, keep ->
                             when {
-                                r != null -> AllFormatsPlayer.secureMedia(app, l, keep, r)
+                                r != null -> AllFormatsPlayer.secureMedia(app, l, keep, r, subs)
                                 path.startsWith("content://") -> AllFormatsPlayer.contentMedia(app, l, keep, Uri.parse(path))
                                 else -> AllFormatsPlayer.fileMedia(l, File(path), subs)
                             }
@@ -538,7 +587,7 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (MediaPrivacy.blocked || (isPrivate && Prefs.lockOn)) return
+        if (MediaPrivacy.blocked || isPrivate) return
         if (player?.isPlaying == true || vlc?.isPlaying == true) try { enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()) } catch (e: Exception) { }
     }
 
@@ -583,6 +632,10 @@ object Music {
     private var servicePlayer: ExoPlayer? = null
     private var local: ExoPlayer? = null
     private var labels = emptyList<Pair<String, String>>()
+    private var trackPaths = emptySet<String>()
+    internal fun revokePaths(paths: Set<String>) {
+        if (trackPaths.any { it in paths }) stop()
+    }
     private val player: ExoPlayer? get() = local ?: servicePlayer
     private var controller: com.google.common.util.concurrent.ListenableFuture<MediaController>? = null
     val state = MutableStateFlow(MusicState())
@@ -628,6 +681,7 @@ object Music {
         connect(ctx)
     }
 
+    @OptIn(UnstableApi::class)
     fun play(ctx: Context, tracks: List<Track>, index: Int) {
         if (MediaPrivacy.blocked || tracks.isEmpty()) return
         val privateQueue = tracks.any {
@@ -639,12 +693,20 @@ object Music {
             labels = tracks.map { it.title to it.artist }
             create(ctx).also { local = it }
         } else get(ctx)
-        p.setMediaItems(tracks.map { t ->
+        trackPaths = tracks.map { File(it.path).absolutePath }.toSet()
+        val items = tracks.map { t ->
             val metadata = if (privateQueue) MediaMetadata.Builder().setTitle("Private audio").build()
                 else MediaMetadata.Builder().setTitle(t.title).setArtist(t.artist).setAlbumTitle(t.album).build()
             MediaItem.Builder().setUri(Uri.fromFile(File(t.path))).setMediaId(java.util.UUID.randomUUID().toString())
                 .setMediaMetadata(metadata).build()
-        }, index.coerceIn(0, tracks.lastIndex), 0)
+        }
+        val startAt = index.coerceIn(0, tracks.lastIndex)
+        if (privateQueue) {
+            val access = PlaybackAccess(trackPaths)
+            val allowed = tracks.map { File(it.path) }.associateBy { Uri.fromFile(it) }
+            val factory = ProgressiveMediaSource.Factory(DataSource.Factory { PrivatePlayback(allowed, access) })
+            p.setMediaSources(items.map { factory.createMediaSource(it) }, startAt, 0)
+        } else p.setMediaItems(items, startAt, 0)
         if (MediaPrivacy.blocked) { stop(); return }
         p.prepare(); p.play()
         if (!privateQueue) connect(ctx)
@@ -663,6 +725,7 @@ object Music {
         val old = local
         local = null
         labels = emptyList()
+        trackPaths = emptySet()
         state.value = MusicState()
         runCatching { old?.release() }
         servicePlayer?.let { it.stop(); it.clearMediaItems() }

@@ -92,6 +92,7 @@ object WebGate {
     fun reason(): String? = try {
         when {
             Prefs.recoveryRequired -> "privacy settings need recovery"
+            Prefs.lockSetupRequired -> "set up App lock first"
             BackgroundTransfers.stopped() -> "Swarm Pro was stopped"
             Prefs.vpnMode == 2 && !Net.vpn -> "Strict mode is on and no VPN is connected"
             Prefs.vpnBind && (!Net.vpn || Net.vpnIface == null) -> "Lock traffic to the VPN is on and no VPN is connected"

@@ -51,6 +51,7 @@ class AutoSealEngineTest {
         val ctx = RuntimeEnvironment.getApplication()
         val tmp = Files.createTempDirectory("swarmseal").toFile()
         Prefs.init(ctx)
+        prepareLocalNetwork(ctx)
         Prefs.setS("baseDir", File(tmp, "Download/Swarm").absolutePath); Prefs.setB("privateDownloads", true); Prefs.setB("wifiOnly", false); Prefs.setI("vpnMode", 0); Prefs.setI("minFreeMb", 0); Prefs.setB("addTrackers", false)
         Prefs.setI("seedMode", 2)          // Keep seeding: sealing on finish must not wait for seeding to end
         AppLock.init(ctx); Keyring.testKdf = listOf(Argon2.Params(256, 1, 1))
@@ -63,8 +64,8 @@ class AutoSealEngineTest {
             File(folder, "$name.mkv").writeBytes(a); File(folder, "readme.txt").writeBytes(b)
             val ti = TorrentInfo.bdecode(TorrentBuilder().path(folder).creator("test").generate().entry().bencode())
             val seeder = SessionManager(false)
-            val sp = SettingsPack().listenInterfaces("127.0.0.1:0"); sp.setEnableDht(false); sp.setEnableLsd(false)
-            seeder.start(SessionParams(sp)); seeder.download(ti, folder.parentFile)
+            val sp = SettingsPack().listenInterfaces("127.0.0.1:0"); sp.setEnableDht(false); sp.setEnableLsd(false); sp.setBoolean(org.libtorrent4j.swig.settings_pack.bool_types.enable_ip_notifier.swigValue(), false)
+            seeder.start(SessionParams(sp)); seeder.resume(); seeder.download(ti, folder.parentFile)
             waitFor("seeder ready", 30) { seeder.find(ti.infoHash())?.status()?.isSeeding == true }
             val port = SessionHandle(seeder.swig()).listenPort
             val hash = ti.infoHash().toHex()
@@ -78,6 +79,12 @@ class AutoSealEngineTest {
             waitFor("engine ready", 30) { Engine.ready.value }
             val hash1 = Engine.addMagnet(magnet1, "test")!!
             waitFor("both files sealed and the torrent gone", 120) { Vault.waiting(ctx) == 2 && !Engine.has(hash1) }
+            // The registry entry goes away before the worker finishes native removal.
+            // Require both durable cleanup receipts to be clear before inspecting disk.
+            waitFor("both cleanup journals committed", 15) {
+                !File(ctx.filesDir, "pending-delete.txt").exists() &&
+                    File(ctx.filesDir, "secure/auto-cleanup").listFiles().orEmpty().none { it.extension == "pending" }
+            }
             for (root in Store.privateRoots(ctx)) assertEquals("plain copies left behind: ${plainFiles(root)}", 0, plainFiles(root).size)
             assertFalse(Keyring.unlocked)                                   // all of that happened behind the lock
 

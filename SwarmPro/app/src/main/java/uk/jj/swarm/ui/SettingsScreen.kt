@@ -208,10 +208,11 @@ fun SettingsScreen(nav: NavHostController) {
             var moving by remember { mutableStateOf(false) }
             var changeStorage by remember { mutableStateOf(false) }
             ValueRow("Keep downloads private", if (priv) "On" else "Off",
-                "Private downloads stay in app storage and are deleted on uninstall. Turning this off allows future downloads to appear in public folders.") {
+                "New private downloads are encrypted as they arrive and removed on uninstall. Public copies remain. BitTorrent can still upload pieces to peers.") {
                 if (priv) changeStorage = true
                 else { Prefs.setB("privateDownloads", true); priv = true }
             }
+            LegacyExportNotice()
             if (changeStorage) uk.jj.swarm.ConfirmItsYou({
                 changeStorage = false
                 Prefs.setB("privateDownloads", false)
@@ -264,7 +265,7 @@ fun SettingsScreen(nav: NavHostController) {
 
             SectionTitle(Icons.Filled.Upload, "Seeding")
             ChoiceRow("After a download finishes", "seedMode", 1, listOf(
-                Triple(0, "Stop", "Stop straight away. Nothing is uploaded after it completes."),
+                Triple(0, "Stop", "Stop seeding on completion. Pieces can still upload while downloading."),
                 Triple(1, "Seed to ratio", "Upload until you have given back as much as you took, then stop."),
                 Triple(2, "Keep seeding", "Keep uploading until you pause it yourself.")))
             ChoiceRow("Ratio to seed to", "seedRatioX10", 10, listOf(Triple(5, "0.5", "Give back half"), Triple(10, "1.0", "Give back the same amount"), Triple(20, "2.0", "Give back twice as much"), Triple(30, "3.0", "Give back three times as much"))) { Prefs.setF("seedRatio", it / 10f) }
@@ -453,12 +454,19 @@ private fun ProPrivacySettings() {
         if (uk.jj.swarm.AppLock.turnOff()) { lock = false; bio = false; Ui.say("App lock is off") }
         else Ui.say("Your vault has files in it, and its key goes with the ${uk.jj.swarm.AppLock.word}. Move them out or delete them first.")
     }
-    Row(Modifier.fillMaxWidth().clickable { if (lock) verify { off() } else setPin = true }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+    var askOff by remember { mutableStateOf(false) }
+    if (askOff) ChoiceDialog("Turn off App lock?", "Cancel", "Turn off", { askOff = false }, {
+        askOff = false
+        verify { off() }
+    }) {
+        Text("Anyone who can use your phone will be able to open Swarm Pro. New downloads will no longer seal automatically. You must empty the vault before turning off App lock.")
+    }
+    Row(Modifier.fillMaxWidth().clickable { if (lock) askOff = true else setPin = true }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("App lock", fontSize = 16.sp)
-            Text("Optional. Asks for your PIN, password or fingerprint to open Swarm Pro, and hides it from the recent-apps preview and screenshots. The PIN or password is also the key to the vault. Downloads carry on while it's locked.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Asks for your PIN, password or fingerprint to open Swarm Pro. Hides private screens from screenshots and recent apps. Downloads can continue while locked.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Switch(lock, { on -> if (on) setPin = true else verify { off() } })
+        Switch(lock, { on -> if (on) setPin = true else askOff = true })
     }
     if (lock) {
         // Not offered while the fingerprint step is on: that step already asks for the fingerprint, with the PIN or password.
@@ -502,10 +510,10 @@ private fun ProPrivacySettings() {
         var sealMode by remember { mutableIntStateOf(uk.jj.swarm.AutoSeal.mode) }
         var sealOpen by remember { mutableStateOf(false) }
         val sealNames = listOf("As soon as it finishes", "After seeding ends", "Off")
-        ValueRow("Seal downloads into the vault", sealNames[sealMode], "Finished private downloads are encrypted into the vault by themselves, even while Swarm Pro is locked. A sealed file can't seed, so by default a torrent stops sharing as soon as it finishes.") { sealOpen = true }
+        ValueRow("Seal downloads into the vault", sealNames[sealMode], "A sealed file stops sharing. Until sealing succeeds, pieces can still upload. Playback or low storage may delay sealing.") { sealOpen = true }
         if (sealOpen) AlertDialog(onDismissRequest = { sealOpen = false }, title = { Text("Seal downloads into the vault") }, confirmButton = { TextButton(onClick = { sealOpen = false }) { Text("Close") } }, text = {
             Column {
-                listOf("Each download is encrypted the moment it finishes, and its torrent stops sharing. Safest.",
+                listOf("Start sealing as soon as each download finishes. Check the vault to confirm it succeeded.",
                     "Files stay unsealed while the torrent seeds, then are encrypted when seeding ends by your seeding settings.",
                     "Nothing is sealed by itself. Finished downloads stay unsealed until you seal them by hand.").forEachIndexed { i, help ->
                     Row(Modifier.fillMaxWidth().clickable { sealOpen = false; if (i == sealMode) return@clickable; if (i == 0) verify { Prefs.setI("autoSeal", 0); sealMode = 0 } else sealWarn = i }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -517,22 +525,23 @@ private fun ProPrivacySettings() {
         })
         sealWarn?.let { m ->
             ChoiceDialog(if (m == 1) "Seal only after seeding ends?" else "Turn auto-seal off?", "Cancel", if (m == 1) "Change" else "Turn off", { sealWarn = null }, { sealWarn = null; verify { Prefs.setI("autoSeal", m); sealMode = m } }) {
-                Text(if (m == 1) "Until a torrent has finished seeding, its files are ordinary files in Swarm Pro's storage. They are hidden from the gallery and other apps, but they are not encrypted, so your PIN or password is not what protects them. With Keep seeding chosen, they are never sealed."
-                    else "Finished downloads will stay as ordinary files in Swarm Pro's storage. They are hidden from the gallery and other apps, but they are not encrypted, so your PIN or password is not what protects them. You can still seal a file by hand.",
+                Text(if (m == 1) "New private downloads keep their storage encryption. Vault protection with your PIN or password waits until seeding ends. Choosing Keep seeding can delay sealing indefinitely."
+                    else "New private downloads keep their storage encryption. You’ll need to seal each file manually for the extra protection of the vault.",
                     fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
             }
         }
         Row(Modifier.fillMaxWidth().clickable { if (erase) changeErase(false) else eraseAsk = true }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Erase after 10 wrong tries", fontSize = 16.sp)
-                Text("Optional. A wrong PIN or password always makes you wait longer each time, even after a restart. With this on, the 10th wrong try in a row also erases the vault, private downloads, history, feeds, sources, credentials and saved settings apart from network protections.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Optional. The fourth wrong PIN or password starts a 30-second wait. Further wrong tries increase the delay, even after a restart. With this on, the 10th wrong try in a row starts erasing the vault, private downloads, history, feeds, sources, credentials and saved settings apart from network protections.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Switch(erase, { on -> if (on) eraseAsk = true else changeErase(false) })
         }
         ValueRow("Vault", "${uk.jj.swarm.secure.Vault.count(ctx)} files", "Files sealed inside Swarm Pro, encrypted with the key your PIN or password opens") { Ui.go.value = "vault" }
     }
+    uk.jj.swarm.ManualEraseRow()
     if (eraseAsk) ChoiceDialog("Erase after 10 wrong tries?", "Cancel", "Turn on", { eraseAsk = false }, { eraseAsk = false; changeErase(true) }) {
-        Text("If someone gets the PIN or password wrong 10 times in a row, Swarm Pro erases the vault, private downloads, history, saved searches, feeds, sources, credentials and most settings. After cleanup completes the app lock turns off. Network restrictions remain. Files in your gallery and torrents saved in public folders are not touched. Nothing erased can be got back.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
+        Text("If someone gets the PIN or password wrong 10 times in a row, Swarm Pro erases the vault, private downloads, history, saved searches, feeds, sources, credentials and most settings. After cleanup, App lock resets. Network restrictions remain. Public files, exported copies and saved backups remain.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
     }
     setPin?.let { turningOn ->
         uk.jj.swarm.SetPinDialog({ p, isPassword ->

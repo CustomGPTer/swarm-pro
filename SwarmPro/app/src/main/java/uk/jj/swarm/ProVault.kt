@@ -7,6 +7,7 @@ import android.content.Context
 import uk.jj.swarm.engine.Engine
 import uk.jj.swarm.secure.Keyring
 import uk.jj.swarm.secure.Vault
+import uk.jj.swarm.secure.PrivateDisk
 import java.io.File
 
 /**
@@ -32,23 +33,21 @@ object VaultActions {
             Vault.add(ctx, file, torrent, progress, hash ?: "", if (hash != null) index else -1)
             firstSealed()
             val left = if (hash != null && index >= 0) Engine.deleteFile(hash, index, "sealed") else Store.wipe(ctx, listOf(file))
-            if (left.isEmpty()) null else "Sealed into the vault, but the plain copy couldn't be deleted. Delete it in your Files app."
-        } catch (e: Exception) { "Couldn't seal it: ${e.message ?: "please try again"}. The original is untouched." }
+            if (left.isEmpty() && !file.exists()) null else "Sealed into the vault. Original file cleanup could not be verified. Check your downloads."
+        } catch (_: Exception) { "Sealing or cleanup failed. Check both your downloads and the vault." }
     }
 
     /** Why a copy or move to the gallery failed, in plain words. */
-    fun outFailed(): String = if (!hasAllFiles()) "Swarm Pro needs All files access to put files in your gallery. Turn it on in Settings, Others, File access."
-        else "That didn't work. Check there's enough free space and try again."
+    fun outFailed(): String = "Could not verify the transfer. Check the original and Gallery before retrying. Check available storage and file access."
 
     /** A normal copy in the gallery; Swarm Pro keeps its own. */
     fun copyOut(ctx: Context, file: File): File? = try {
-        val to = Store.freeName(Store.galleryDir(file.name).apply { mkdirs() }, file.name)
-        val part = File(to.parentFile, ".${to.name}.swarm-part")
-        file.inputStream().use { i -> part.outputStream().use { o -> i.copyTo(o, 1 shl 20) } }
-        if (part.length() != file.length() || !part.renameTo(to)) { part.delete(); null } else { Store.scan(ctx, listOf(to.absolutePath)); to }
+        SafeExport.write(ctx, Store.galleryDir(file.name), file.name, file.length()) { out ->
+            PrivateDisk.input(file).use { input -> input.copyTo(out, 1024 * 1024) }
+        }.also { Store.scan(ctx, listOf(it.absolutePath)) }
     } catch (e: Exception) { null }
 
-    /** Into the gallery and out of Swarm Pro. A torrent's file keeps seeding from its new place. */
+    /** Into the gallery and out of Swarm Pro. Moving a private file ends its participation in the transfer. */
     fun moveOut(ctx: Context, file: File, hash: String?, index: Int): File? =
         if (hash != null && index >= 0) Engine.toGallery(hash, index)
         else Store.freeName(Store.galleryDir(file.name).apply { mkdirs() }, file.name).takeIf { Store.moveLoose(ctx, file, it) }?.also { Store.scan(ctx, listOf(it.absolutePath)) }
@@ -57,11 +56,28 @@ object VaultActions {
         Vault.export(ctx, item, Store.galleryDir(item.name), progress).also { Store.scan(ctx, listOf(it.absolutePath)) }
     } catch (e: Exception) { null }
 
-    fun vaultMoveOut(ctx: Context, item: Vault.Item, progress: (Long) -> Unit = {}): File? {
-        val f = vaultCopyOut(ctx, item, progress) ?: return null
-        Vault.remove(ctx, item)
-        return f
+    data class Move(val exported: File?, val removed: Boolean)
+
+    fun moveVerified(ctx: Context, item: Vault.Item, progress: (Long) -> Unit = {}): Move {
+        val f = vaultCopyOut(ctx, item, progress) ?: return Move(null, false)
+        return Move(f, deleteItem(ctx, item, torrentOf(item)) {})
     }
+
+    fun vaultMoveOut(ctx: Context, item: Vault.Item, progress: (Long) -> Unit = {}): File? =
+        moveVerified(ctx, item, progress).let { if (it.removed) it.exported else null }
+
+    private fun deleteItem(ctx: Context, item: Vault.Item, origin: String?, progress: (Long) -> Unit): Boolean = try {
+        val position = "vault:" + item.id
+        uk.jj.swarm.secure.ExpiringShareProvider.revokeItem(ctx, item.id)
+        uk.jj.swarm.play.PlayerActivity.revokePaths(listOf(position))
+        val db = Db.get(ctx)
+        // Remove the identifying records while the item is still available.
+        // An interrupted vault deletion can then be retried by id alone.
+        val forgotten = db.store.forgetRecords(listOf(position), item.hash.ifEmpty { origin.orEmpty() }, item.torrent)
+        val deleted = Vault.remove(ctx, item, wipeBody = true, progress = progress)
+        Store.purgeMedia(setOf(position))
+        deleted && forgotten && (origin == null || item.index < 0 || db.markGone(origin, item.index, "deleted"))
+    } catch (_: Exception) { false }
 
     // ---- 1.6: many vault files at once (long-press in the vault)
 
@@ -69,7 +85,7 @@ object VaultActions {
     fun firstSealed() { if (!Prefs.getB("sealNoticeSeen", false)) Ui.sealNotice.value = true }
 
     /** What a bulk job did, for the message afterwards. */
-    data class Bulk(val ok: Int, val failed: Int, val torrentsRemoved: Int = 0, val torrentsKept: Int = 0)
+    data class Bulk(val ok: Int, val failed: Int, val torrentsRemoved: Int = 0, val torrentsKept: Int = 0, val copiedOnly: Int = 0)
 
     /** Which torrent on the list a sealed file came from: its hash, or, for files sealed before 1.6, the one torrent with its name. */
     fun torrentOf(item: Vault.Item): String? {
@@ -80,20 +96,28 @@ object VaultActions {
     }
 
     /**
-     * Deletes [items] for good (see [Vault.remove]), then takes their torrents off the Torrents list so nothing is left
+     * Deletes [items] (see [Vault.remove]), then takes their torrents off the Torrents list to avoid records
      * pointing at files that are gone. A torrent that is still downloading other files is left running, and any other
      * finished files a removed torrent had stay in Swarm Pro. [progress] gets the bytes done across all of them.
      */
     fun deleteMany(ctx: Context, items: List<Vault.Item>, progress: (Long) -> Unit = {}): Bulk {
         var ok = 0; var failed = 0; var before = 0L
         val torrents = LinkedHashSet<String>()
+        val failedOrigins = HashSet<String>()
         for (it in items) {
-            torrentOf(it)?.let { h -> torrents += h; if (it.index >= 0) try { Db.get(ctx).markGone(h, it.index, "deleted") } catch (e: Throwable) { } }
-            if (Vault.remove(ctx, it, wipeBody = true) { n -> progress(before + n) }) ok++ else failed++
+            val origin = torrentOf(it)
+            if (deleteItem(ctx, it, origin) { n -> progress(before + n) }) {
+                if (origin != null) torrents += origin
+                ok++
+            } else {
+                if (origin != null) failedOrigins += origin
+                failed++
+            }
             before += it.size; progress(before)
         }
         var removed = 0; var kept = 0
         for (h in torrents) {
+            if (h in failedOrigins) continue
             val row = Engine.registry().firstOrNull { it.hash == h } ?: continue
             if (row.completed) { Engine.remove(h, false); removed++ } else kept++
         }
@@ -102,13 +126,14 @@ object VaultActions {
 
     /** Moves [items] out of the vault into the gallery, one at a time. */
     fun moveOutMany(ctx: Context, items: List<Vault.Item>, progress: (Long) -> Unit = {}): Pair<Bulk, File?> {
-        var ok = 0; var failed = 0; var before = 0L; var last: File? = null
+        var ok = 0; var failed = 0; var before = 0L; var last: File? = null; var copiedOnly = 0
         for (it in items) {
-            val f = vaultMoveOut(ctx, it) { n -> progress(before + n) }
-            if (f != null) { ok++; last = f } else failed++
+            val result = moveVerified(ctx, it) { n -> progress(before + n) }
+            if (result.removed) { ok++; last = result.exported }
+            else { failed++; if (result.exported != null) copiedOnly++ }
             before += it.size; progress(before)
         }
-        return Bulk(ok, failed) to last
+        return Bulk(ok, failed, copiedOnly = copiedOnly) to last
     }
 
     /** Sorts [items] into vault folder [folder] ("" for no folder). */

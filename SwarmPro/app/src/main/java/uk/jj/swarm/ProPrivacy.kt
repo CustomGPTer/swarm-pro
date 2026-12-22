@@ -12,6 +12,8 @@ import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
@@ -100,7 +102,7 @@ object AppLock {
         }
         locked.value = Prefs.lockOn || SecurePrefs.inErasure || SecurePrefs.recoveryRequired
         if (SecurePrefs.inErasure && !SecurePrefs.recoveryRequired) {
-            Thread({ eraseAll() }, "swarm-erase-retry").start()
+            Thread({ eraseAll(coldStart = true) }, "swarm-erase-retry").start()
         }
         try {
             // Mark the instant the last visible window disappears. The process lifecycle
@@ -180,6 +182,8 @@ object AppLock {
     private fun remember(secret: String, password: Boolean) {
         check(SecurePrefs.persist {
             putBoolean("lockOn", true)
+            putBoolean("initialLockComplete", true)
+            remove("startingLock")
             putString("lockType", if (password) "password" else "pin")
             putInt("lockLen", if (password) 0 else secret.length)
         })
@@ -187,11 +191,29 @@ object AppLock {
     }
 
     /** Turns the lock on with a new PIN or password. Slow (Argon2id): call off the main thread. */
-    fun turnOn(secret: String, password: Boolean = false) {
-        check(!SecurePrefs.networkBlocked)
-        Keyring.create(secret)
-        remember(secret, password)
-        if (hiddenAt >= 0) lock()
+    @Synchronized fun turnOn(secret: String, password: Boolean = false) {
+        check(!SecurePrefs.networkBlocked && !Prefs.lockOn && !Keyring.configured)
+        require(if (password) secret.length in 6..64 && secret.isNotBlank() && '\n' !in secret
+            else secret.length in 4..12 && secret.all { it in '0'..'9' })
+        // Stage only the input type and PIN length. No credential is saved. On an
+        // interruption SecurePrefs can reconcile a successfully created identity.
+        check(SecurePrefs.persist {
+            putBoolean("startingLock", true)
+            putString("lockType", if (password) "password" else "pin")
+            putInt("lockLen", if (password) 0 else secret.length)
+        })
+        try {
+            Keyring.create(secret)
+            remember(secret, password)
+            if (hiddenAt >= 0 || !Keyring.unlocked) lock()
+        } catch (e: Exception) {
+            if (Keyring.configured) {
+                locked.value = true
+                SecurePrefs.requireRecovery()
+                Keyring.lockNow()
+            } else SecurePrefs.persist { remove("startingLock"); remove("lockType"); remove("lockLen") }
+            throw e
+        }
     }
 
     /** Turns the lock off. Refused while the vault holds files, since the vault key goes with the PIN. */
@@ -335,41 +357,55 @@ object AppLock {
     fun confirmBiometric(act: FragmentActivity, onOk: () -> Unit, onPin: () -> Unit) =
         prompt(act, "Confirm it's you", "Confirm this action in Swarm Pro", "Use $word", null, { onOk() }, onPin)
 
-    /**
-     * After too many wrong PINs, with Erase turned on: the vault, every private download (with its torrent), and the
-     * search and play history go. Torrents saved to public folders, and files already in your gallery, are not touched.
-     * The app lock is then off.
-     */
-    @Synchronized fun eraseAll() {
+    /** Called only by the final confirmation, after verifying the same unlocked session. */
+    internal fun eraseConfirmed(session: Long, hadLock: Boolean): Boolean {
+        if (hiddenAt >= 0 || locked.value || Keyring.epoch != session || Prefs.lockOn != hadLock ||
+            (hadLock && !Keyring.unlocked) || Prefs.lockSetupRequired || !SecurePrefs.reserveErasure()) return false
+        locked.value = true
+        // Composition will be removed now. The erasure must outlive that screen.
+        try { Thread({ eraseAll() }, "swarm-private-erase").start() }
+        catch (_: Throwable) { SecurePrefs.requireRecovery() }
+        return true
+    }
+
+    /** Shared by manual erase, failed-credential erase and interrupted erase recovery. */
+    @Synchronized fun eraseAll(coldStart: Boolean = false) {
         val c = app
         locked.value = true
         try {
             SecurePrefs.beginErasure(c)
+            uk.jj.swarm.engine.BackgroundTransfers.stop(c)
+            uk.jj.swarm.secure.PrivateDisk.init(c)
             Keyring.lockNow()
             PrivacyHooks.onErase()
             check(VaultActions.clearShared(c))
             check(uk.jj.swarm.engine.Engine.erasePrivate(c))
             check(AutoSeal.drainForErase(c))
+            check(SafeExport.recover(c))
             for (root in Store.privateRoots(c)) {
                 val files = checkNotNull(root.listFiles()).filter { it.name != ".nomedia" }
                 check(Store.wipe(c, files).isEmpty())
                 check(checkNotNull(root.listFiles()).all { it.name == ".nomedia" })
             }
+            check(uk.jj.swarm.secure.PrivateDisk.purgeAll())
             Vault.wipe(c)
             check(checkNotNull(Vault.root(c).listFiles()).isEmpty())
             SealBox.wipe(c)
             val store = Db.get(c).store
             check(store.eraseSensitive())
+            check(Db.get(c).clearPrivateCaches())
             Keyring.destroy()
-            check(!Keyring.configured)
+            check(!Keyring.configured && !Keyring.unlocked)
             for (name in listOf("secure/sealbox.pub", "secure/sealbox.key", "secure/bio", "crash.txt")) {
                 val f = java.io.File(c.filesDir, name)
                 check(!f.exists() || f.delete())
             }
             Keyring.guard.setErase(false)
             Keyring.guard.resetAfterErase()
-            SecurePrefs.finishErasure(c)
-            locked.value = false
+            check(!Keyring.guard.eraseEnabled && Keyring.guard.failures == 0)
+            val browserPending = PrivateEraseCleanup.clear(c, coldStart)
+            SecurePrefs.finishErasure(c, browserPending)
+            if (!browserPending) locked.value = false
         } catch (_: Throwable) {
             SecurePrefs.requireRecovery()
             locked.value = true
@@ -381,7 +417,7 @@ object AppLock {
         is Keyring.Result.Unavailable -> "Swarm Pro could not verify the lock. Unlock the phone, then try again. No attempt was counted."
         is Keyring.Result.Wrong -> if (r.waitMs > 0) "That $w isn't right. Wait ${Guard.describe(r.waitMs)} before trying again." else "That $w isn't right. Try again."
         is Keyring.Result.Wait -> "Too many wrong ${w}s. Try again in ${Guard.describe(r.waitMs)}."
-        is Keyring.Result.Erased -> "Too many wrong ${w}s. Swarm Pro has erased its private files."
+        is Keyring.Result.Erased -> "Too many wrong ${w}s. Private erasure has started. Check its status before continuing."
         is Keyring.Result.NoMemory -> "Not enough free memory to check the $w. Close other apps and try again."
         is Keyring.Result.NeedPresence -> "Confirm with your fingerprint or screen lock first, then your $w is tried."
     } }
@@ -529,27 +565,27 @@ fun StrengthLine(secret: String) {
 /** Choosing a PIN or a password: typed twice. [onDone] gets it and whether it is a password. */
 @Composable
 fun SetPinDialog(onDone: (String, Boolean) -> Unit, onCancel: () -> Unit) {
-    // 1.4: on a phone whose security chip can't seal the lock record, only a password is offered, because nothing but its strength protects the lock there.
-    val chipOk = remember { Keyring.chipWorks() }
-    var password by remember { mutableStateOf(!chipOk || (AppLock.isPassword && Prefs.lockOn)) }
+    val chipOk by produceState<Boolean?>(null) { value = withContext(Dispatchers.IO) { Keyring.chipWorks() } }
+    var password by remember { mutableStateOf(AppLock.isPassword && Prefs.lockOn) }
     var first by remember { mutableStateOf("") }
     var second by remember { mutableStateOf("") }
     var shown by remember { mutableStateOf(false) }
     var err by remember { mutableStateOf("") }
-    fun ok(t: String) = if (password) t.length <= 64 && !t.contains('\n') else t.length <= 12 && t.all(Char::isDigit)
+    fun ok(t: String) = if (password) t.length <= 64 && !t.contains('\n') else t.length <= 12 && t.all { it in '0'..'9' }
     val kb = androidx.compose.foundation.text.KeyboardOptions(keyboardType = if (password) androidx.compose.ui.text.input.KeyboardType.Password else androidx.compose.ui.text.input.KeyboardType.NumberPassword, autoCorrectEnabled = false)
     val vt = if (shown) androidx.compose.ui.text.input.VisualTransformation.None else androidx.compose.ui.text.input.PasswordVisualTransformation()
     AlertDialog(properties = androidx.compose.ui.window.DialogProperties(securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn),
         onDismissRequest = onCancel, title = { Text(if (password) "Choose a password" else "Choose a PIN") }, text = {
-        Column {
-            if (chipOk) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.verticalScroll(rememberScrollState())) {
+            if (chipOk == true) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(!password, { if (password) { password = false; first = ""; second = ""; err = "" } }, label = { Text("PIN") })
                 FilterChip(password, { if (!password) { password = true; first = ""; second = ""; err = "" } }, label = { Text("Password") })
             }
+            else if (chipOk == null) LinearProgressIndicator(Modifier.fillMaxWidth())
             else Text("Android Keystore is currently unavailable. Close and try again after unlocking the phone.",
                 fontSize = 13.sp, color = MaterialTheme.colorScheme.error)
-            Text((if (password) "6 to 64 characters: letters, numbers, spaces or symbols. Longer is safer." else "4 to 12 numbers; 6 or more is safer.") +
-                " It is also the key to your vault. There's no way to get it back if you forget it: only clearing Swarm Pro's data in Android Settings, which deletes the vault and your private downloads. Pick one you'll remember.",
+            Text((if (password) "Use 6 to 64 characters. Longer is safer." else "Use 4 to 12 digits. We recommend 6 or more.") +
+                " This unlocks your vault. If you forget it, clearing Swarm Pro’s data to start again deletes your vault and private downloads.",
                 fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
             OutlinedTextField(first, { if (ok(it)) first = it; err = "" }, label = { Text(if (password) "Password" else "PIN") }, singleLine = true,
                 visualTransformation = vt, keyboardOptions = kb, modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
@@ -560,7 +596,7 @@ fun SetPinDialog(onDone: (String, Boolean) -> Unit, onCancel: () -> Unit) {
             if (err.isNotEmpty()) Text(err, color = MaterialTheme.colorScheme.error, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
         }
     }, confirmButton = {
-        TextButton(enabled = chipOk, onClick = {
+        TextButton(enabled = chipOk == true, onClick = {
             err = when {
                 password && first.length < 6 -> "Use at least 6 characters"
                 password && first.isBlank() -> "Use letters, numbers or symbols, not only spaces"

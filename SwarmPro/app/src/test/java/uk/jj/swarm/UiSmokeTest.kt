@@ -68,6 +68,12 @@ class UiSmokeTest {
         org.robolectric.shadows.ShadowLog.stream = System.out
         try {
             // first run
+            see("Protect Swarm Pro")
+            org.junit.Assert.assertFalse(Prefs.onboarded)
+            org.junit.Assert.assertFalse(uk.jj.swarm.engine.BackgroundTransfers.allowed())
+            uk.jj.swarm.secure.Keyring.testKdf = listOf(uk.jj.swarm.secure.Argon2.Params(256, 1, 1))
+            AppLock.turnOn("821496")
+            org.junit.Assert.assertTrue(Prefs.lockOn)
             see("Welcome to Swarm Pro"); shot("01-welcome")
             rule.onNodeWithText("Done").performClick()
             see("Looks like you need to download some content."); shot("02-torrents-empty")
@@ -81,7 +87,7 @@ class UiSmokeTest {
             val clip = java.io.File(Store.privateRoot(rule.activity), "Holiday clip.mp4").apply { writeBytes(ByteArray(4096)) }
             Ui.tab.value = 3; rule.waitForIdle(); see("Holiday clip.mp4"); see("In Swarm Pro (1)"); see("In Gallery (0)")
             rule.onNodeWithContentDescription("Options for this video").performClick(); see("Copy out to Gallery"); see("Move out to Gallery"); see("Seal into vault"); shot("05b-video-options")
-            rule.onAllNodesWithText("Delete").onFirst().performClick(); see("Delete this video?"); see("with nothing left behind")
+            rule.onAllNodesWithText("Delete").onFirst().performClick(); see("Delete this video?"); see("Separate copies and backups remain.")
             rule.onNodeWithText("DELETE").performClick()
             rule.waitUntil(10000) { !clip.exists() }; see("No videos kept in Swarm Pro yet.")
             Ui.tab.value = 4; rule.waitForIdle(); see("Swarm Pro needs permission to list your music.")

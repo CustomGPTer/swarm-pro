@@ -217,7 +217,8 @@ class Release12Test {
         val old = File(Store.oldPrivateRoot(ctx), "Old.mp4").apply { parentFile!!.mkdirs(); writeBytes(ByteArray(10)) }
         assertTrue("1.1.3's private folder still counts as private", Store.isPrivate(ctx, old))
         assertTrue(Store.privateRoots(ctx).any { it.absolutePath == old.parentFile!!.absolutePath })
-        val pub = File(ctx.cacheDir, "public.mp4").apply { writeBytes(ByteArray(10)) }
+        assertTrue(Actions.refusePrivate(ctx, File(ctx.cacheDir, "local-preview.mp4")))
+        val pub = File(android.os.Environment.getExternalStorageDirectory(), "public.mp4").apply { writeBytes(ByteArray(10)) }
         assertFalse(Actions.refusePrivate(ctx, pub))
     }
 

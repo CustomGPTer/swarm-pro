@@ -64,7 +64,8 @@ class FilesPicturesUiTest {
             val ctx = ApplicationProvider.getApplicationContext<Application>()
             // The desktop graphics library used by these tests can only draw on the main thread.
             uk.jj.swarm.ui.Pictures.work = kotlinx.coroutines.Dispatchers.Main
-            Prefs.init(ctx)
+            prepareExistingInstall(ctx)
+        prepareLocalNetwork(ctx)
             Prefs.setS("baseDir", File(tmp, "Download/Swarm").absolutePath); Prefs.setB("privateDownloads", true); Prefs.setB("wifiOnly", false)
             Prefs.setI("vpnMode", 0); Prefs.setI("minFreeMb", 0); Prefs.setB("addTrackers", false); Prefs.setB("onboarded", true); Prefs.setI("seedMode", 2)
         }
@@ -125,8 +126,8 @@ class FilesPicturesUiTest {
         val ti = TorrentInfo.bdecode(TorrentBuilder().path(folder).creator("test").generate().entry().bencode())
         val seeder = SessionManager(false)
         try {
-            val sp = SettingsPack().listenInterfaces("127.0.0.1:0"); sp.setEnableDht(false); sp.setEnableLsd(false)
-            seeder.start(SessionParams(sp)); seeder.download(ti, folder.parentFile)
+            val sp = SettingsPack().listenInterfaces("127.0.0.1:0"); sp.setEnableDht(false); sp.setEnableLsd(false); sp.setBoolean(org.libtorrent4j.swig.settings_pack.bool_types.enable_ip_notifier.swigValue(), false)
+            seeder.start(SessionParams(sp)); seeder.resume(); seeder.download(ti, folder.parentFile)
             waitFor("seeder ready", 30) { seeder.find(ti.infoHash())?.status()?.isSeeding == true }
             val port = SessionHandle(seeder.swig()).listenPort
             waitFor("engine ready", 30) { Engine.ready.value }

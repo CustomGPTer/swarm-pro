@@ -124,6 +124,7 @@ class SeqReader(val size: Long, private val open: () -> DataSource) : Closeable 
             if (closed) throw IOException("closed")
             val n = d.read(buf, got, want - got)
             if (n == C.RESULT_END_OF_INPUT) break
+            if (n <= 0) throw IOException("No media data")
             got += n; at += n
         }
         return got
@@ -133,8 +134,13 @@ class SeqReader(val size: Long, private val open: () -> DataSource) : Closeable 
         try { ds?.close() } catch (e: Exception) { }
         ds = null
         val d = open(); opens++
-        d.open(DataSpec.Builder().setUri(Uri.parse("swarm://play")).setPosition(offset).build())
-        ds = d; at = offset
+        try {
+            d.open(DataSpec.Builder().setUri(Uri.parse("swarm://play")).setPosition(offset).build())
+            ds = d; at = offset
+        } catch (e: Exception) {
+            runCatching { d.close() }
+            throw e
+        }
     }
 
     /** Stops any read in progress from carrying on (the read itself is ended by interrupting its thread). */
@@ -152,27 +158,37 @@ class SeqReader(val size: Long, private val open: () -> DataSource) : Closeable 
  * the phone can reach the video. Vault files are decrypted a block at a time, exactly as in the main player.
  */
 @UnstableApi
-class SecureFd(ctx: Context, private val reader: SeqReader) : Closeable {
-    private val thread = HandlerThread("swarm-secure-read").apply { start() }
-    val pfd: ParcelFileDescriptor = ctx.getSystemService(StorageManager::class.java).openProxyFileDescriptor(
-        ParcelFileDescriptor.MODE_READ_ONLY,
-        object : ProxyFileDescriptorCallback() {
-            override fun onGetSize(): Long = reader.size
-            override fun onRead(offset: Long, size: Int, data: ByteArray): Int =
-                try { reader.read(offset, data, size) } catch (t: Throwable) { throw ErrnoException("onRead", OsConstants.EIO) }
-            override fun onRelease() { reader.close() }
-        },
-        Handler(thread.looper)
-    )
+class SecureFd(ctx: Context, private val reader: SeqReader, private val owner: SecureFd? = null) : Closeable {
+    // Sidecar descriptors share the movie's worker. Never start a thread per subtitle.
+    private val thread: HandlerThread = owner?.thread ?: HandlerThread("swarm-secure-read").apply { start() }
+    val pfd: ParcelFileDescriptor = try {
+        ctx.getSystemService(StorageManager::class.java).openProxyFileDescriptor(
+            ParcelFileDescriptor.MODE_READ_ONLY,
+            object : ProxyFileDescriptorCallback() {
+                override fun onGetSize(): Long = reader.size
+                override fun onRead(offset: Long, size: Int, data: ByteArray): Int =
+                    try { reader.read(offset, data, size) } catch (t: Throwable) {
+                        data.fill(0)
+                        throw ErrnoException("onRead", OsConstants.EIO)
+                    }
+                override fun onRelease() { reader.close() }
+            },
+            Handler(thread.looper)
+        )
+    } catch (e: Exception) {
+        reader.close()
+        if (owner == null) thread.quitSafely()
+        throw e
+    }
 
     /** Ends a read that is waiting for the torrent, so the engine can stop straight away. */
-    fun abort() { reader.abort(); thread.interrupt() }
+    fun abort() { reader.abort(); if (owner == null) thread.interrupt() }
 
     override fun close() {
         abort()
         try { pfd.close() } catch (e: Exception) { }
         reader.close()
-        thread.quitSafely()
+        if (owner == null) thread.quitSafely()
     }
 }
 
@@ -415,9 +431,24 @@ class AllFormatsPlayer(private val act: Activity, private val title: String, pri
         }
 
         /** The engine's media read through Swarm Pro's own reader (downloading or vault files). */
-        fun secureMedia(ctx: Context, l: LibVLC, keep: MutableList<Closeable>, reader: SeqReader): Media {
-            val s = SecureFd(ctx, reader); keep += s
-            return Media(l, s.pfd.fileDescriptor)
+        fun secureMedia(ctx: Context, l: LibVLC, keep: MutableList<Closeable>, reader: SeqReader, subs: List<File> = emptyList()): Media {
+            val s = SecureFd(ctx, reader)
+            keep += s
+            val movie = Media(l, s.pfd.fileDescriptor)
+            try {
+                // Each local sidecar gets a private, seekable descriptor. Never
+                // write decrypted text to a temp file or listen on a socket.
+                for (file in subs) {
+                    val access = PlaybackAccess(setOf(file.absolutePath))
+                    val sub = SecureFd(ctx, SeqReader(file.length()) { PrivatePlayback(file, access) }, s)
+                    keep += sub
+                    movie.addSlave(IMedia.Slave(IMedia.Slave.Type.Subtitle, 4, "fd://" + sub.pfd.fd))
+                }
+                return movie
+            } catch (e: Exception) {
+                movie.release()
+                throw e
+            }
         }
 
         /** The engine's media for a video another app shared with Swarm Pro. */

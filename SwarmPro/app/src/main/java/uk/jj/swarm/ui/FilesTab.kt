@@ -218,7 +218,7 @@ fun ColumnScope.FilesTab(hash: String, files: List<TFile>, q: FileList.Query, on
             Text(buildString {
                 if (sealedN > 0) append(if (sealedN == 1) "One of them is already sealed in your vault. " else "$sealedN are already sealed in your vault. ")
                 if (deletedN > 0) append(if (deletedN == 1) "One was deleted. " else "$deletedN were deleted. ")
-                append("Downloading again puts a new plain copy on this phone.")
+                append("Downloading again creates another copy in the current download folder.")
             }.let { if (again.size == 1) it.replace("One of them is", "It's").replace("One was", "It was") else it },
                 fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
         }
@@ -259,8 +259,8 @@ private fun PrivateFileMenu(file: File, onPick: (OutKind) -> Unit, onClose: () -
                     Column(Modifier.padding(start = 14.dp)) { Text(label, fontSize = 15.sp); Text(sub, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 }
             opt(Icons.Filled.ContentCopy, "Copy out to Gallery", "A normal copy in your gallery. Swarm Pro keeps its own.", OutKind.COPY)
-            opt(Icons.Filled.PhotoLibrary, "Move out to Gallery", "Into your gallery, out of Swarm Pro. It keeps seeding from there.", OutKind.MOVE)
-            opt(Icons.Filled.EnhancedEncryption, "Seal into vault", "Encrypted, plain copy deleted. Stops seeding.", OutKind.SEAL)
+            opt(Icons.Filled.PhotoLibrary, "Move out to Gallery", "Save a public copy and remove the private original. Protected downloads stop seeding.", OutKind.MOVE)
+            opt(Icons.Filled.EnhancedEncryption, "Seal into vault", "Check the vault copy, then remove the original. Sealed files cannot seed.", OutKind.SEAL)
         }
     }, confirmButton = {}, dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } })
 }

@@ -77,12 +77,22 @@ object SourceHealth {
     @Synchronized private fun put(key: String, c: Check) { checks.value = checks.value + (key to c) }
 
     @Synchronized private fun save() {
+        if (uk.jj.swarm.secure.SecurePrefs.networkBlocked) return
         try {
             val o = JSONObject()
             for ((k, c) in checks.value) if (!inProgress(c.health)) o.put(k, JSONObject().put("h", c.health.name).put("ms", c.ms).put("n", c.results).put("at", c.at).put("note", c.note))
             val f = file; val c = app
             if (f != null && c != null) uk.jj.swarm.secure.SecureFiles.writeText(c, f, o.toString())
         } catch (e: Exception) { }
+    }
+
+    @Synchronized internal fun erase(ctx: Context) {
+        checks.value = emptyMap()
+        // Detach any in-progress result before deleting its backing file.
+        file = null
+        app = null
+        val old = File(ctx.filesDir, "source-health.json")
+        check(!old.exists() || old.delete())
     }
 
     fun isDead(p: Provider) = checks.value[keyOf(p)]?.health == Health.DEAD

@@ -19,3 +19,16 @@ object NativeLib {
         System.setProperty("libtorrent4j.jni.path", so.absolutePath)
     }
 }
+
+/** Provide the Android internet capability for the local synthetic peer.
+ * The normal VPN, network loss and app setup checks still apply. */
+internal fun prepareLocalNetwork(ctx: android.content.Context) {
+    val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)!!
+    val network = checkNotNull(cm.activeNetwork)
+    val caps = org.robolectric.shadows.ShadowNetworkCapabilities.newInstance()
+    val shadow = org.robolectric.shadow.api.Shadow.extract<org.robolectric.shadows.ShadowNetworkCapabilities>(caps)
+    shadow.addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    shadow.addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+    org.robolectric.shadow.api.Shadow.extract<org.robolectric.shadows.ShadowConnectivityManager>(cm)
+        .setNetworkCapabilities(network, caps)
+}

@@ -52,7 +52,8 @@ class QueuedPlayTest {
     @Test fun queuedVideoFromVideoTabPlaysNow() {
         val ctx = RuntimeEnvironment.getApplication()
         val tmp = Files.createTempDirectory("swarmqueue").toFile()
-        Prefs.init(ctx)
+        prepareExistingInstall(ctx)
+        prepareLocalNetwork(ctx)
         Prefs.setS("baseDir", File(tmp, "Download/Swarm").absolutePath); Prefs.setB("wifiOnly", false); Prefs.setI("vpnMode", 0); Prefs.setI("minFreeMb", 0); Prefs.setB("addTrackers", false)
         Prefs.setI("seedMode", 0); Prefs.setI("crawlMode", 0); Prefs.setB("autoSort", false)
         Prefs.setI("activeLimit", 1)            // one download at a time: the second torrent waits in the queue
@@ -61,8 +62,8 @@ class QueuedPlayTest {
         val (_, first) = film(seedDir, "First.Film", 1, 60)
         val (data, second) = film(seedDir, "Second.Film", 2, 60)
         val seeder = SessionManager(false)
-        val sp = SettingsPack().listenInterfaces("127.0.0.1:0"); sp.setEnableDht(false); sp.setEnableLsd(false)
-        seeder.start(SessionParams(sp))
+        val sp = SettingsPack().listenInterfaces("127.0.0.1:0"); sp.setEnableDht(false); sp.setEnableLsd(false); sp.setBoolean(org.libtorrent4j.swig.settings_pack.bool_types.enable_ip_notifier.swigValue(), false)
+        seeder.start(SessionParams(sp)); seeder.resume()
         try {
             seeder.download(first, File(seedDir, "First.Film").parentFile); seeder.download(second, File(seedDir, "Second.Film").parentFile)
             waitFor("seeder ready", 60) { listOf(first, second).all { seeder.find(it.infoHash())?.status()?.isSeeding == true } }

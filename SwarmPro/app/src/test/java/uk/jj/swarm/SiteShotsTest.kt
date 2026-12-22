@@ -22,7 +22,7 @@ import uk.jj.swarm.ui.SearchState
 
 /** Draws the app's screens with sample content, for the pictures on the website. Run with -Pshots=<folder>. */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34], application = Application::class, qualifiers = "w411dp-h891dp-xxhdpi")
+@Config(sdk = [34], application = App::class, qualifiers = "w411dp-h891dp-xxhdpi")
 @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
 class SiteShotsTest {
     companion object { @BeforeClass @JvmStatic fun native() { NativeLib.load(); MainActivity.openingOff = true } }
@@ -67,11 +67,18 @@ class SiteShotsTest {
 
     @Test fun pictures() {
         try {
+            see("Protect Swarm Pro")
+            org.junit.Assert.assertFalse(Prefs.onboarded)
+            org.junit.Assert.assertFalse(uk.jj.swarm.engine.BackgroundTransfers.allowed())
+            uk.jj.swarm.secure.Keyring.testKdf = listOf(uk.jj.swarm.secure.Argon2.Params(256, 1, 1))
+            AppLock.turnOn("821496")
+            org.junit.Assert.assertTrue(Prefs.lockOn)
             see("Welcome to Swarm Pro"); shot("welcome")
             rule.onNodeWithText("Done").performClick()
             see("Looks like you need to download some content.")
             rule.waitUntil(30000) { Engine.ready.value }
             Engine.stopSession()
+            Engine.blocked.value = null
             Engine.vpnWarn.value = false
 
             // torrents
@@ -79,7 +86,7 @@ class SiteShotsTest {
             see("Torrents (6)"); shot("torrents")
             // Swarm Pro: the polite VPN notice, and the pause when a VPN drops
             Engine.vpnWarn.value = true; rule.waitForIdle(); see("No VPN detected"); shot("vpn"); Engine.vpnWarn.value = false
-            Engine.blocked.value = Engine.VPN_HOLD; rule.waitForIdle(); see("Carry on without VPN"); shot("vpn-paused"); Engine.blocked.value = null; rule.waitForIdle()
+            Engine.blocked.value = Engine.VPN_HOLD; rule.waitForIdle(); see("Continue without VPN"); shot("vpn-paused"); Engine.blocked.value = null; rule.waitForIdle()
             rule.onNodeWithText("ubuntu-26.10-desktop-amd64.iso").performClick(); rule.waitForIdle()
             see("Info-hash"); shot("detail")
             Ui.go.value = "back"; rule.waitForIdle(); see("Torrents (6)")

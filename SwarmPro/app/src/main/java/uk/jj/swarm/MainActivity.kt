@@ -62,7 +62,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         window.addFlags(FLAG_SECURE)
-        if (!Prefs.recoveryRequired && Prefs.onboarded) {
+        if (!Prefs.recoveryRequired && !Prefs.lockSetupRequired && Prefs.onboarded) {
             BackgroundTransfers.open()
             Engine.start(this)
         }
@@ -76,7 +76,8 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 val review by SecurePrefs.postEraseReview.collectAsState()
                 val erasing by SecurePrefs.erasing.collectAsState()
                 val tick by Prefs.tick.collectAsState()
-                val restricted = locked || recovery || review || erasing
+                val setup = remember(tick, review, erasing) { Prefs.lockSetupRequired }
+                val restricted = locked || recovery || review || erasing || setup
                 LaunchedEffect(tick, restricted) {
                     if (restricted || Prefs.lockOn) window.addFlags(FLAG_SECURE)
                     else window.clearFlags(FLAG_SECURE)
@@ -88,6 +89,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                         locked -> LockScreen()
                         opening -> OpeningScreen("Swarm Pro", "Torrent search and downloads", MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.onSurface,
                             androidx.compose.ui.graphics.Color(0xFFD9A92E), androidx.compose.ui.graphics.Color(0xFF141416), onFinished = { opening = false })
+                        setup -> FirstLockSetup()
                         else -> Root()
                     }
                 }
@@ -96,21 +98,23 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     }
 
     @Composable private fun RecoveryScreen(failed: Boolean, erasing: Boolean) {
+        val restartForBrowser by SecurePrefs.restartForBrowser.collectAsState()
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.padding(32.dp).systemBarsPadding().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.Center) {
-                Text(when { failed -> "Private storage unavailable"; erasing -> "Erasing private data…"; else -> "Private data erased" }, style = MaterialTheme.typography.titleLarge)
+                Text(when { failed -> "Private storage unavailable"; restartForBrowser -> "Close to finish browser cleanup"; erasing -> "Erasing private data…"; else -> "Private data erased" }, style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.height(16.dp))
                 Text(when {
                     failed -> "Swarm Pro has stopped network activity. It could not open or update protected data safely. Unlock your phone, check free space, then reopen the app to retry. Clearing app data deletes your vault."
+                    restartForBrowser -> "Android may still have browser files open. Close Swarm Pro, then reopen it to finish and verify deletion. Transfers stay blocked until cleanup is complete."
                     erasing -> "Transfers are blocked. If interrupted, cleanup will retry next time you open Swarm Pro."
-                    else -> "App lock is off. Review your settings when you reopen Swarm Pro. Network restrictions remain in place. If you used a proxy, enter its details again before connecting."
+                    else -> "Your vault, private downloads, history and credentials have been removed. Public files and exported copies remain. Review your settings when you reopen Swarm Pro. Network restrictions remain in place. If you used a proxy, enter its details again before connecting."
                 })
-                if (!erasing || failed) Button(onClick = {
-                    if (failed || SecurePrefs.completeReview()) {
+                if (!erasing || failed || restartForBrowser) Button(onClick = {
+                    if (failed || restartForBrowser || SecurePrefs.completeReview()) {
                         finishAffinity()
                         android.os.Process.killProcess(android.os.Process.myPid())
                     } else SecurePrefs.requireRecovery()
-                }, modifier = Modifier.padding(top = 16.dp)) { Text(if (failed) "Close and retry on next launch" else "Acknowledge and close") }
+                }, modifier = Modifier.padding(top = 16.dp)) { Text(when { failed -> "Close and retry on next launch"; restartForBrowser -> "Close Swarm Pro"; else -> "Acknowledge and close" }) }
             }
         }
     }
@@ -153,7 +157,8 @@ fun Root() {
     var onboarded by remember { mutableStateOf(Prefs.onboarded) }
     if (!onboarded) {
         Onboarding {
-            if (Prefs.setBChecked("onboarded", true) && !Prefs.recoveryRequired) {
+            if (!Prefs.lockSetupRequired && Prefs.setBChecked("onboarded", true) && !Prefs.recoveryRequired) {
+                (ctx.applicationContext as? App)?.startAfterSetup()
                 BackgroundTransfers.open()
                 Engine.start(ctx)
                 Crawler.want("ui", true)
@@ -353,7 +358,7 @@ fun Onboarding(onDone: () -> Unit) {
         Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
             Column(Modifier.padding(22.dp).verticalScroll(rememberScrollState())) {
                 Text("Welcome to Swarm Pro", fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                Text("Three things make downloads work properly. You can change any of them later in Android settings.", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp, bottom = 12.dp))
+                Text("These permissions are optional. You can change them later in Android settings.", fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp, bottom = 12.dp))
                 key(refresh) {
                     Step("1", "Notifications and media", "Shows download progress, and lets the Video and Music tabs list your files.") {
                         val list = buildList {
@@ -362,12 +367,12 @@ fun Onboarding(onDone: () -> Unit) {
                         }
                         perms.launch(list.toTypedArray())
                     }
-                    Step("2", if (hasAllFiles()) "File access: allowed" else "File access", "Lets Swarm Pro save into your Download folder and sort finished files into Movies, TV, Music and Books.") { askAllFiles(ctx) }
+                    Step("2", if (hasAllFiles()) "File access allowed" else "File access", "Allows public folders and gallery exports. Private downloads work without this permission.") { askAllFiles(ctx) }
                     Step("3", if (batteryExempt(ctx)) "Background running: allowed" else "Background running", "Helps downloads continue with the screen off. Android may still restrict background work.") {
                         try { settings.launch(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + ctx.packageName))) } catch (e: Exception) { }
                     }
                 }
-                Text("Other people in a torrent swarm can see your IP address. Swarm Pro warns you when no VPN is on. Only download things you have the right to.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 10.dp))
+                Text("Private storage protects files on this phone. BitTorrent can upload pieces to peers while downloading or seeding. Peers can see your connection’s IP address. Only download content you have the right to share.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 10.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(strict, { strict = it })
                     Text("Require a VPN before connecting", fontSize = 14.sp)

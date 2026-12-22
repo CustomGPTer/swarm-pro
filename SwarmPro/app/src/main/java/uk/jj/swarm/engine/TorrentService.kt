@@ -128,10 +128,10 @@ object BackgroundTransfers {
     @Volatile var bootOnly = false; private set
 
     fun stopped() = halted || Prefs.getB(STOPPED, false)
-    fun allowed(): Boolean = runCatching { !Prefs.recoveryRequired && Prefs.onboarded && !stopped() }.getOrDefault(false)
+    fun allowed(): Boolean = runCatching { !Prefs.recoveryRequired && !Prefs.lockSetupRequired && Prefs.onboarded && !stopped() }.getOrDefault(false)
 
     @Synchronized fun open() {
-        if (Prefs.recoveryRequired) return
+        if (Prefs.lockSetupRequired || Prefs.recoveryRequired) return
         if (stopped() && !Prefs.setBChecked(STOPPED, false)) return
         halted = false
         opened = true

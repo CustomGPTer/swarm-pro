@@ -49,7 +49,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
 import java.io.File
-import java.io.RandomAccessFile
+import uk.jj.swarm.secure.PrivateDisk
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -84,17 +84,28 @@ object Covers {
     private val cache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) { override fun sizeOf(key: String, value: Bitmap) = value.byteCount }
     private val none = HashSet<String>()
 
-    fun wipe() { synchronized(none) { cache.evictAll(); none.clear() } }
+    @Volatile private var purge = 0L
+    fun wipe() { synchronized(none) { purge++; cache.evictAll(); none.clear() } }
 
     fun load(path: String, px: Int): Bitmap? {
         val epoch = MediaPrivacy.generation
+        val started = purge
         if (MediaPrivacy.blocked) return null
         cache.get(path)?.let { return it }
         synchronized(none) { if (path in none) return null }
-        val bytes = try { MediaMetadataRetriever().run { try { setDataSource(path); embeddedPicture } finally { release() } } } catch (t: Throwable) { null }
-        val bmp = (bytes?.let { decode(it, px) }) ?: folderImage(File(path).parentFile, px)
+        val bytes = try {
+            val file = File(path)
+            MediaMetadataRetriever().run {
+                try {
+                    if (PrivateDisk.managed(file)) PrivateDisk.media(file).use { source -> setDataSource(source); embeddedPicture }
+                    else { setDataSource(path); embeddedPicture }
+                } finally { release() }
+            }
+        } catch (_: Throwable) { null }
+        val bmp = try { (bytes?.let { decode(it, px) }) ?: folderImage(File(path).parentFile, px) }
+            finally { bytes?.fill(0) }
         synchronized(none) {
-            if (MediaPrivacy.blocked || epoch != MediaPrivacy.generation) return null
+            if (MediaPrivacy.blocked || epoch != MediaPrivacy.generation || started != purge) return null
             if (bmp != null) cache.put(path, bmp) else none += path
             return bmp
         }
@@ -104,7 +115,10 @@ object Covers {
         val files = dir?.listFiles() ?: return null
         val pick = listOf("cover", "folder", "front", "album").firstNotNullOfOrNull { n -> files.firstOrNull { it.nameWithoutExtension.equals(n, true) && it.extension.lowercase() in setOf("jpg", "jpeg", "png", "webp") } }
             ?: files.filter { it.extension.lowercase() in setOf("jpg", "jpeg", "png") && it.length() in 10_000..8_000_000 }.takeIf { it.size in 1..2 }?.first()
-        return pick?.takeIf { it.length() in 1..8_000_000 }?.let { try { decode(it.readBytes(), px) } catch (t: Throwable) { null } }
+        return pick?.takeIf { it.length() in 1..8_000_000 }?.let { try {
+            val bytes = PrivateDisk.input(it).use { input -> input.readBytes() }
+            try { decode(bytes, px) } finally { bytes.fill(0) }
+        } catch (_: Throwable) { null } }
     }
 
     private fun decode(b: ByteArray, px: Int): Bitmap? {
@@ -210,6 +224,11 @@ object Cast {
         !MediaPrivacy.blocked && !Prefs.proxyOn && !Net.vpnRaw && !Net.vpn && !Prefs.vpnBind &&
             Prefs.vpnMode != 2 && !Net.metered && WebGate.epoch == epoch && WebGate.reason() == null
     }.getOrDefault(false)
+
+    /** Revoke a pending or active stream before deleting the selected file. */
+    fun revoke(paths: Set<String>) {
+        if (pending?.file?.absolutePath?.let { it in paths } == true || Server.serving(paths)) invalidate()
+    }
 
     /** Stop accepted sockets now. Route and Cast framework operations run on Android's main thread. */
     fun invalidate() {
@@ -366,11 +385,12 @@ object Cast {
 
     /** Each transfer has an immutable receiver, file and random path. Stop closes all accepted clients too. */
     object Server {
-        private class Session(val socket: ServerSocket, val file: File, val source: RandomAccessFile, val tv: Inet4Address,
+        private class Session(val socket: ServerSocket, val file: File, val source: PrivateDisk.Reader, val tv: Inet4Address,
             val path: String, val permitted: () -> Boolean) {
             val clients = HashSet<Socket>()
         }
         @Volatile private var session: Session? = null
+        fun serving(paths: Set<String>) = session?.file?.absolutePath?.let { it in paths } == true
         val running get() = session != null
         val id get() = session?.path
 
@@ -380,7 +400,7 @@ object Cast {
             val ss = try { ServerSocket(0, 8, ip) } catch (_: Exception) { return null }
             return try {
                 val path = "/${UUID.randomUUID()}/video"
-                val item = Session(ss, f, RandomAccessFile(f, "r"), tv, path, allowed)
+                val item = Session(ss, f, PrivateDisk.reader(f), tv, path, allowed)
                 session = item
                 if (!allowed()) { stop(); return null }
                 thread(name = "swarm-cast-server", isDaemon = true) {
@@ -442,15 +462,19 @@ object Cast {
                 out.write(head.toByteArray())
                 if (req[0] == "HEAD") return
                 val buf = ByteArray(64 * 1024)
-                var pos = start
-                while (pos <= end && active()) {
-                    val part = java.nio.ByteBuffer.wrap(buf, 0, minOf(buf.size.toLong(), end - pos + 1).toInt())
-                    val n = item.source.channel.read(part, pos)
-                    if (n <= 0 || !active()) return
-                    out.write(buf, 0, n)
-                    pos += n
-                }
-                out.flush()
+                try {
+                    var pos = start
+                    while (pos <= end && active()) {
+                        val n = synchronized(item.source) {
+                            item.source.seek(pos)
+                            item.source.read(buf, 0, minOf(buf.size.toLong(), end - pos + 1).toInt())
+                        }
+                        if (n <= 0 || !active()) return
+                        out.write(buf, 0, n)
+                        pos += n
+                    }
+                    out.flush()
+                } finally { buf.fill(0) }
             }
         }
     }

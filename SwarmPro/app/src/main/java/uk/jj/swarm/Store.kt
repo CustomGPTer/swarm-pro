@@ -8,6 +8,9 @@ import android.media.MediaScannerConnection
 import android.os.Environment
 import android.provider.MediaStore
 import java.io.File
+import uk.jj.swarm.secure.PrivateDisk
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 
 /**
  * Where downloads live, and how they move between Swarm's private storage and the phone's gallery.
@@ -34,9 +37,26 @@ object Store {
     fun privateRoots(c: Context): List<File> = listOfNotNull(privateRoot(c), oldPrivateRoot(c)?.takeIf { it.isDirectory })
 
     fun isPrivate(c: Context, f: File): Boolean {
-        val p = f.absolutePath
-        val ext = c.getExternalFilesDir(null)?.absolutePath
-        return (ext != null && p.startsWith(ext)) || p.startsWith(c.filesDir.absolutePath)
+        val roots = listOfNotNull(c.filesDir.parentFile, c.getExternalFilesDir(null)?.parentFile)
+        return try {
+            val absolute = f.absoluteFile.toPath().normalize()
+            val resolved = f.canonicalFile.toPath()
+            roots.any { absolute.startsWith(it.toPath()) || resolved.startsWith(it.canonicalFile.toPath()) }
+        } catch (_: Exception) { true }
+    }
+
+    /** Send only paths on shared storage to Android's media services.
+     * Inaccessible paths and app-specific Android/data stay private. */
+    internal fun publicPaths(c: Context, paths: Collection<String>): List<String> {
+        val base = try { Environment.getExternalStorageDirectory().canonicalFile.toPath() } catch (_: Exception) { return emptyList() }
+        return paths.distinct().filter { path ->
+            try {
+                val file = File(path)
+                val p = file.canonicalFile.toPath()
+                file.isAbsolute && p.startsWith(base) && !p.startsWith(base.resolve("Android")) &&
+                    !file.name.startsWith(".") && !isPrivate(c, file)
+            } catch (_: Exception) { false }
+        }
     }
 
     private fun pub(type: String) = Environment.getExternalStoragePublicDirectory(type)
@@ -63,65 +83,151 @@ object Store {
 
     /** Tells the phone's media list about files (new ones appear in the gallery; ones that are gone disappear). */
     fun scan(c: Context, paths: Collection<String>) {
-        if (paths.isNotEmpty()) try { MediaScannerConnection.scanFile(c, paths.toTypedArray(), null, null) } catch (_: Exception) { }
+        val visible = publicPaths(c, paths)
+        if (visible.isNotEmpty()) try { MediaScannerConnection.scanFile(c, visible.toTypedArray(), null, null) } catch (_: Exception) { }
     }
 
-    /** Removes files from the phone's media list, so the gallery and its thumbnails forget them. */
+    /** Ask Android to unindex missing shared files. Existing copies and
+     * thumbnails maintained by other apps are outside our control. */
     fun unindex(c: Context, paths: Collection<String>) {
-        if (paths.isEmpty()) return
+        val visible = publicPaths(c, paths).filter { Files.notExists(File(it).toPath(), NOFOLLOW_LINKS) }
+        if (visible.isEmpty()) return
         val uri = MediaStore.Files.getContentUri("external")
-        for (chunk in paths.chunked(200)) {
+        for (chunk in visible.chunked(200)) {
             try { c.contentResolver.delete(uri, "_data IN (${chunk.joinToString(",") { "?" }})", chunk.toTypedArray()) } catch (_: Exception) { }
         }
         // Scanning a path whose file is gone also drops its entry, in case the delete above was refused.
-        scan(c, paths.filter { !File(it).exists() })
+        scan(c, visible.filter { !File(it).exists() })
     }
 
     /** Deletes empty folders from [start] upwards, stopping at Swarm's own folders. */
     fun pruneEmpty(c: Context, start: File?) {
-        // Stops at Swarm's private folder and the phone's own Movies, Music, Pictures and Download folders; an empty
-        // Swarm folder inside those goes too, so nothing is left to show Swarm was used.
+        // Never remove a shared parent or another app's .nomedia marker.
         val stops = privateRoots(c).map { it.absolutePath }.toSet() + setOf(pub(Environment.DIRECTORY_MOVIES).absolutePath, pub(Environment.DIRECTORY_MUSIC).absolutePath,
             pub(Environment.DIRECTORY_PICTURES).absolutePath, pub(Environment.DIRECTORY_DOWNLOADS).absolutePath)
+        val own = roots(c).map { it.absoluteFile.toPath().normalize() }
         var d = start
         while (d != null && d.isDirectory && d.absolutePath !in stops) {
-            val left = d.listFiles()?.filter { it.name != ".nomedia" } ?: break
-            if (left.isNotEmpty()) break
-            d.listFiles()?.forEach { it.delete() }
+            val path = d.absoluteFile.toPath().normalize()
+            if (own.none { path.startsWith(it) } || Files.isSymbolicLink(path)) break
+            if (d.listFiles()?.isEmpty() != true) break
             if (!d.delete()) break
             d = d.parentFile
         }
     }
 
-    /**
-     * Deletes files so nothing is left behind: the files themselves, their entries in the phone's media list
-     * (with their gallery thumbnails), Swarm's play positions for them, and any folders left empty.
-     * Returns any file that is still there afterwards, so the caller can say so rather than claim it has gone.
-     */
+    /** Revoke active access before opening the file for destruction. */
+    private fun revoke(c: Context, files: Collection<File>): Set<File> {
+        val failed = linkedSetOf<File>()
+        val paths = files.map { it.absolutePath }.toSet()
+        uk.jj.swarm.play.PlayerActivity.revokePaths(paths)
+        Cast.revoke(paths)
+        for (f in files) if (!isPrivate(c, f)) {
+            val uri = try {
+                androidx.core.content.FileProvider.getUriForFile(c, BuildConfig.APPLICATION_ID + ".files", f)
+            } catch (_: IllegalArgumentException) { continue } // Outside the configured provider roots.
+            catch (_: Exception) { failed += f; continue }
+            try { c.revokeUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            catch (_: Exception) { failed += f }
+        }
+        return failed
+    }
+
+    internal fun purgeMedia(paths: Set<String>) {
+        if (Ui.viewImage.value?.pics?.any { p -> p.item?.let { "vault:" + it.id in paths } == true ||
+                p.file?.absolutePath?.let { it in paths } == true } == true) Ui.viewImage.value = null
+        uk.jj.swarm.ui.Pictures.wipe()
+        uk.jj.swarm.ui.clearMediaThumbnails()
+        Covers.wipe()
+    }
+
+    /** Report both leftover files and cleanup that could not be verified.
+     * Never recurse through symlinks or through arbitrary public directories. */
     fun wipe(c: Context, files: Collection<File>): List<File> {
-        val paths = files.map { it.absolutePath }.distinct()
-        Db.get(c).forgetPaths(paths)
-        for (f in files) if (f.exists()) { if (f.isDirectory) f.deleteRecursively() else f.delete() }
-        // Taking a gallery file out of the phone's media list also deletes it, which can work when a plain delete is
-        // refused (a gallery file Swarm saved before All files access was turned off).
-        unindex(c, paths)
-        for (dir in files.mapNotNull { it.parentFile }.distinctBy { it.absolutePath }) pruneEmpty(c, dir)
-        val left = files.filter { it.exists() }
-        // Anything still there stays in the gallery list, so it can be found and deleted by hand.
-        if (left.isNotEmpty()) scan(c, left.filter { it.isFile }.map { it.absolutePath })
-        return left
+        val targets = files.distinctBy { it.absolutePath }
+        if (targets.isEmpty()) return emptyList()
+        val paths = targets.map { it.absolutePath }.toSet()
+        val failed = linkedSetOf<File>()
+        failed += revoke(c, targets)
+        for (file in targets) {
+            val path = file.toPath()
+            try {
+                if (Files.isSymbolicLink(path)) {
+                    // Never destroy the target's content key through a link.
+                    Files.deleteIfExists(path)
+                    continue
+                }
+                if (!Files.isDirectory(path, NOFOLLOW_LINKS)) {
+                    when (PrivateDisk.destroy(file)) {
+                        true -> continue
+                        false -> { failed += file; continue }
+                        null -> Unit
+                    }
+                }
+                if (Files.notExists(path, NOFOLLOW_LINKS)) continue
+                if (Files.isDirectory(path, NOFOLLOW_LINKS)) {
+                    check(privateRoots(c).any { root ->
+                        val dir = file.canonicalFile.toPath()
+                        val base = root.canonicalFile.toPath()
+                        dir != base && dir.startsWith(base)
+                    })
+                    if (wipe(c, checkNotNull(file.listFiles()).toList()).isNotEmpty()) failed += file
+                } else if (Files.isRegularFile(path, NOFOLLOW_LINKS)) {
+                    if (!LegacyErase.overwrite(file)) failed += file
+                }
+                Files.deleteIfExists(path)
+            } catch (_: Exception) { failed += file }
+        }
+        // Keep inaccessible files discoverable for retry. Never send a
+        // private path, even if it has already disappeared, to MediaStore.
+        val gone = targets.filter { runCatching { Files.notExists(it.toPath(), NOFOLLOW_LINKS) }.getOrDefault(false) }
+        unindex(c, gone.map { it.absolutePath })
+        failed += targets - gone.toSet()
+        if (!Db.get(c).forgetPaths(paths)) failed += targets
+        purgeMedia(paths)
+        for (dir in gone.mapNotNull { it.parentFile }.distinct()) pruneEmpty(c, dir)
+        return failed.toList()
     }
 
     /** Moves a file that isn't part of any torrent (for example from one that was removed but kept its files). */
     fun moveLoose(c: Context, from: File, to: File): Boolean {
-        to.parentFile?.mkdirs()
-        if (!from.renameTo(to)) {
-            try { from.inputStream().use { i -> to.outputStream().use { o -> i.copyTo(o, 1 shl 20) } } } catch (e: Exception) { to.delete(); return false }
-            if (to.length() != from.length()) { to.delete(); return false }
-            from.delete()
-        }
-        Db.get(c).movePath(from.absolutePath, to.absolutePath)
-        return true
+        if (!from.isFile || to.exists()) return false
+        return try {
+            val root = privateRoot(c).canonicalFile.toPath()
+            val size = from.length()
+            val actual = if (to.canonicalFile.toPath().startsWith(root)) {
+                to.parentFile?.mkdirs()
+                val sent = java.security.MessageDigest.getInstance("SHA-256")
+                java.security.DigestInputStream(PrivateDisk.input(from), sent).use { input -> PrivateDisk.encrypt(input, to) }
+                try {
+                    check(to.isFile && to.length() == size && from.length() == size)
+                    val received = java.security.MessageDigest.getInstance("SHA-256")
+                    val buf = ByteArray(256 * 1024)
+                    try {
+                        PrivateDisk.input(to).use { input ->
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                received.update(buf, 0, n)
+                            }
+                        }
+                    } finally { buf.fill(0) }
+                    check(java.security.MessageDigest.isEqual(sent.digest(), received.digest()))
+                } catch (_: Exception) {
+                    PrivateDisk.destroy(to)
+                    return false
+                }
+                to
+            } else {
+                SafeExport.write(c, checkNotNull(to.parentFile), to.name, size) { out ->
+                    PrivateDisk.input(from).use { input -> input.copyTo(out, 1024 * 1024) }
+                }
+            }
+            Db.get(c).movePath(from.absolutePath, actual.absolutePath)
+            // If the source deletion fails, keep the verified destination.
+            // A partial overwrite of the original means it may be the only intact copy.
+            wipe(c, listOf(from)).isEmpty() && actual.canonicalFile == to.canonicalFile
+        } catch (_: Exception) { false }
     }
 }
 
