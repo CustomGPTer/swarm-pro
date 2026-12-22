@@ -1,10 +1,6 @@
-Swarm Pro 1.9.0
+Swarm Pro 1.9.1
 
-- Private downloads are encrypted as they arrive. New private files, including unfinished pieces, are encrypted from the first write to storage, each with its own key.
-- New installs set a PIN or password before setup finishes. If you're updating, your current lock choice stays, and App lock can still be turned off in Settings.
-- New: Erase all private data, in Settings. It stops transfers, clears private downloads, the vault, history and saved details, then checks the result.
-- Clearer deleting: removing a torrent keeps its files unless you choose otherwise, and Swarm Pro tells you if anything couldn't be removed.
-- Deleting a vault item also removes its own key, and clears its previews, history and temporary shares.
-- Copies you've exported, shared or sent to other people in a torrent are outside the app, so they stay where they are.
+- Unencrypted web traffic is now switched off at Android level. Search, feeds, torrent links and the built-in browser already used https:// only. Android now refuses http:// for them too, as a second safeguard.
+- Nothing else has changed. Casting to a TV still sends video over your own Wi-Fi without encryption, as Help explains.
 
 Installs over the earlier version and keeps everything.
