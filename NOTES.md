@@ -1,6 +1,7 @@
-Swarm Pro 1.9.1
+Swarm Pro 1.9.2
 
-- Unencrypted web traffic is now switched off at Android level. Search, feeds, torrent links and the built-in browser already used https:// only. Android now refuses http:// for them too, as a second safeguard.
-- Nothing else has changed. Casting to a TV still sends video over your own Wi-Fi without encryption, as Help explains.
+- The PIN pad can be reached on a short screen: with the phone sideways, in split screen or with a large display size. Before, the lower keys were off the bottom, so Swarm Pro couldn't be unlocked.
+- The screen can turn off as usual while a video is paused.
+- A web page that crashes in the browser or a search no longer closes Swarm Pro. Downloads carry on.
 
 Installs over the earlier version and keeps everything.
