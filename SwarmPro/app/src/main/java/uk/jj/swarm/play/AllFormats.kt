@@ -199,7 +199,7 @@ class SecureFd(ctx: Context, private val reader: SeqReader, private val owner: S
 @OptIn(UnstableApi::class)
 @SuppressLint("ClickableViewAccessibility", "SetTextI18n")
 class AllFormatsPlayer(private val act: Activity, private val title: String, private val secure: Boolean, private val cb: Callbacks) {
-    interface Callbacks { fun ended(); fun failed(message: String) }
+    interface Callbacks { fun ended(); fun failed(message: String); fun playing(on: Boolean) }
 
     private var lib: LibVLC? = null
     private var mp: MediaPlayer? = null
@@ -342,8 +342,8 @@ class AllFormatsPlayer(private val act: Activity, private val title: String, pri
 
     private fun onEvent(e: MediaPlayer.Event) {
         when (e.type) {
-            MediaPlayer.Event.Playing -> { buffering = false; spinner.visibility = View.GONE; playBtn.setImageResource(androidx.media3.ui.R.drawable.exo_icon_pause); playBtn.contentDescription = "Pause"; later() }
-            MediaPlayer.Event.Paused -> { playBtn.setImageResource(androidx.media3.ui.R.drawable.exo_icon_play); playBtn.contentDescription = "Play"; ui.removeCallbacks(hide) }
+            MediaPlayer.Event.Playing -> { buffering = false; spinner.visibility = View.GONE; playBtn.setImageResource(androidx.media3.ui.R.drawable.exo_icon_pause); playBtn.contentDescription = "Pause"; later(); cb.playing(true) }
+            MediaPlayer.Event.Paused -> { playBtn.setImageResource(androidx.media3.ui.R.drawable.exo_icon_play); playBtn.contentDescription = "Play"; ui.removeCallbacks(hide); cb.playing(false) }
             MediaPlayer.Event.Buffering -> { buffering = e.buffering < 100f; spinner.visibility = if (buffering) View.VISIBLE else View.GONE }
             MediaPlayer.Event.TimeChanged -> { time = e.timeChanged; if (buffering) { buffering = false; spinner.visibility = View.GONE }; if (!dragging) { seek.progress = time.toInt(); timeText.text = clock(time) } }
             MediaPlayer.Event.LengthChanged -> { length = e.lengthChanged; seek.max = length.toInt().coerceAtLeast(1); lengthText.text = clock(length) }

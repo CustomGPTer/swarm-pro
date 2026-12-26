@@ -471,8 +471,14 @@ fun LockScreen() {
         }
     }
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-        Column(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-            Icon(Icons.Filled.Lock, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(40.dp))
+        BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
+        // On a short screen (sideways, split in two, a large display size) the keys are smaller, the pad goes beside the
+        // words where there is room, and everything scrolls, so no key is ever out of reach.
+        val room = maxHeight
+        val short = !password && room < 640.dp
+        val beside = short && maxWidth > maxHeight && maxWidth >= 480.dp
+        val head: @Composable ColumnScope.() -> Unit = {
+            if (!short) Icon(Icons.Filled.Lock, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(40.dp))
             Text("Swarm Pro is locked", fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 12.dp))
             Text(when { checking -> "Checking…"; waiting -> "Too many wrong ${AppLock.word}s. Try again in ${Guard.describe(waitUntil - now)}."; note.isNotEmpty() -> note; else -> "Enter your ${AppLock.word}" },
                 fontSize = 14.sp, color = if (note.isNotEmpty() && !checking) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -496,17 +502,20 @@ fun LockScreen() {
                     Icon(Icons.Filled.Fingerprint, null); Text("  Use fingerprint")
                 }
             } else {
-            Box(Modifier.height(64.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.height(if (short) 44.dp else 64.dp), contentAlignment = Alignment.Center) {
                 if (checking) CircularProgressIndicator(Modifier.size(28.dp))
                 else Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     repeat(maxOf(len, pin.length)) { i -> Box(Modifier.size(14.dp).clip(CircleShape).background(if (i < pin.length) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant)) }
                 }
             }
+            }
+        }
+        val pad: @Composable ColumnScope.() -> Unit = {
             val keys = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "bio", "0", "del")
             keys.chunked(3).forEach { row ->
-                Row(horizontalArrangement = Arrangement.spacedBy(20.dp), modifier = Modifier.padding(vertical = 8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(20.dp), modifier = Modifier.padding(vertical = if (short) 4.dp else 8.dp)) {
                     row.forEach { k ->
-                        Box(Modifier.size(72.dp).clip(CircleShape).background(if (k == "bio" && !bio) androidx.compose.ui.graphics.Color.Transparent else MaterialTheme.colorScheme.surfaceVariant)
+                        Box(Modifier.size(if (short) 56.dp else 72.dp).clip(CircleShape).background(if (k == "bio" && !bio) androidx.compose.ui.graphics.Color.Transparent else MaterialTheme.colorScheme.surfaceVariant)
                             .clickable(enabled = !waiting && !checking && !(k == "bio" && !bio)) {
                                 when (k) {
                                     "del" -> pin = pin.dropLast(1)
@@ -524,10 +533,18 @@ fun LockScreen() {
                     }
                 }
             }
-            }
+        }
+        val foot: @Composable ColumnScope.() -> Unit = {
             if (AppLock.presenceOn && !keyLost) Text("Fingerprint step is on: the phone asks for your fingerprint or screen lock, then your ${AppLock.word} is tried.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.padding(top = 12.dp))
             if (keyLost) OutlinedButton(onClick = { eraseAsk = true }, modifier = Modifier.padding(top = 12.dp)) { Text("Erase and start again") }
-            Text("Downloads carry on while Swarm Pro is locked.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 16.dp))
+            Text("Downloads carry on while Swarm Pro is locked.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = if (short) 8.dp else 16.dp))
+        }
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = room).padding(if (short) 12.dp else 24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+            if (beside) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).padding(end = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) { head(); foot() }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) { pad() }
+            } else { head(); if (!password) pad(); foot() }
+        }
         }
     }
     if (eraseAsk) uk.jj.swarm.ui.ChoiceDialog("Erase and start again?", "Cancel", "Erase", { eraseAsk = false }, { eraseAsk = false; scope.launch { withContext(Dispatchers.Default) { AppLock.eraseAll() } } }) {

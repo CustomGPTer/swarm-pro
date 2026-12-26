@@ -115,6 +115,8 @@ object WebFetcher {
                         } catch (e: Exception) { finish() }
                     }
                     w.webViewClient = object : WebViewClient() {
+                        // The page crashed. Left unanswered, Android closes the whole app with it, downloads and all.
+                        override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean { finish(); return true }
                         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
                             !active() || !WebPolicy.secureUrl(request.url.toString())
                         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =

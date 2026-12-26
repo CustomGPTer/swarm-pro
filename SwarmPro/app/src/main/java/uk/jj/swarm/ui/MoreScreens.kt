@@ -563,6 +563,12 @@ fun BrowserScreen(nav: NavHostController) {
                     Ui.incoming.compareAndSet(null, Ui.Incoming(target, null, "Browser", origin))
                 }
                 webViewClient = object : WebViewClient() {
+                    // The page crashed, or Android ended it to free memory. Left unanswered, Android closes the whole app with it.
+                    override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                        loading = false
+                        gate = "This page stopped working. Swarm Pro and your downloads are fine."
+                        return true
+                    }
                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                         if (!current()) return true
                         val u = request.url.toString()

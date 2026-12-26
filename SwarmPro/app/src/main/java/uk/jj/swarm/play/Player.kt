@@ -332,6 +332,11 @@ class PlayerActivity : ComponentActivity() {
         finish()
     }
 
+    /** The screen stays on while a video plays, or is waiting for more of it to arrive, and may go off as usual once it is paused. */
+    private fun stayAwake(on: Boolean) {
+        if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
     override fun onResume() {
         super.onResume()
         if (MediaPrivacy.blocked) closeImmediately()
@@ -381,7 +386,6 @@ class PlayerActivity : ComponentActivity() {
         view.setShowNextButton(false); view.setShowPreviousButton(false)
         view.setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
         view.controllerShowTimeoutMs = 3500
-        view.keepScreenOn = true
         setContentView(view)
 
         // Status line under the spinner: says what is being waited for.
@@ -397,6 +401,11 @@ class PlayerActivity : ComponentActivity() {
         ui.post(statusTick)
 
         p.addListener(object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) {
+                if (switched || !events.containsAny(Player.EVENT_PLAY_WHEN_READY_CHANGED, Player.EVENT_PLAYBACK_STATE_CHANGED)) return
+                val busy = player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_BUFFERING
+                if (busy || !player.playWhenReady) stayAwake(player.playWhenReady)
+            }
             override fun onPlayerError(error: PlaybackException) {
                 if (isFinishing || player !== p) return
                 // Swarm Pro 1.3: a type or codec the main player can't handle goes to the built-in all-formats engine.
@@ -489,6 +498,7 @@ class PlayerActivity : ComponentActivity() {
 
     /** The "Can't play" message. Private files never leave Swarm Pro. */
     private fun cantPlay(message: String) {
+        stayAwake(false)
         if (isFinishing) return
         val isContent = path.startsWith("content://")
         val b = AlertDialog.Builder(this)
@@ -511,6 +521,7 @@ class PlayerActivity : ComponentActivity() {
         val v = AllFormatsPlayer(this, title, Prefs.lockOn, object : AllFormatsPlayer.Callbacks {
             override fun ended() { Db.get(this@PlayerActivity).savePosition(path, 0, vlc?.duration ?: 0); finish() }
             override fun failed(message: String) { cantPlay(message) }
+            override fun playing(on: Boolean) = stayAwake(on)
         })
         vlc = v
         setContentView(v.root)

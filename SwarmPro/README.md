@@ -1,4 +1,4 @@
-# Swarm Pro 1.9.1 for Android
+# Swarm Pro 1.9.2 for Android
 
 Swarm Pro by Jonathan Jackson – torusapps.com is a BitTorrent client for ARM64 devices running Android 10 or later. The Android application ID is `uk.jj.swarmpro`. See [security and privacy](../SECURITY.md) for storage, sharing, erasure and network limits.
 
