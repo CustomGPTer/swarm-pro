@@ -43,7 +43,13 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
     override fun onConfigure(db: SQLiteDatabase) {
         db.enableWriteAheadLogging()
         // Deleted rows are overwritten, not just marked free, so a deleted torrent's name can't be read back later.
-        try { if (android.os.Build.VERSION.SDK_INT >= 30) db.execPerConnectionSQL("PRAGMA secure_delete=ON", null) else db.rawQuery("PRAGMA secure_delete=ON", null).use { it.moveToFirst() } } catch (e: Exception) { }
+        // 1.9.5: set on the main connection, which makes every change. The transaction makes sure of that connection.
+        // As a per-connection setting it returned a row, and Android 11 and 12 then refused every other connection, so
+        // opening Settings or the DHT tab closed the app.
+        try {
+            db.beginTransactionNonExclusive()
+            try { db.rawQuery("PRAGMA secure_delete=ON", null).use { it.moveToFirst() }; db.setTransactionSuccessful() } finally { db.endTransaction() }
+        } catch (e: Exception) { android.util.Log.w("SwarmPro", "secure delete", e) }
     }
 
     /**
