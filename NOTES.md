@@ -1,7 +1,9 @@
-Swarm Pro 1.9.2
+Swarm Pro 1.9.3
 
-- The PIN pad can be reached on a short screen: with the phone sideways, in split screen or with a large display size. Before, the lower keys were off the bottom, so Swarm Pro couldn't be unlocked.
-- The screen can turn off as usual while a video is paused.
-- A web page that crashes in the browser or a search no longer closes Swarm Pro. Downloads carry on.
+- **New downloads always stay private.** Everything new is saved inside Swarm Pro, encrypted as it arrives. The option to save to a public folder has gone, and Copy out and Move out still put a file in your gallery.
+- Transfers saved in a public folder by an earlier version are paused. Tap Review older downloads in Settings, then Copy inside, to carry on with them. The original files are left where they are.
+- New: Review shared storage, in Settings, checks the folders earlier versions used and removes empty Swarm Pro folders. Your files are left alone.
+- Create and seed now shares a private encrypted copy, so allow room for it. The .torrent file stays inside Swarm Pro until you copy it out to Downloads.
+- The watch folder only reads .torrent files now. The originals stay where you put them, and the folder has to exist already.
 
-Installs over the earlier version and keeps everything.
+Installs over the earlier version and keeps your lock, vault, downloads and settings.
