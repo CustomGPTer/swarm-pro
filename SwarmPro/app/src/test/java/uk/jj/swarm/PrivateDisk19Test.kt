@@ -276,17 +276,22 @@ class PrivateDisk19Test {
         } finally { Crypto.testChipBroken = false }
     }
 
-    @Test fun unrelatedPathsPassThroughAndOldExternalPrivateWritesStop() {
+    @Test fun nonPrivateWritesAndNativeDeletesFailClosed() {
         val publicDir = Files.createTempDirectory("public-folder").toFile()
         try {
             val outside = File(publicDir, "shared")
-            assertEquals(-1L, open(outside))
+            assertTrue(runCatching { open(outside) }.isFailure)
             assertFalse(outside.exists())
             outside.writeText("shared")
-            assertEquals(-1L, open(outside, 1))
+            assertTrue(runCatching { open(outside, 1) }.isFailure)
+            assertEquals(-1L, open(outside, 0))
+            val parts = File(publicDir, ".test.parts").apply { writeText("original") }
+            assertTrue(runCatching { open(parts, 3) }.isFailure)
+            assertTrue(runCatching { PrivateDisk.moveNative(path(outside),path(parts),0) }.isFailure)
+            assertEquals("original", parts.readText())
             assertNull(PrivateDisk.destroy(outside))
             assertEquals("shared", outside.readText())
-            assertEquals(-1L, open(File(ctx.filesDir, "DownloadsOther/file"), 2))
+            assertTrue(runCatching { open(File(ctx.filesDir, "DownloadsOther/file"), 2) }.isFailure)
             val old = Store.oldPrivateRoot(ctx)
             if (old != null) {
                 val legacy = File(old, "old")

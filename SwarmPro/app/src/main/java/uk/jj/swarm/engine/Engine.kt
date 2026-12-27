@@ -42,6 +42,10 @@ import org.libtorrent4j.swig.ip_filter
 import org.libtorrent4j.swig.libtorrent
 import org.libtorrent4j.swig.settings_pack
 import uk.jj.swarm.Db
+import uk.jj.swarm.SharedStorage
+import uk.jj.swarm.Store
+import uk.jj.swarm.MediaPrivacy
+import uk.jj.swarm.secure.SecureFiles
 import uk.jj.swarm.Kind
 import uk.jj.swarm.Magnet
 import uk.jj.swarm.Prefs
@@ -368,20 +372,22 @@ object Engine {
         return sp
     }
 
-    fun baseDir(): File {
-        // Private by default: inside Swarm's own storage, out of sight of the gallery and other apps.
-        if (Prefs.privateDownloads) return uk.jj.swarm.Store.privateRoot(app)
-        val f = File(Prefs.baseDir)
-        if (canWrite(f)) return f
-        return uk.jj.swarm.Store.privateRoot(app)
+    fun baseDir(): File = Store.privateRoot(app)
+
+    // A session can run without a UI (including at boot). Enforce this here too.
+    private fun submit(params: AddTorrentParams) {
+        check(TransferStorage.permits(app, params)) { "Transfer requires private storage" }
+        handle().asyncAddTorrent(params)
     }
 
-    fun usingFallbackDir(): Boolean = !canWrite(File(Prefs.baseDir))
-
-    private fun canWrite(dir: File): Boolean = try {
-        dir.mkdirs()
-        val t = File(dir, ".swarm-write-test"); t.writeText("x"); t.delete(); true
-    } catch (e: Exception) { false }
+    private val held = ConcurrentHashMap.newKeySet<String>()
+    val heldCount = MutableStateFlow(0)
+    private fun hold(row: TRow) {
+        row.userPaused = true
+        db.saveTorrent(row)
+        held.add(row.hash)
+        heldCount.value = held.size
+    }
 
     // ------------------------------------------------------------------ adding
 
@@ -443,7 +449,7 @@ object Engine {
             choose(hash, only)
             protectFileSelection(p, pendingFiles[hash], db.goneFiles(hash).keys)
             uk.jj.swarm.secure.SecureFiles.writeText(app, File(resumeDir, "$hash.magnet"), uri.trim())
-            handle().asyncAddTorrent(p)
+            submit(p)
             hadWork = true
             TorrentService.sync(app, true)
             hash
@@ -458,19 +464,32 @@ object Engine {
             addNote = null
             val p = AddTorrentParams()
             p.torrentInfo = ti
+            p.infoHashes = ti.infoHashes()
             var sorted = false
-            if (seedFrom != null) { p.savePath = seedFrom.absolutePath; sorted = true }
-            else if (Prefs.autoSort) { p.savePath = File(baseDir(), folderFor(ti)).apply { mkdirs() }.absolutePath; sorted = true }
+            if (seedFrom != null) {
+                require(TransferStorage.privatePath(app, seedFrom))
+                p.savePath = seedFrom.absolutePath
+                sorted = true
+            }
+            else if (Prefs.autoSort) { p.savePath = TransferStorage.child(baseDir(), folderFor(ti)).apply { mkdirs() }.absolutePath; sorted = true }
             else { p.savePath = baseDir().absolutePath; sorted = true }
             if (allowPublicTrackers && Prefs.addTrackers && !ti.isPrivate) p.trackers = (p.trackers + Prefs.trackerList()).distinct()
             if (Prefs.sequentialDefault) p.flags = p.flags.or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
             val row = TRow(hash, ti.name() ?: hash, System.currentTimeMillis(), false, false, seedFrom != null, sorted, false, source)
-            if (!registerNew(row)) return hash
-            db.saveTorrent(row)
+            if (!registerNew(row)) return if (seedFrom == null) hash else null
+            try {
+                // Record the private path before starting. A crash must never re-add a
+                // created torrent in a different folder and download a second copy.
+                if (seedFrom != null) SecureFiles.write(app, File(resumeDir, "$hash.resume"), AddTorrentParams.writeResumeDataBuf(p))
+                SecureFiles.write(app, File(resumeDir, "$hash.torrent"), bytes)
+                db.saveTorrent(row)
+            } catch (t: Throwable) {
+                reg.remove(hash, row)
+                throw t
+            }
             choose(hash, only)
             protectFileSelection(p, pendingFiles[hash], db.goneFiles(hash).keys)
-            uk.jj.swarm.secure.SecureFiles.write(app, File(resumeDir, "$hash.torrent"), bytes)
-            handle().asyncAddTorrent(p)
+            submit(p)
             hadWork = true
             TorrentService.sync(app, true)
             hash
@@ -493,7 +512,7 @@ object Engine {
         return AddTorrentParams(sp)
     }
 
-    private fun wanted(r: TRow) = !r.userPaused && !(r.completed && (r.seedDone || BackgroundTransfers.bootOnly))
+    private fun wanted(r: TRow) = r.hash !in held && !r.userPaused && !(r.completed && (r.seedDone || BackgroundTransfers.bootOnly))
 
     private fun restore() {
         for (r in db.torrents()) reg[r.hash] = r
@@ -514,7 +533,13 @@ object Engine {
                     mf.exists() -> AddTorrentParams.parseMagnetUri(uk.jj.swarm.secure.SecureFiles.readText(app, mf)).apply {
                         savePath = baseDir().absolutePath
                     }
-                    else -> continue
+                    else -> { hold(r); continue }
+                }
+                if ((rf.exists() && params.infoHashes.best.toHex() != r.hash && params.torrentInfo?.infoHash()?.toHex() != r.hash) ||
+                    !TransferStorage.permits(app, params, renamed[r.hash].orEmpty()) ||
+                    (!rf.exists() && r.source == "Created")) {
+                    hold(r)
+                    continue
                 }
                 // The database records the user's most recent choice even when a process
                 // died before libtorrent could write matching fast-resume flags.
@@ -522,8 +547,12 @@ object Engine {
                 if (!wanted(r)) params.flags = params.flags.and_(TorrentFlags.AUTO_MANAGED.inv()).or_(TorrentFlags.PAUSED)
                 if (stopping || Prefs.recoveryRequired || BackgroundTransfers.stopped()) return
                 restoring.add(r.hash)
-                handle().asyncAddTorrent(params)
-            } catch (t: Throwable) { restoring.remove(r.hash); Log.w(TAG, "restore ${r.hash}", t) }
+                submit(params)
+            } catch (t: Throwable) {
+                restoring.remove(r.hash)
+                hold(r)
+                Log.w(TAG, "Transfer needs review")
+            }
         }
         if (reg.values.any(::wanted)) { hadWork = true; TorrentService.sync(app, true) }
     }
@@ -625,21 +654,12 @@ object Engine {
     /** The message to show after adding a torrent: "Added to Torrents", or a note that it is a duplicate. */
     fun addedNote(): String = addNote?.also { addNote = null } ?: "Added to Torrents"
 
-    /** Adds any .torrent file saved in the watch folder, then renames it so it is only added once. */
     private fun scanWatchFolder() {
-        if (!Prefs.watchOn) return
-        val dir = File(Prefs.watchDir)
-        val files = try { dir.listFiles { f -> f.isFile && f.name.endsWith(".torrent", true) } } catch (t: Throwable) { null } ?: return
-        for (f in files.take(20)) {
-            try {
-                val bytes = f.readBytes()
-                val h = addTorrentBytes(bytes, "Watch folder")
-                // 1.7: an added .torrent is deleted (Swarm Pro keeps its own encrypted copy), so the public folder doesn't
-                // build up a list of everything you've added. One that couldn't be added is kept as .invalid to look at.
-                if (h != null) { if (!f.delete()) f.renameTo(File(dir, f.name + ".added")) else uk.jj.swarm.Store.unindex(app, listOf(f.absolutePath)) }
-                else f.renameTo(File(dir, f.name + ".invalid"))
-                if (h != null) uk.jj.swarm.Ui.say("Added from your watch folder: ${f.nameWithoutExtension}")
-            } catch (t: Throwable) { Log.w(TAG, "watch folder", t) }
+        SharedStorage.scan { bytes ->
+            if (runCatching { TorrentInfo.bdecode(bytes) }.isFailure) return@scan true
+            val added = addTorrentBytes(bytes, "Watch folder") != null
+            if (added) uk.jj.swarm.Ui.say("Added from your watch folder")
+            added
         }
     }
 
@@ -711,7 +731,7 @@ object Engine {
                     if (Prefs.wifiOnly && Net.metered) "Waiting for Wi-Fi" else "Mobile data limit reached for this month"
                 Prefs.batterySaver > 0 && !Power.charging && Power.level < Prefs.batterySaver -> "Battery saver: below ${Prefs.batterySaver}%"
                 Prefs.chargingOnly && !Power.charging -> "Waiting for charger"
-                Prefs.minFreeMb > 0 && reg.values.any { !it.completed && !it.userPaused } && freeBytes() < Prefs.minFreeMb * 1024L * 1024L ->
+                Prefs.minFreeMb > 0 && reg.values.any { it.hash !in held && !it.completed && !it.userPaused } && freeBytes() < Prefs.minFreeMb * 1024L * 1024L ->
                     "Storage almost full: paused with less than ${Fmt.size(Prefs.minFreeMb * 1024L * 1024L)} free"
                 Prefs.schedOn && !inWindow() -> "Outside scheduled hours (${Prefs.schedStart}:00–${Prefs.schedEnd}:00)"
                 else -> null
@@ -764,6 +784,11 @@ object Engine {
         for (row in reg.values) {
             val h = find(row.hash)
             if (h == null) {
+                if (row.hash in held) {
+                    out += TItem(row.hash, row.name, TState.PAUSED, 0f, 0, 0, 0, 0, 0, 0, -1, 0, 0f,
+                        row.added, "Previous location", "Review older downloads in Settings", false, false, row.completed, 0, 0)
+                    continue
+                }
                 out += TItem(row.hash, row.name, TState.CHECKING, 0f, 0, 0, 0, 0, 0, 0, -1, 0, 0f, row.added, "", null, false, false, row.completed, 0, 0)
                 continue
             }
@@ -848,7 +873,7 @@ object Engine {
         // Swarm Pro: take finished, done-seeding torrents off the list (files kept), if switched on.
         // Swarm Pro 1.4: finished private downloads are sealed into the vault (AutoSeal); those are left on the list until sealed.
         if (n % 10 == 3) try { uk.jj.swarm.AutoSeal.tick(app, reg.values.toList()) } catch (t: Throwable) { }
-        if (Prefs.autoRemove) for (r in reg.values.filter { it.completed && it.seedDone && !playing.containsKey(it.hash) && !uk.jj.swarm.AutoSeal.wants(app, it) }) { try { remove(r.hash, false) } catch (t: Throwable) { } }
+        if (Prefs.autoRemove) for (r in reg.values.filter { it.hash !in held && it.completed && it.seedDone && !playing.containsKey(it.hash) && !uk.jj.swarm.AutoSeal.wants(app, it) }) { try { remove(r.hash, false) } catch (t: Throwable) { } }
         val need = reg.values.any(::wanted)
         if (need) hadWork = true
         TorrentService.sync(app, need || Crawler.running.value)
@@ -870,8 +895,9 @@ object Engine {
                 if (ti != null) {
                     // A settings change must never move an existing private marker into shared storage.
                     val source = File(h.savePath())
-                    val root = if (uk.jj.swarm.Store.isPrivate(app, source)) baseDirPrivate() else File(Prefs.baseDir)
-                    val target = File(root, folderFor(ti)).apply { mkdirs() }
+                    check(TransferStorage.privatePath(app, source))
+                    val root = baseDir()
+                    val target = TransferStorage.child(root, folderFor(ti)).apply { mkdirs() }
                     if (File(h.savePath()).absolutePath != target.absolutePath) h.moveStorage(target.absolutePath)
                 }
             }
@@ -931,16 +957,6 @@ object Engine {
     }
 
     /**
-     * Waits for a file to finish moving (libtorrent moves files in the background), and for the torrent to have
-     * noted its new place.
-     */
-    private fun waitMoved(from: File, to: File, secs: Int): Boolean {
-        var waited = 0
-        while (waited < secs * 10) { if (to.exists() && !from.exists()) return true; Thread.sleep(100); waited++ }
-        return to.exists() && !from.exists()
-    }
-
-    /**
      * Adds one file of a torrent to the phone's gallery (Movies/Swarm, Music/Swarm or Pictures/Swarm).
      * A protected file is exported and removed from the transfer. Returns the new place, or null.
      */
@@ -961,37 +977,7 @@ object Engine {
             }
             return out
         }
-        val dir = uk.jj.swarm.Store.galleryDir(from.name).apply { mkdirs() }
-        val to = uk.jj.swarm.Store.freeName(dir, from.name)
-        h.renameFile(index, to.absolutePath)
-        if (!waitMoved(from, to, 600)) return null
-        renamed.getOrPut(hash) { ConcurrentHashMap() }[index] = to.absolutePath
-        db.setMoved(hash, index, fs.filePath(index), to.absolutePath)
-        db.movePath(from.absolutePath, to.absolutePath)
-        uk.jj.swarm.Store.scan(app, listOf(to.absolutePath))
-        uk.jj.swarm.Store.pruneEmpty(app, from.parentFile)
-        return to
-    }
-
-    /** Takes a file out of the gallery into Swarm's private storage (back where it was, when it came from there). */
-    fun toPrivate(hash: String, index: Int): File? {
-        val h = find(hash) ?: return null
-        val ti = h.torrentFile() ?: return null
-        val fs = ti.files()
-        val from = abs(h, fs, index)
-        if (!from.exists()) return null
-        val back = fs.filePath(index).takeIf { !it.startsWith("/") } ?: from.name
-        val savePrivate = uk.jj.swarm.Store.isPrivate(app, File(h.savePath()))
-        // A torrent saved in a public folder keeps its other files there; this one alone moves into private storage.
-        val dest = if (savePrivate) File(h.savePath(), back) else uk.jj.swarm.Store.freeName(File(baseDirPrivate(), back).parentFile!!.apply { mkdirs() }, File(back).name)
-        h.renameFile(index, if (savePrivate) back else dest.absolutePath)
-        if (!waitMoved(from, dest, 600)) return null
-        if (savePrivate) { renamed[hash]?.remove(index); db.forgetOrigin(hash, index) }
-        else { renamed.getOrPut(hash) { ConcurrentHashMap() }[index] = dest.absolutePath; db.setMoved(hash, index, back, dest.absolutePath) }
-        db.movePath(from.absolutePath, dest.absolutePath)
-        uk.jj.swarm.Store.unindex(app, listOf(from.absolutePath))
-        uk.jj.swarm.Store.pruneEmpty(app, from.parentFile)
-        return dest
+        return null // A native handle never targets shared storage.
     }
 
     /**
@@ -1024,32 +1010,62 @@ object Engine {
         return left
     }
 
-    private fun baseDirPrivate(): File = uk.jj.swarm.Store.privateRoot(app)
-
-    /**
-     * Moves every torrent kept in a public folder (such as Download/Swarm) into Swarm's private storage and takes its
-     * files out of the gallery. Files you added to the gallery yourself stay there. Returns how many torrents moved.
-     */
-    fun makeAllPrivate(): Int {
-        var n = 0
-        val oldBase = File(Prefs.baseDir).absolutePath
-        for (row in reg.values) {
-            val h = find(row.hash) ?: continue
-            val save = h.savePath() ?: continue
-            if (uk.jj.swarm.Store.isPrivate(app, File(save))) continue
-            val rel = if (save.startsWith(oldBase)) save.removePrefix(oldBase).trimStart('/') else File(save).name
-            val target = File(baseDirPrivate(), rel).apply { mkdirs() }
-            val before = allFiles(row.hash).filter { it.absolutePath.startsWith(save) }.map { it.absolutePath }
-            h.moveStorage(target.absolutePath)
-            // The gallery forgets them once they have moved.
-            Thread { var w = 0; while (w < 600 && before.any { File(it).exists() }) { Thread.sleep(500); w++ }; uk.jj.swarm.Store.unindex(app, before); before.filter { !File(it).exists() && File(it.replaceFirst(save, target.absolutePath)).isFile }
-                .forEach { db.movePath(it, it.replaceFirst(save, target.absolutePath)) }; uk.jj.swarm.Store.pruneEmpty(app, File(save)) }.start()
-            n++
-        }
-        return n
+    /** Explicit copy-in. Rebuild the handle from metadata, never from external
+     * resume paths, verified piece flags or old absolute rename overrides. */
+    private val importing = java.util.concurrent.atomic.AtomicBoolean()
+    fun importHeld(): Int {
+        if (!importing.compareAndSet(false, true)) return 0
+        val epoch = MediaPrivacy.generation
+        fun active() = !MediaPrivacy.blocked && !stopping && epoch == MediaPrivacy.generation
+        var count = 0
+        try {
+            for (hash in held.toList()) {
+                if (!active()) break
+                val row = reg[hash] ?: continue
+                var pending: File? = null
+                try {
+                    val record = File(resumeDir, "$hash.resume")
+                    val previous = paramsFromResume(SecureFiles.read(app, record))
+                    val ti = previous.torrentInfo ?: continue
+                    require(ti.infoHash().toHex() == hash || ti.infoHashes().best.toHex() == hash)
+                    val moves = previous.swig().get_renamed_files().toMap().mapValues { (_, path) ->
+                        if (File(path).isAbsolute) path else TransferStorage.child(File(previous.savePath), path).absolutePath
+                    } + renamed[hash].orEmpty()
+                    val gone = db.goneFiles(hash).keys
+                    val dir = TransferStorage.snapshot(app, ti, File(previous.savePath), moves, gone, active = ::active)
+                    pending = dir
+                    val params = AddTorrentParams().apply {
+                        torrentInfo = ti
+                        infoHashes = ti.infoHashes()
+                        savePath = dir.absolutePath
+                        trackers = previous.trackers
+                        filePriorities(previous.filePriorities())
+                        flags = flags.and_(TorrentFlags.AUTO_MANAGED.inv()).or_(TorrentFlags.PAUSED)
+                    }
+                    protectFileSelection(params, pendingFiles[hash], gone)
+                    check(TransferStorage.permits(app, params))
+                    synchronized(held) {
+                        check(active() && hash in held && reg[hash] === row)
+                        row.userPaused = true
+                        row.sorted = true
+                        db.saveTorrent(row)
+                        SecureFiles.write(app, record, AddTorrentParams.writeResumeDataBuf(params))
+                        pending = null
+                        db.clearMovedPaths(hash)
+                        renamed.remove(hash)
+                        submit(params)
+                        held.remove(hash)
+                        heldCount.value = held.size
+                        count++
+                    }
+                } catch (_: Exception) {
+                    pending?.let { TransferStorage.discard(app, it) }
+                }
+            }
+        } finally { importing.set(false) }
+        return count
     }
 
-    /** True when a torrent is saved in Swarm Pro's private storage. */
     fun isPrivate(hash: String): Boolean = try { find(hash)?.savePath()?.let { uk.jj.swarm.Store.isPrivate(app, File(it)) } ?: false } catch (t: Throwable) { false }
 
     /**
@@ -1119,51 +1135,29 @@ object Engine {
     /** How many torrents and loose files are still in the private folder 1.1.3 and earlier used (visible to a computer over USB). */
     fun oldPrivateCount(): Int {
         val old = uk.jj.swarm.Store.oldPrivateRoot(app)?.takeIf { it.isDirectory } ?: return 0
-        return old.walkTopDown().count { it.isFile && it.name != ".nomedia" && !it.name.endsWith(".parts") }
+        return old.walkTopDown().onEnter { !java.nio.file.Files.isSymbolicLink(it.toPath()) }.count { it.isFile && it.name != ".nomedia" && !it.name.endsWith(".parts") }
     }
 
-    /**
-     * Swarm Pro 1.2: moves private downloads out of the folder 1.1.3 and earlier used (Android/data/…, which a computer
-     * plugged in by USB can see) into Swarm Pro's internal storage, which nothing else can see. Torrents keep downloading
-     * and sharing while they move. Returns how many torrents and loose files are moving.
-     */
+    /** Old external transfers stay held until their own explicit copy-in. Only
+     * untracked legacy files may be moved and verified here. */
     fun movePrivateInside(): Int {
-        val old = uk.jj.swarm.Store.oldPrivateRoot(app)?.takeIf { it.isDirectory } ?: return 0
-        val oldPath = old.absolutePath
-        val new = uk.jj.swarm.Store.privateRoot(app)
-        var n = 0
-        for (row in reg.values) {
-            val h = find(row.hash) ?: continue
-            val save = h.savePath() ?: continue
-            // Single files of this torrent moved into the old private folder on their own (made private from a public torrent).
-            renamed[row.hash]?.forEach { (idx, now) ->
-                if (now.startsWith(oldPath)) {
-                    val to = File(new, now.removePrefix(oldPath).trimStart('/'))
-                    to.parentFile?.mkdirs()
-                    h.renameFile(idx, to.absolutePath)
-                    if (waitMoved(File(now), to, 600)) {
-                        renamed[row.hash]?.set(idx, to.absolutePath)
-                        val ti = h.torrentFile()
-                        if (ti != null) db.setMoved(row.hash, idx, ti.files().filePath(idx), to.absolutePath)
-                        db.movePath(now, to.absolutePath); n++
-                    }
-                }
+        if (!ready.value || held.isNotEmpty() || importing.get()) return 0
+        val old = Store.oldPrivateRoot(app)?.takeIf { it.isDirectory } ?: return 0
+        val root = baseDir()
+        var count = 0
+        val epoch = MediaPrivacy.generation
+        for (f in old.walkTopDown().onEnter { !java.nio.file.Files.isSymbolicLink(it.toPath()) }) {
+            if (MediaPrivacy.blocked || epoch != MediaPrivacy.generation || stopping) break
+            if (f.name == ".nomedia" || f.name.endsWith(".parts") ||
+                !java.nio.file.Files.isRegularFile(f.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
+            val dest = TransferStorage.child(root, f.relativeTo(old).path)
+            val to = Store.freeName(checkNotNull(dest.parentFile), dest.name)
+            if (TransferStorage.privatePath(app, to) && Store.moveLoose(app, f, to)) {
+                Store.pruneEmpty(app, f.parentFile)
+                count++
             }
-            if (!save.startsWith(oldPath)) continue
-            val target = File(new, save.removePrefix(oldPath).trimStart('/')).apply { mkdirs() }
-            val before = allFiles(row.hash).filter { it.absolutePath.startsWith(save) }.map { it.absolutePath }
-            h.moveStorage(target.absolutePath)
-            Thread { var w = 0; while (w < 1200 && before.any { File(it).exists() }) { Thread.sleep(500); w++ }; before.filter { !File(it).exists() && File(it.replaceFirst(save, target.absolutePath)).isFile }
-                .forEach { db.movePath(it, it.replaceFirst(save, target.absolutePath)) }; uk.jj.swarm.Store.pruneEmpty(app, File(save)) }.start()
-            n++
         }
-        // Files left there by torrents removed earlier.
-        val known = reg.keys.flatMap { allFiles(it) }.map { it.absolutePath }.toSet()
-        for (f in old.walkTopDown().filter { it.isFile && it.name != ".nomedia" && !it.name.endsWith(".parts") && it.absolutePath !in known }.toList()) {
-            val to = uk.jj.swarm.Store.freeName(File(new, f.parentFile!!.absolutePath.removePrefix(oldPath).trimStart('/')).apply { mkdirs() }, f.name)
-            if (uk.jj.swarm.Store.moveLoose(app, f, to)) { uk.jj.swarm.Store.pruneEmpty(app, f.parentFile); n++ }
-        }
-        return n
+        return count
     }
 
     fun saveState() { try { uk.jj.swarm.secure.SecureFiles.write(app, File(app.filesDir, "session.state"), sm.saveState()) } catch (t: Throwable) { } }
@@ -1200,6 +1194,10 @@ object Engine {
     fun pause(hash: String) { val r = reg[hash] ?: return; r.userPaused = true; db.saveTorrent(r) }
 
     fun resume(hash: String) {
+        if (hash in held) {
+            uk.jj.swarm.Ui.say("Review older downloads in Settings before resuming.")
+            return
+        }
         val r = reg[hash] ?: return
         r.userPaused = false
         if (r.completed && r.seedDone) { r.seedDone = false; r.forceSeed = true }
@@ -1210,7 +1208,7 @@ object Engine {
     }
 
     fun pauseAll() { for (r in reg.values) if (!r.completed) { r.userPaused = true; db.saveTorrent(r) } }
-    fun resumeAll() { for (r in reg.values) if (r.userPaused) { r.userPaused = false; db.saveTorrent(r) }; TorrentService.sync(app, true) }
+    fun resumeAll() { for (r in reg.values) if (r.userPaused && r.hash !in held) { r.userPaused = false; db.saveTorrent(r) }; TorrentService.sync(app, true) }
 
     /** What a delete did: how many downloaded files it deleted, and any it could not delete. */
     data class Removed(val files: Int, val left: List<File>)
@@ -1224,6 +1222,14 @@ object Engine {
     fun remove(hash: String, deleteFiles: Boolean): Removed = removeSelection(hash, deleteFiles, null)
 
     private fun removeSelection(hash: String, deleteFiles: Boolean, single: File?): Removed {
+        synchronized(held) {
+            if (hash in held) {
+                // No removal of unchecked legacy data through stale save paths.
+                if (deleteFiles) return Removed(0, listOf(File(app.filesDir, "older downloads")))
+                held.remove(hash)
+                heldCount.value = held.size
+            }
+        }
         // When Swarm has just opened, torrents are still being put back into the session in the background. Wait for
         // this one (up to 15 seconds) so its files can be found, rather than taking it off the list and leaving them.
         var h = find(hash)
@@ -1518,10 +1524,13 @@ object Engine {
                 if (!peeking.add(hash)) return null
             }
             try {
+                // A metadata preview is never allowed to download payload.
                 p.savePath = File(app.cacheDir, "meta").apply { mkdirs() }.absolutePath
                 p.flags = p.flags.and_(TorrentFlags.AUTO_MANAGED.inv()).and_(TorrentFlags.PAUSED.inv()).or_(TorrentFlags.UPLOAD_MODE).or_(TorrentFlags.DEFAULT_DONT_DOWNLOAD)
                 synchronized(peeking) {
                     if (reg.containsKey(hash)) return find(hash)?.let { read(it) }
+                    check(File(p.savePath).canonicalFile == File(app.cacheDir.canonicalFile, "meta"))
+                    check(p.swig().get_renamed_files().isEmpty())
                     handle().asyncAddTorrent(p)
                 }
                 val end = System.currentTimeMillis() + seconds * 1000L
@@ -1548,17 +1557,44 @@ object Engine {
         return try { if (networkAllowed()) sm.dhtGetPeers(Sha1Hash.parseHex(hash), seconds).size else -1 } catch (t: Throwable) { -1 }
     }
 
-    /** Builds a .torrent for [src], saves it next to the source, and starts seeding it. Returns the magnet link. */
+    /** Create and seed an encrypted private snapshot. Never place metadata next to the source. */
     fun create(src: File, trackers: List<String>, privateFlag: Boolean, comment: String): String? {
-        return try {
+        val epoch = MediaPrivacy.generation
+        fun active() = !stopping && !MediaPrivacy.blocked && epoch == MediaPrivacy.generation
+        var staging: File? = null
+        var id: String? = null
+        try {
+            require(active() && SharedStorage.shared(src))
+            require(src.walkTopDown().onEnter { check(SharedStorage.shared(it)); true }
+                .onFail { _, e -> throw e }.all { SharedStorage.shared(it) && (it.isFile || it.isDirectory) })
             val b = TorrentBuilder().path(src).creator("Swarm Pro").comment(comment).setPrivate(privateFlag)
             trackers.forEachIndexed { i, t -> b.addTracker(t, i) }
             val bytes = b.generate().entry().bencode()
-            File(src.parentFile, src.name + ".torrent").writeBytes(bytes)
-            val hash = addTorrentBytes(bytes, "Created", src.parentFile) ?: return null
-            Magnet.build(hash, src.name, trackers)
-        } catch (t: Throwable) { Log.w(TAG, "create", t); null }
+            val ti = TorrentInfo.bdecode(bytes)
+            val hash = ti.infoHash().toHex()
+            if (has(hash)) return null
+            id = hash
+            val privateDir = TransferStorage.snapshot(app, ti, checkNotNull(src.parentFile), emptyMap(), emptySet(), src, ::active)
+            staging = privateDir
+            if (!active() || addTorrentBytes(bytes, "Created", privateDir) == null) return null
+            staging = null
+            return Magnet.build(hash, src.name, trackers)
+        } catch (_: Exception) { return null }
+        finally {
+            staging?.let { if (id == null || !has(id)) TransferStorage.discard(app, it) }
+        }
     }
+
+    fun copyCreatedTorrent(magnet: String): File? = runCatching {
+        val hash = checkNotNull(Magnet.hash(magnet))
+        val row = checkNotNull(reg[hash])
+        check(row.source == "Created" && !MediaPrivacy.blocked)
+        val bytes = SecureFiles.read(app, File(resumeDir, "$hash.torrent"))
+        try {
+            val name = row.name.take(100).replace('/', '_') + ".torrent"
+            uk.jj.swarm.SafeExport.write(app, Store.galleryDir(name), name, bytes.size.toLong()) { it.write(bytes) }
+        } finally { bytes.fill(0) }
+    }.getOrNull()
 
     fun registry(): List<TRow> = reg.values.toList()
 }

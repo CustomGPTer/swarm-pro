@@ -66,11 +66,11 @@ object Prefs {
     val dataCapMb get() = getI("dataCapMb", 0)
 
     // Storage
-    val defaultBase: String get() = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Swarm Pro").absolutePath
+    val defaultBase: String get() = File(File(Environment.getExternalStorageDirectory(), Environment.DIRECTORY_DOWNLOADS), "Swarm Pro").absolutePath
     val baseDir get() = getS("baseDir", defaultBase)
     val autoSort get() = getB("autoSort", true)
     /** Downloads are kept privately inside Swarm (hidden from the gallery and other apps) until added to the gallery. */
-    val privateDownloads get() = getB("privateDownloads", true)
+    val privateDownloads get() = true // Never honour a legacy public-storage switch.
     val port get() = getI("port", 0)
 
     // Behaviour
@@ -122,7 +122,7 @@ object Prefs {
     val minFreeMb get() = getI("minFreeMb", 1024)
     /** Swarm Pro: .torrent files saved into this folder are added by themselves. */
     val watchOn get() = getB("watchOn", false)
-    val watchDir get() = getS("watchDir", File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Torrents").absolutePath)
+    val watchDir get() = getS("watchDir", File(File(Environment.getExternalStorageDirectory(), Environment.DIRECTORY_DOWNLOADS), "Torrents").absolutePath)
     /** Swarm Pro: take a torrent off the list once it has finished seeding (files kept). */
     val autoRemove get() = getB("autoRemove", false)
     val safety get() = getB("safety", true)

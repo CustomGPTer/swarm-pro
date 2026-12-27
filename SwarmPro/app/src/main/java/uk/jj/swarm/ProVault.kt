@@ -50,7 +50,7 @@ object VaultActions {
     /** Into the gallery and out of Swarm Pro. Moving a private file ends its participation in the transfer. */
     fun moveOut(ctx: Context, file: File, hash: String?, index: Int): File? =
         if (hash != null && index >= 0) Engine.toGallery(hash, index)
-        else Store.freeName(Store.galleryDir(file.name).apply { mkdirs() }, file.name).takeIf { Store.moveLoose(ctx, file, it) }?.also { Store.scan(ctx, listOf(it.absolutePath)) }
+        else Store.freeName(Store.galleryDir(file.name), file.name).takeIf { Store.moveLoose(ctx, file, it) }?.also { Store.scan(ctx, listOf(it.absolutePath)) }
 
     fun vaultCopyOut(ctx: Context, item: Vault.Item, progress: (Long) -> Unit = {}): File? = try {
         Vault.export(ctx, item, Store.galleryDir(item.name), progress).also { Store.scan(ctx, listOf(it.absolutePath)) }
@@ -171,7 +171,7 @@ object VaultActions {
         uk.jj.swarm.secure.ExpiringShareProvider.revoke(ctx)
         return try {
             val dirs = listOfNotNull(File(ctx.applicationContext.cacheDir, "share"),
-                ctx.applicationContext.getExternalFilesDir(null)?.let { File(it, ".share") })
+                Store.legacyFiles(ctx.applicationContext)?.let { File(it, ".share") })
             dirs.map { !it.exists() || it.deleteRecursively() }.all { it }
         } catch (_: Throwable) { false }
     }

@@ -1,10 +1,16 @@
 # Swarm Pro security and privacy
 
-Swarm Pro 1.9.2 protects new private downloads on the phone. BitTorrent still allows other peers to receive pieces while a download is in progress or seeding. A VPN can change the address peers see, but peers still receive the data you send.
+Swarm Pro 1.9.3 protects new private downloads on the phone. BitTorrent still allows other peers to receive pieces while a download is in progress or seeding. A VPN can change the address peers see, but peers still receive the data you send.
+
+## Storage in 1.9.3
+
+Downloads, partial pieces and newly created torrents stay inside Swarm Pro. **Create and seed** makes a private encrypted copy of the selected content, so make sure you have room for the copy. The original stays where it was. Choose **Copy .torrent out to Downloads** to save a public copy of the metadata.
+
+A watch folder must already exist. Swarm Pro reads .torrent files without changing or removing them. The originals remain visible there. Settings offers **Review shared storage** to check earlier folders and clear empty standard Swarm Pro folders. Hidden files count as contents. Previous public transfers stay paused until you choose **Copy inside** under **Review older downloads**. Original files remain in place. Review them separately after verifying the copy. Resume to recheck and fetch any missing pieces.
 
 ## Private storage and App lock
 
-**Keep downloads private** is on by default. The ARM64 release encrypts the contents of new internal downloads as they arrive, including incomplete files and the torrent engine’s skipped-file pieces. The engine stores authenticated 16 KiB pages with AES-256-GCM. Each file has its own content key protected by a separate Android Keystore entry. Hardware protection depends on the phone. File names and sizes can still exist inside app storage.
+**All new downloads stay inside Swarm Pro.** An older setting or restored backup cannot switch downloads to public storage. The ARM64 release encrypts the contents of new internal downloads as they arrive, including incomplete files and the torrent engine’s skipped-file pieces. The engine stores authenticated 16 KiB pages with AES-256-GCM. Each file has its own content key protected by a separate Android Keystore entry. Hardware protection depends on the phone. File names and sizes can still exist inside app storage.
 
 **App lock** requires a PIN or password during first setup on new installations. Upgrades preserve your previous lock choice. The interface locks five seconds after the app goes out of sight. The torrent engine can still use the storage keys for background transfers. Enabling the lock also protects private history and restricts access to the vault. To disable it, empty the vault, verify your identity and confirm the warning.
 
@@ -12,7 +18,7 @@ The lock uses Argon2id and Android Keystore. There is no recovery code. Strong b
 
 **Vault sealing** adds protection tied to App lock. New vault items have separate Keystore entries. The default is to try sealing completed private downloads, even while locked. Sealing needs room for a second copy. Playback, low space or a failed cleanup can leave the original in place. Sealing can also wait for seeding to finish or be switched off. A sealed copy cannot seed from the vault. Check the vault and any cleanup warning before relying on that protection.
 
-**Upgrading** does not immediately convert every old file. Older internal downloads can remain unencrypted until a write migrates them or sealing succeeds. Earlier vault items may still use a shared key. Look in Settings for **Hide older private downloads from USB** and **Make older downloads private**. Review previous public folders and exports separately.
+**Upgrading** does not immediately convert every old file. Older internal downloads can remain unencrypted until a write migrates them or sealing succeeds. Earlier vault items may still use a shared key. Look in Settings for **Hide older private downloads from USB** and **Review older downloads**. Review previous public folders and exports separately.
 
 ## Deleting files and uninstalling
 
@@ -30,7 +36,7 @@ Neither key deletion nor an overwrite proves that all traces have disappeared fr
 
 ## Copies outside the app
 
-- **Public downloads and exports** are ordinary files. Copy out leaves the private original. Move out removes it after export. Other apps may read, index or back up the exported file. Public files, exports, manually saved backups and copies held by other people can survive private erase and uninstall.
+- **Previous public downloads and exports** are ordinary files. Copy out leaves the private original. Move out removes it after export. Other apps may read, index or back up the exported file. Public files, exports, manually saved backups and copies held by other people can survive private erase and uninstall.
 - **Interrupted exports** can leave hidden fragments in shared storage. The app uses private receipts to identify its own unfinished exports for cleanup. Earlier exports may have no receipt. Check **Review interrupted exports** in Settings if shown. Inspect hidden files ending in `.swarm-part` under the Swarm Pro folders in Movies, Music, Pictures and Download. Delete only fragments you recognise.
 - **Vault sharing** gives a receiving app read access for up to 30 minutes. Locking, restarting, sharing again or deleting the item can end access sooner. A recipient can keep or forward data already read.
 - **Casting** uses the Google Cast SDK and an unencrypted local HTTP stream. Use a trusted receiver and private Wi-Fi. Casting is unavailable with a VPN or proxy. Locking stops the stream, but a receiver can keep buffered data.

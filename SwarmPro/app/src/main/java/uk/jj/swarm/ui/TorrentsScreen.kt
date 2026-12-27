@@ -45,11 +45,9 @@ import uk.jj.swarm.Actions
 import uk.jj.swarm.Fmt
 import uk.jj.swarm.Prefs
 import uk.jj.swarm.Ui
-import uk.jj.swarm.askAllFiles
 import uk.jj.swarm.engine.Engine
 import uk.jj.swarm.engine.TItem
 import uk.jj.swarm.engine.TState
-import uk.jj.swarm.hasAllFiles
 
 @Composable
 fun TorrentsScreen(nav: NavHostController, openMenu: () -> Unit) {
@@ -74,10 +72,9 @@ fun TorrentsScreen(nav: NavHostController, openMenu: () -> Unit) {
     val selected = remember { mutableStateListOf<String>() }
     var addOpen by remember { mutableStateOf(false) }
     var deleteOpen by remember { mutableStateOf(false) }
-    var fallbackDir by remember { mutableStateOf(false) }
+    val held by Engine.heldCount.collectAsState()
     val update by uk.jj.swarm.Updater.available.collectAsState()
     LaunchedEffect(Unit) { try { uk.jj.swarm.Updater.check() } catch (e: Exception) { } }
-    LaunchedEffect(ready) { if (ready) fallbackDir = Engine.usingFallbackDir() && !hasAllFiles() }
 
     val downloading = all.filter { !it.completed }
     val complete = all.filter { it.completed }
@@ -111,7 +108,7 @@ fun TorrentsScreen(nav: NavHostController, openMenu: () -> Unit) {
         else if (blocked != null) Banner(blocked.orEmpty(), MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer)
         else if (vpnWarn && !vpnHidden) VpnNotice { vpnHidden = true }
         if (update != null) Banner("Update available: Swarm Pro ${update!!.first}", action = "Open") { try { ctx.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(update!!.second))) } catch (e: Exception) { } }
-        if (fallbackDir) Banner("Saving inside the app's own folder because file access is off.", action = "Allow") { askAllFiles(ctx) }
+        if (held > 0) Banner("Older transfers are paused to protect your files.", action = "Review") { nav.navigate("settings") }
 
         Row(Modifier.fillMaxWidth().padding(start = 22.dp, end = 12.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(when (sub) { 1 -> "Downloading (${downloading.size})"; 2 -> "Complete (${complete.size})"; else -> "Torrents (${all.size})" }, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp, modifier = Modifier.weight(1f).padding(vertical = 10.dp))

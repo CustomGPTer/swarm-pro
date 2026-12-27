@@ -144,21 +144,16 @@ class Release17Test {
         assertTrue("vpnUser" in Actions.BACKUP_SKIP)
     }
 
-    @Test fun theWatchFoldersOldAddedCopiesAreTidiedAwayOnce() {
-        val dir = File(ctx.cacheDir, "watch-test").apply { deleteRecursively(); mkdirs() }
-        Prefs.setS("watchDir", dir.absolutePath); Prefs.setBQuiet("watchTidied17", false)
+    @Test fun oldWatchFolderFilesAreNeverDeletedByName() {
+        val dir = File(ctx.cacheDir, "watch-test").apply { mkdirs() }
+        Prefs.setS("watchDir", dir.absolutePath)
         val added = File(dir, "Film.torrent.added").apply { writeText("d") }
-        val invalid = File(dir, "Broken.torrent.invalid").apply { writeText("x") }
-        val mine = File(dir, "notes.txt").apply { writeText("mine") }
-        WatchFolder.tidy(ctx)
-        assertFalse(added.exists()); assertTrue(invalid.exists()); assertTrue(mine.exists())
-        File(dir, "Later.torrent.added").writeText("d")
-        WatchFolder.tidy(ctx)   // only once
-        assertTrue(File(dir, "Later.torrent.added").exists())
+        SharedStorage.review(ctx, clean = true)
+        assertEquals("d", added.readText())
     }
 
     @Test fun legacyCopiesAreRemovedAndCacheIsNeverShared() {
-        val old = File(ctx.getExternalFilesDir(null), ".share").apply { mkdirs() }
+        val old = File(Store.legacyFiles(ctx), ".share").apply { mkdirs() }
         File(old, "Film.mkv").writeText("plain")
         val now = File(ctx.cacheDir, "share").apply { mkdirs() }
         File(now, "Song.mp3").writeText("plain")

@@ -80,6 +80,8 @@ class UiSmokeTest {
             assertTrue(Prefs.onboarded)
             rule.waitUntil(30000) { Engine.ready.value }
 
+            org.junit.Assert.assertFalse("Opening Torrents must not probe public storage",
+                java.io.File(Prefs.defaultBase).exists())
             // the five tabs
             Ui.tab.value = 1; rule.waitForIdle(); see("Latest from your sources"); see("sources switched on"); shot("03-search-start")
             Ui.tab.value = 2; rule.waitForIdle(); see("Your DHT index is empty so far."); see("0 torrents in your index"); shot("04-dht-empty")
@@ -188,7 +190,7 @@ class UiSmokeTest {
             go("browser", "Browser"); back()
             go("help", "The basics, in two minutes"); see("Torznab and Jackett"); see("The DHT tab"); see("Swarm Pro extras")
             rule.onNodeWithText("How to add a website as a source").performScrollTo().performClick(); see("Results page address"); see("https://example.org/search?q=test"); shot("18-help"); back()
-            go("settings", "How to use Swarm Pro"); see("VPN guard"); see("App lock"); see("History and settings"); see("Second speed limits"); back()
+            go("settings", "How to use Swarm Pro"); see("Downloads stay private"); see("Review shared storage"); see("VPN guard"); see("App lock"); see("History and settings"); see("Second speed limits"); back()
             go("stats", "Last 12 months"); see("Downloaded"); back()
             see("Torrents (0)")
             println("ALL SCREENS OPENED")

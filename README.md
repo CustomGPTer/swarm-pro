@@ -8,6 +8,12 @@
 
 <p align="center"><img src="screens/swarm-pro-1.webp" width="220" alt="Swarm Pro screen 1"> <img src="screens/swarm-pro-2.webp" width="220" alt="Swarm Pro screen 2"> <img src="screens/swarm-pro-3.webp" width="220" alt="Swarm Pro screen 3"></p>
 
+## Storage in 1.9.3
+
+Downloads, partial pieces and newly created torrents stay inside Swarm Pro. **Create and seed** makes a private encrypted copy of the selected content, so make sure you have room for the copy. The original stays where it was. Choose **Copy .torrent out to Downloads** to save a public copy of the metadata.
+
+A watch folder must already exist. Swarm Pro reads .torrent files without changing or removing them. The originals remain visible there. Settings offers **Review shared storage** to check earlier folders and clear empty standard Swarm Pro folders. Hidden files count as contents. Previous public transfers stay paused until you choose **Copy inside** under **Review older downloads**. Original files remain in place. Review them separately after verifying the copy. Resume to recheck and fetch any missing pieces.
+
 ## Open source
 
 Swarm Pro is free and open source under the [GNU GPL version 3](LICENSE), with the additional terms in [NOTICE](NOTICE). Anyone can read the code, check what it does and build it themselves.
@@ -32,17 +38,17 @@ Without a `keystore.properties` file the build is unsigned. Gradle packages the 
 
 ## About Swarm Pro
 
-Swarm Pro 1.9.2 is an Android BitTorrent client with VPN controls, encrypted private downloads, a vault, built-in media players and casting.
+Swarm Pro 1.9.3 is an Android BitTorrent client with VPN controls, encrypted private downloads, a vault, built-in media players and casting.
 
 ### What stays on your phone
 
-**Keep downloads private** is on by default. The ARM64 app encrypts new private file contents as they arrive, including incomplete pieces. They stay in app storage, outside the normal gallery. Older downloads may still be in their original format or location. Check Settings for migration options.
+**All new downloads stay inside Swarm Pro.** An older setting or restored backup cannot switch downloads to public storage. The ARM64 app encrypts new private file contents as they arrive, including incomplete pieces. They stay in app storage, outside the normal gallery. Older downloads may still be in their original format or location. Check Settings for migration options.
 
-**BitTorrent can upload pieces while you download**, even with App lock on. Peers can receive file contents and see a connecting IP address. Storage encryption does not stop this. Public downloads, exported files and saved backups can remain after uninstall. Sharing gives another app access and casting sends video over local Wi-Fi.
+**BitTorrent can upload pieces while you download**, even with App lock on. Peers can receive file contents and see a connecting IP address. Storage encryption does not stop this. Earlier public downloads, exported files and saved backups can remain after uninstall. Sharing gives another app access and casting sends video over local Wi-Fi.
 
 ### Deleting files
 
-- Removing a torrent leaves downloaded files in place by default. Choose **And downloaded files** to delete its tracked files, including any in public folders. Sealed vault items are separate.
+- Removing a torrent leaves downloaded files in place by default. Choose **And downloaded files** to delete its tracked files, except held older transfers, which require separate review. Sealed vault items are separate.
 - In Settings, **Erase all private data** stops transfers and removes private downloads, vault items, history, saved credentials and most settings. Review the warning, type `ERASE` and verify your identity if App lock is on. Follow any restart prompt and wait for **Private data erased**.
 - A normal uninstall that removes app data also removes app-private storage. Neither uninstall nor private erase recalls copies outside the app or guarantees that every physical flash cell has been wiped. See [what deletion covers](SECURITY.md#deleting-files-and-uninstalling).
 

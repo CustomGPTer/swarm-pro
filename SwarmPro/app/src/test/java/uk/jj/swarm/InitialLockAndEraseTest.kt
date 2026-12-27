@@ -56,12 +56,12 @@ class InitialLockAndEraseTest {
         assertTrue(Prefs.onboarded)
     }
 
-    @Test fun oldUserKeepsTheirChoiceOnMigrationAndEncryptedReload() {
+    @Test fun oldUserKeepsTheirLockButPublicDownloadPreferenceIsIgnored() {
         prepareExistingInstall(ctx)
         assertTrue(Prefs.setBChecked("privateDownloads", false))
         SecurePrefs.open(ctx, "swarm")
         assertFalse(Prefs.lockSetupRequired)
-        assertFalse(Prefs.privateDownloads)
+        assertTrue(Prefs.privateDownloads)
         assertTrue(Prefs.onboarded)
         assertFalse(Prefs.lockOn)
     }

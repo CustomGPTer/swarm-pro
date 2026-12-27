@@ -26,7 +26,7 @@ import javax.crypto.spec.SecretKeySpec
  * store indexed by the marker inode (stable during moves within Downloads).
  * Only the wrapped content key is persisted. A different Android Keystore key
  * protects every download, including skipped-file piece stores. Existing
- * downloads migrate before the next write. Public files use normal storage.
+ * downloads migrate before the next write. The native engine cannot write, move or delete outside Downloads.
  */
 object PrivateDisk {
     private const val PAGE = 16384
@@ -34,7 +34,6 @@ object PrivateDisk {
     private const val PREFIX = "swarm-pieces-19-"
     private lateinit var downloads: File
     private lateinit var base: File
-    private var legacy: File? = null
     private val cache = LinkedHashMap<String, ByteArray>(16, .75f, true)
     private val tests = HashMap<String, ByteArray>()
     private fun clearCache() { cache.values.forEach { it.fill(0) }; cache.clear() }
@@ -44,7 +43,6 @@ object PrivateDisk {
         if (::base.isInitialized && dir == base) return
         clearCache()
         downloads = File(root, "Downloads")
-        legacy = context.getExternalFilesDir(null)?.let { File(it, "Downloads").canonicalFile }
         base = dir
     }
     @JvmStatic private external fun installBridge(): Int
@@ -186,7 +184,8 @@ object PrivateDisk {
     }
 
     /** Stage a private import and validate every byte before its name becomes live. */
-    private fun verifiedCopy(from: File, dest: File) {
+    internal fun verifiedCopy(from: File, dest: File) {
+        require(Files.isRegularFile(from.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
         val size = from.length()
         val modified = from.lastModified()
         val id = inode(from)
@@ -222,10 +221,7 @@ object PrivateDisk {
         require(!inside(a,downloads) || internal(from))
         require(!inside(b,downloads) || internal(to))
         require(!Files.isSymbolicLink(a.toPath()) && !Files.isSymbolicLink(b.toPath()))
-        if (!internal(to)) {
-            check(!internal(from) && legacy?.let { inside(to,it) || inside(from,it) } != true)
-            return@synchronized 1
-        }
+        check(internal(to)) { "Native moves must end in private storage" }
         if (Files.notExists(from.toPath())) return@synchronized 3
         if (from == to) return@synchronized 0
         check(from.isFile && Files.notExists(to.toPath()))
@@ -256,7 +252,7 @@ object PrivateDisk {
         if (inside(raw, downloads)) check(internal(f)) { "Private path escaped its folder" }
         if (flags == 3) {
             require(f.name.endsWith(".parts"))
-            if (!internal(f)) return -1L
+            check(internal(f)) { "Refusing external piece deletion" }
             if (!f.exists()) return 0L
             when (destroy(f)) {
                 true -> return 0L
@@ -265,9 +261,8 @@ object PrivateDisk {
             }
         }
         if (!internal(f)) {
-            // Older app-external private folders must be moved inside before
-            // adding more data. Never write plaintext into them.
-            if (flags != 0 && legacy?.let { inside(f, it) } == true) error("Move older downloads inside first")
+            // Returning -1 enables plain stdio in the JNI bridge. Only reads may pass through.
+            check(flags == 0) { "Refusing a non-private torrent write" }
             return -1L
         }
         if (!f.exists()) {

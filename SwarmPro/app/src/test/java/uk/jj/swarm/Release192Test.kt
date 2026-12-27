@@ -43,6 +43,9 @@ class Release192Test {
         prepareExistingInstall(ctx)
         Keyring.testKdf = listOf(Argon2.Params(256, 1, 1))
         AppLock.turnOn("2580"); AppLock.lock()
+        // Only the debug configuration provides the Compose test activity manifest.
+        // Register this host in Robolectric alone. The release manifest stays unchanged.
+        shadowOf(ctx.packageManager).addActivityIfNotPresent(android.content.ComponentName(ctx, ComponentActivity::class.java))
         val s = ActivityScenario.launch(ComponentActivity::class.java); shown = s
         s.onActivity { it.setContentView(ComposeView(it).apply { setContent { LockScreen() } }) }
         ui.waitForIdle()

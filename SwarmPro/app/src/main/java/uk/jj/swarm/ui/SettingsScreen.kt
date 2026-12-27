@@ -204,35 +204,49 @@ fun SettingsScreen(nav: NavHostController) {
             NumberRow("Connection limit", "maxConnections", 200, "", "200", "The most peers Swarm Pro connects to in total. Lower it if your Wi-Fi struggles.", 2000)
 
             SectionTitle(Icons.Filled.Folder, "Others")
-            var priv by remember { mutableStateOf(Prefs.privateDownloads) }
-            var moving by remember { mutableStateOf(false) }
-            var changeStorage by remember { mutableStateOf(false) }
-            ValueRow("Keep downloads private", if (priv) "On" else "Off",
-                "New private downloads are encrypted as they arrive and removed on uninstall. Public copies remain. BitTorrent can still upload pieces to peers.") {
-                if (priv) changeStorage = true
-                else { Prefs.setB("privateDownloads", true); priv = true }
+            Text("Downloads stay private", fontSize = 16.sp, modifier = Modifier.padding(start = 22.dp, top = 12.dp))
+            Text("New downloads are encrypted in Swarm Pro. Use Copy out or Move out to save a file elsewhere. Uninstalling removes private files. BitTorrent can still send pieces to peers.",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 22.dp, vertical = 6.dp))
+            val held by uk.jj.swarm.engine.Engine.heldCount.collectAsState()
+            var importOlder by remember { mutableStateOf(false) }
+            var importing by remember { mutableStateOf(false) }
+            var review by remember { mutableStateOf<uk.jj.swarm.SharedStorage.Report?>(null) }
+            var reviewTick by remember { mutableIntStateOf(0) }
+            LaunchedEffect(reviewTick) {
+                review = withContext(Dispatchers.IO) { uk.jj.swarm.SharedStorage.review(ctx, clean = reviewTick > 0) }
             }
+            val last = review
+            val summary = if (last == null) "Checking earlier locations…" else buildString {
+                if (last.occupied > 0) append("Shared folders with existing items: ${last.occupied}. ")
+                if (last.removed > 0) append("Empty folders removed: ${last.removed}. ")
+                if (last.unknown) append("Some locations could not be checked. ")
+                if (isEmpty()) append("No items found in the checked folders. ")
+                append("Tap to check again and remove empty Swarm Pro folders in Download, Movies, Music and Pictures. Files are left alone.")
+            }
+            ValueRow("Review shared storage", "", summary) { reviewTick++ }
+            if (held > 0) ValueRow("Review older downloads", held.toString(),
+                if (importing) "Copying into Swarm Pro…" else "These transfers cannot safely resume at their old locations. Copy available data into private storage to continue.") {
+                if (!importing) importOlder = true
+            }
+            if (importOlder) ChoiceDialog("Copy older downloads inside?", "Cancel", "Copy inside", { importOlder = false }, {
+                importOlder = false
+                importing = true
+                scope.launch {
+                    val copied = withContext(Dispatchers.IO) { uk.jj.swarm.engine.Engine.importHeld() }
+                    importing = false
+                    Ui.say("Copied inside: $copied. Originals remain. Resume after checking your files. Any transfers still listed need review.")
+                }
+            }) { Text("Swarm Pro needs room for another copy. Your original files stay where they are. Transfers stay paused. When you resume, missing or incomplete pieces may download again. Check any public originals before deleting them.", fontSize = 14.sp) }
             LegacyExportNotice()
-            if (changeStorage) uk.jj.swarm.ConfirmItsYou({
-                changeStorage = false
-                Prefs.setB("privateDownloads", false)
-                priv = false
-            }, { changeStorage = false })
             var oldPriv by remember { mutableIntStateOf(0) }
             LaunchedEffect(Unit) { oldPriv = withContext(Dispatchers.IO) { try { uk.jj.swarm.engine.Engine.oldPrivateCount() } catch (e: Throwable) { 0 } } }
             var hideUsb by remember { mutableStateOf(false) }
-            if (oldPriv > 0) ValueRow("Hide older private downloads from USB", "$oldPriv files", "Private downloads saved before version 1.2 are in a folder a computer can see over USB. This moves them into Swarm Pro's internal storage.") { hideUsb = true }
+            if (oldPriv > 0 && held == 0) ValueRow("Hide older private downloads from USB", "$oldPriv files", "Private downloads saved before version 1.2 are in a folder a computer can see over USB. This moves them into Swarm Pro's internal storage.") { hideUsb = true }
             if (hideUsb) ChoiceDialog("Hide them from USB?", "Cancel", "Move them", { hideUsb = false }, {
                 hideUsb = false
-                scope.launch(Dispatchers.IO) { val n = uk.jj.swarm.engine.Engine.movePrivateInside(); oldPriv = 0; Ui.say(if (n == 0) "Nothing to move" else "Moving $n item${if (n == 1) "" else "s"} into internal storage. Big files can take a few minutes.") }
-            }) { Text("Torrents keep downloading and sharing while they move. Big files take a while, and need room for a second copy while each one moves.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp)) }
-            if (priv) ValueRow("Make older downloads private", "", "Moves downloads saved before this into Swarm Pro's private storage and takes them out of your gallery. Videos you added to the gallery yourself stay there.") { moving = true }
-            else TextRow("Default Download Folder", "baseDir", Prefs.defaultBase, "Full path of the folder downloads are saved in.", display = { it.trimEnd('/').substringAfterLast('/') })
-            if (moving) ChoiceDialog("Make older downloads private?", "Cancel", "Move them", { moving = false }, {
-                moving = false
-                scope.launch(Dispatchers.IO) { val n = uk.jj.swarm.engine.Engine.makeAllPrivate(); Ui.say(if (n == 0) "All your downloads are already private" else "Moving $n torrent${if (n == 1) "" else "s"} into private storage. Big files can take a minute.") }
-            }) { Text("Torrents keep downloading and sharing while they move. Files left behind by torrents you removed earlier stay where they are; delete or move them from the Video tab.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp)) }
-            if (!allFiles) ValueRow("File access", "Off", "Needed to save into Download and to sort files. Tap to allow.") { askAllFiles(ctx); allFiles = hasAllFiles() }
+                scope.launch(Dispatchers.IO) { val n = uk.jj.swarm.engine.Engine.movePrivateInside(); oldPriv = uk.jj.swarm.engine.Engine.oldPrivateCount(); Ui.say("Moved inside: $n. Remaining: $oldPriv.") }
+            }) { Text("This moves older files into encrypted internal storage. Allow enough space for a second copy of each file.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp)) }
+            if (!allFiles) ValueRow("File access", "Off", "Optional for shared files, importing older downloads and Gallery exports. Private downloads work without it.") { askAllFiles(ctx); allFiles = hasAllFiles() }
             SwitchRow("Sort into folders", "autoSort", true, "Downloads go into Movies, TV, Music, Books, Pictures, Software, Games, Archives or Other inside the download folder")
             NumberRow("Incoming Port", "port", 0, "", "0", "The port other peers connect to. 0 lets Swarm Pro pick one. Use 1024 to 65535.", 65535)
 
@@ -257,8 +271,8 @@ fun SettingsScreen(nav: NavHostController) {
 
             SectionTitle(Icons.Filled.Download, "Downloads")
             var watch by remember { mutableStateOf(Prefs.watchOn) }
-            SwitchRow("Watch folder", "watchOn", false, "Optional. While Swarm Pro is running, any .torrent file saved into the folder below is added by itself, then removed from the watch folder if added successfully. Needs file access.") { on -> watch = on; if (on) java.io.File(Prefs.watchDir).mkdirs() }
-            if (watch) TextRow("Watch folder location", "watchDir", java.io.File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "Torrents").absolutePath, "The folder to watch, for example /storage/emulated/0/Download/Torrents", display = { it.substringAfter("/storage/emulated/0/") }) { java.io.File(it).mkdirs() }
+            SwitchRow("Watch folder", "watchOn", false, "Reads new .torrent files from an existing shared folder. Originals stay there. Only use a folder you trust.") { on -> watch = on }
+            if (watch) TextRow("Watch folder location", "watchDir", java.io.File(java.io.File(android.os.Environment.getExternalStorageDirectory(), android.os.Environment.DIRECTORY_DOWNLOADS), "Torrents").absolutePath, "The folder to watch, for example /storage/emulated/0/Download/Torrents", display = { it.substringAfter("/storage/emulated/0/") })
             SwitchRow("Download in order", "sequentialDefault", false, "New torrents download start to finish so video can play sooner. Slightly slower overall.")
             SwitchRow("Add public trackers", "addTrackers", true, "Use public trackers to find peers for eligible downloads. Opening a public search result may send its torrent identifier to these trackers for live counts.")
             TextRow("Tracker list", "trackers", Prefs.DEFAULT_TRACKERS, "One tracker address per line. Also used to look up seeders and leechers.", lines = 5, display = { "${it.lines().count { l -> l.isNotBlank() }} trackers" })

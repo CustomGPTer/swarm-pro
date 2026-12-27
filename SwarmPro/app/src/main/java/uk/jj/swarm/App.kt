@@ -58,6 +58,8 @@ class App : Application() {
             } }
         }
         if (Prefs.recoveryRequired) return
+        // A new installation must not claim an older, similarly named folder.
+        if (!Prefs.onboarded) Prefs.setBQuiet("folderReview193", true)
         startAfterSetup()
     }
 
@@ -67,9 +69,13 @@ class App : Application() {
         started = true
         // 1.7: web look-ups follow the VPN guard and the SOCKS5 proxy, like the torrent engine.
         uk.jj.swarm.engine.WebGate.init(this)
-        // 1.7: the watch folder's old ".added" copies listed everything added; they are tidied away once.
         Thread { try { if (!SafeExport.recover(this)) Ui.say("Some temporary Gallery files still need cleanup. Check the export folder.")
-            WatchFolder.tidy(this) } catch (e: Throwable) { } }.start()
+            if (!Prefs.getB("folderReview193", false)) {
+                val report = SharedStorage.review(this, clean = true)
+                if (report.occupied > 0) Ui.say("Shared folders contain existing items. Review shared storage in Settings.")
+                if (!report.unknown) Prefs.setBQuiet("folderReview193", true)
+            }
+        } catch (_: Exception) { } }.start()
         if (!Prefs.getB("diagnostics18",false)) {
             val f = File(filesDir,"crash.txt")
             if (!f.exists() || f.delete()) Prefs.setBQuiet("diagnostics18",true)
@@ -189,7 +195,7 @@ object Actions {
         // Swarm Pro 1.3 security: never read Swarm Pro's own private files because another app named them.
         if (uri.scheme == "file") {
             val p = try { File(uri.path ?: "").canonicalPath } catch (e: Exception) { "" }
-            val own = listOfNotNull(ctx.applicationInfo.dataDir, ctx.filesDir.parentFile?.canonicalPath, ctx.getExternalFilesDir(null)?.parentFile?.canonicalPath)
+            val own = listOfNotNull(ctx.applicationInfo.dataDir, ctx.filesDir.parentFile?.canonicalPath, Store.legacyFiles(ctx)?.parentFile?.canonicalPath)
             if (p.isEmpty() || own.any { p.startsWith(it) }) return@withContext "Could not read that file"
         }
         Engine.start(ctx); waitReady()

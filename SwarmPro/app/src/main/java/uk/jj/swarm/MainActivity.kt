@@ -367,7 +367,7 @@ fun Onboarding(onDone: () -> Unit) {
                         }
                         perms.launch(list.toTypedArray())
                     }
-                    Step("2", if (hasAllFiles()) "File access allowed" else "File access", "Allows public folders and gallery exports. Private downloads work without this permission.") { askAllFiles(ctx) }
+                    Step("2", if (hasAllFiles()) "File access allowed" else "File access", "Optional for shared files and Gallery exports. Downloads stay in Swarm Pro without this permission.") { askAllFiles(ctx) }
                     Step("3", if (batteryExempt(ctx)) "Background running: allowed" else "Background running", "Helps downloads continue with the screen off. Android may still restrict background work.") {
                         try { settings.launch(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + ctx.packageName))) } catch (e: Exception) { }
                     }

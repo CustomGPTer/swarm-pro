@@ -356,6 +356,10 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
     // ---- files moved out of their torrent's folder (into the gallery, or into private storage)
     fun setMoved(hash: String, idx: Int, orig: String, now: String) { store.change { moved["$hash/$idx"] = uk.jj.swarm.secure.PrivateStore.Moved(hash, idx, orig, now) } }
     fun movedFiles(): List<Triple<String, Int, String>> = store.read { moved.values.filter { it.now.isNotEmpty() }.map { Triple(it.hash, it.idx, it.now) } }
+    fun clearMovedPaths(hash: String) {
+        store.change { moved.entries.removeAll { it.value.hash == hash && it.value.now.isNotEmpty() } }
+        check(store.flush())
+    }
     fun forgetOrigin(hash: String, idx: Int) { store.change { moved.remove("$hash/$idx") } }
     fun forgetOrigins(hash: String) { store.change { moved.keys.removeAll { it.startsWith("$hash/") } } }
 

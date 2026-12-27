@@ -45,6 +45,7 @@ import java.nio.file.*;
 import java.lang.reflect.Method;
 import java.util.*;
 public class Integration {
+ static native int unlinkPart(byte[] p);
  static native int move(byte[] a,byte[] b, int group);
  static native byte[] transfer(byte[] path,byte[] data, int offset);
  public static void main(String[] args) throws Exception {
@@ -73,6 +74,14 @@ public class Integration {
    File source=new File(ext,n);
    Files.write(source.toPath(),truth);
    byte[] q=source.getAbsolutePath().getBytes("UTF-8");
+   if(transfer(q,new byte[]{42,43},0)!=null)throw new Error("Native write to external file");
+   if(!Arrays.equals(Files.readAllBytes(source.toPath()),truth))throw new Error("Public original changed");
+   File missing=new File(ext,"absent"+n);
+   byte[] missingPath=missing.getAbsolutePath().getBytes("UTF-8");
+   if(transfer(missingPath,new byte[]{42},0)!=null||missing.exists())throw new Error("Public file created");
+   if(move(q,missingPath,0)!=-1||missing.exists()||!source.exists())throw new Error("Public rename");
+   if(n.endsWith(".parts") && (unlinkPart(q)!=-1||!source.exists()))throw new Error("Public deletion");
+   System.out.println("PASS "+n+" native public writes, creation and rename refused");
    if(move(q,p,1)!=2 || !source.exists()) throw new Error("group import");
    if(move(p,q,0)!=-1)throw new Error("protected export");
    if(!Arrays.equals(Files.readAllBytes(f.toPath()),new byte[truth.length]))throw new Error("unprotected group copy");
@@ -98,6 +107,10 @@ PY
 cat >check.cpp <<'CPP'
 #include "bridge.inc"
 #include <vector>
+extern "C" JNIEXPORT jint JNICALL Java_Integration_unlinkPart(JNIEnv* e,jclass,jbyteArray a) {
+ std::string path(e->GetArrayLength(a),0); e->GetByteArrayRegion(a,0,path.size(),(jbyte*)path.data());
+ return swarm_unlink_part(path.c_str());
+}
 extern "C" JNIEXPORT jint JNICALL Java_Integration_move(JNIEnv* e,jclass,jbyteArray a,jbyteArray b,jint group) {
  std::string src(e->GetArrayLength(a),0); e->GetByteArrayRegion(a,0,src.size(),(jbyte*)src.data());
  std::string dst(e->GetArrayLength(b),0); e->GetByteArrayRegion(b,0,dst.size(),(jbyte*)dst.data());

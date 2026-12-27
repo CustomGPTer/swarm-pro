@@ -37,7 +37,13 @@ object SafeExport {
         val epoch = MediaPrivacy.generation
         fun allowed() = !MediaPrivacy.blocked && epoch == MediaPrivacy.generation
         check(allowed())
+        val internal = dir.canonicalFile.toPath().startsWith(ctx.filesDir.parentFile!!.canonicalFile.toPath())
+        fun valid() = !Files.isSymbolicLink(dir.toPath()) && (if (internal) {
+            dir.toPath().normalize().startsWith(ctx.filesDir.parentFile!!.toPath())
+        } else dir in SharedStorage.destinations() && SharedStorage.shared(dir))
+        check(valid())
         if (!dir.isDirectory) check(dir.mkdirs() || dir.isDirectory)
+        check(valid() && allowed())
         val base = dir.canonicalFile
         val id = UUID.randomUUID().toString()
         val part = stage(base, id)
@@ -82,7 +88,7 @@ object SafeExport {
             } finally { bytes.fill(0) }
             check(MessageDigest.isEqual(sent.digest(), received.digest()))
             val dest = Store.freeName(base, name)
-            check(allowed() && identity(part) == key)
+            check(allowed() && valid() && dir.canonicalFile == base && identity(part) == key)
             Files.move(part.toPath(), dest.toPath())
             return dest
         } finally {

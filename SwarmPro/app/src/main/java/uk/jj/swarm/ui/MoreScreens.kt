@@ -367,7 +367,7 @@ fun CreateScreen(nav: NavHostController) {
 
     BackPage("Create a torrent", { nav.popBackStack() }) {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 22.dp, vertical = 14.dp)) {
-            Text("Create and seed shares the selected file or folder from this phone. Check the contents first. Peers can see the address you connect from.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Create and seed makes an encrypted copy inside Swarm Pro and shares it with peers. Allow room for a second copy. The original stays where it is. Peers can see your network address.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (!hasAllFiles()) Text("File access is off, so Swarm Pro may not be able to read the file. Allow it in Settings.", fontSize = 13.sp, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 8.dp))
             Row(Modifier.padding(top = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { pickFile.launch(arrayOf("*/*")) }) { Icon(Icons.Filled.Description, null); Spacer(Modifier.width(6.dp)); Text("Pick a file") }
@@ -386,10 +386,18 @@ fun CreateScreen(nav: NavHostController) {
                     val f = File(path)
                     val m = if (!f.exists() || !f.canRead()) null else Engine.create(f, trackers.lines().map { it.trim() }.filter { it.isNotBlank() }, priv, comment.trim())
                     magnet = m; busy = false
-                    Ui.say(if (m != null) "Torrent created and seeding" else "Could not read that file or folder")
+                    Ui.say(if (m != null) "Torrent created and seeding" else "Could not create a private copy. Check access, free space and existing torrents.")
                 }
             }, modifier = Modifier.fillMaxWidth().padding(top = 16.dp), shape = RoundedCornerShape(24.dp)) { Text(if (busy) "Working… big files take a while" else "Create and seed") }
             magnet?.let { m ->
+                TextButton(onClick = {
+                    Ui.requestExport {
+                        scope.launch(Dispatchers.IO) {
+                            val saved = Engine.copyCreatedTorrent(m)
+                            Ui.say(if (saved != null) "Copied to Download/Swarm Pro" else "Could not export the torrent. Check file access.")
+                        }
+                    }
+                }) { Text("Copy .torrent out to Downloads") }
                 Text("Magnet link", fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 18.dp))
                 Text(m, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 4, overflow = TextOverflow.Ellipsis)
                 Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -397,7 +405,7 @@ fun CreateScreen(nav: NavHostController) {
                     FilledTonalButton(onClick = { Actions.share(ctx, m) }) { Text("Share") }
                     FilledTonalButton(onClick = { qr = true }) { Text("QR") }
                 }
-                Text("The .torrent file was saved next to the original. Check for private tracker tokens before sharing either the file or the link.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
+                Text("The .torrent file stays in Swarm Pro until you copy it out. Check for private tracker tokens before sharing the link.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
             }
         }
     }

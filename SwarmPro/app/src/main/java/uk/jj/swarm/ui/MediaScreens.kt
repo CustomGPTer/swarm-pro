@@ -252,7 +252,7 @@ fun VideoScreen(openMenu: () -> Unit) {
                                 }
                                 else DropdownMenuItem({ Text("Make private") }, {
                                     menu = false
-                                    act(v, "Taken out of your gallery and kept privately in Swarm Pro") { if (v.hash != null) uk.jj.swarm.engine.Engine.toPrivate(v.hash, v.index) else File(v.path).let { f -> uk.jj.swarm.Store.freeName(uk.jj.swarm.Store.privateRoot(ctx), f.name).takeIf { uk.jj.swarm.Store.moveLoose(ctx, f, it) }?.also { uk.jj.swarm.Store.unindex(ctx, listOf(f.absolutePath)) } } }
+                                    act(v, "Taken out of your gallery and kept privately in Swarm Pro") { if (v.hash != null) null else File(v.path).let { f -> uk.jj.swarm.Store.freeName(uk.jj.swarm.Store.privateRoot(ctx), f.name).takeIf { uk.jj.swarm.Store.moveLoose(ctx, f, it) }?.also { uk.jj.swarm.Store.unindex(ctx, listOf(f.absolutePath)) } } }
                                 }, leadingIcon = { Icon(Icons.Filled.Lock, null) })
                                 DropdownMenuItem({ Text("Cast to TV") }, { menu = false; casting = v.path to v.name }, leadingIcon = { Icon(Icons.Filled.Cast, null) })
                                 if (!v.private) DropdownMenuItem({ Text("Share") }, { menu = false; uk.jj.swarm.Actions.shareFile(ctx, File(v.path)) }, leadingIcon = { Icon(Icons.Filled.Share, null) })

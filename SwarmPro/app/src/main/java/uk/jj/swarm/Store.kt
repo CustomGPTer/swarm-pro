@@ -25,19 +25,26 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 object Store {
     fun privateRoot(c: Context): File {
         val f = File(c.filesDir, "Downloads")
-        f.mkdirs()
+        check(!Files.isSymbolicLink(f.toPath()) && (f.isDirectory || f.mkdirs() || f.isDirectory))
+        check(f.canonicalFile == File(c.filesDir.canonicalFile, "Downloads"))
         // Belt and braces: the media scanner already ignores app folders, and this marks it as not for galleries.
         try { File(f, ".nomedia").let { if (!it.exists()) it.createNewFile() } } catch (_: Exception) { }
         return f
     }
 
     /** Where 1.1.3 and earlier kept private downloads (still private, but visible to a computer over USB). */
-    fun oldPrivateRoot(c: Context): File? = c.getExternalFilesDir(null)?.let { File(it, "Downloads") }
+    fun oldPrivateRoot(c: Context): File? = legacyFiles(c)?.let { File(it, "Downloads") }
+
+    // getExternalFilesDir creates directories as a side effect, even for a read-only check.
+    @Suppress("DEPRECATION")
+    internal fun legacyFiles(c: Context): File? = runCatching {
+        File(Environment.getExternalStorageDirectory(), "Android/data/${c.packageName}/files")
+    }.getOrNull()
 
     fun privateRoots(c: Context): List<File> = listOfNotNull(privateRoot(c), oldPrivateRoot(c)?.takeIf { it.isDirectory })
 
     fun isPrivate(c: Context, f: File): Boolean {
-        val roots = listOfNotNull(c.filesDir.parentFile, c.getExternalFilesDir(null)?.parentFile)
+        val roots = listOfNotNull(c.filesDir.parentFile, Store.legacyFiles(c)?.parentFile)
         return try {
             val absolute = f.absoluteFile.toPath().normalize()
             val resolved = f.canonicalFile.toPath()
@@ -59,7 +66,7 @@ object Store {
         }
     }
 
-    private fun pub(type: String) = Environment.getExternalStoragePublicDirectory(type)
+    private fun pub(type: String) = File(Environment.getExternalStorageDirectory(), type)
 
     /** The gallery folder a file goes to when it is added to the gallery. */
     fun galleryDir(name: String): File = File(pub(when {
@@ -229,23 +236,4 @@ object Store {
             wipe(c, listOf(from)).isEmpty() && actual.canonicalFile == to.canonicalFile
         } catch (_: Exception) { false }
     }
-}
-
-/** 1.7: the watch folder's leftovers. */
-object WatchFolder {
-    /**
-     * 1.7: up to 1.6 each added .torrent was left in the watch folder as "<name>.torrent.added". Those copies listed
-     * everything added, in a public folder, so they are deleted once, the first time 1.7 starts.
-     */
-    fun tidy(c: Context) {
-        if (Prefs.getB("watchTidied17", false)) return
-        try {
-            val dir = File(Prefs.watchDir)
-            val old = dir.listFiles { f -> f.isFile && f.name.endsWith(".torrent.added", true) }.orEmpty()
-            for (f in old) f.delete()
-            Store.unindex(c, old.map { it.absolutePath })
-        } catch (e: Exception) { }
-        Prefs.setBQuiet("watchTidied17", true)
-    }
-
 }

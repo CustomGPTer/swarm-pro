@@ -40,7 +40,7 @@ internal class PendingDelete(private val ctx: Context, private val journal: File
         if (!f.isAbsolute || f.name.isEmpty() || f.name == ".nomedia") return false
         val p = f.toPath()
         if (p.normalize() != p || roots.none { p != it && p.startsWith(it) }) return false
-        val appRoots = listOfNotNull(ctx.filesDir, ctx.getExternalFilesDir(null)).map { it.toPath() }
+        val appRoots = listOfNotNull(ctx.filesDir, Store.legacyFiles(ctx)).map { it.toPath() }
         val appRoot = appRoots.firstOrNull { p.startsWith(it) }
         val shared = android.os.Environment.getExternalStorageDirectory().toPath()
         val anchor = appRoot ?: shared

@@ -51,11 +51,12 @@ class EngineTest {
         org.robolectric.shadows.ShadowLog.stream = System.out
         val ctx = RuntimeEnvironment.getApplication()
         val tmp = Files.createTempDirectory(android.os.Environment.getExternalStorageDirectory().toPath(), "swarmtest").toFile()
-        val base = File(tmp, "Download/Swarm")
+        val formerlyPublic = File(tmp, "Download/Swarm")
+        val base = Store.privateRoot(ctx)
         prepareExistingInstall(ctx)
         prepareLocalNetwork(ctx)
         Prefs.setB("seedWifiOnly", false) // the Android test default network is metered
-        Prefs.setS("baseDir", base.absolutePath); Prefs.setB("privateDownloads", false); Prefs.setB("wifiOnly", false); Prefs.setI("vpnMode", 0); Prefs.setI("minFreeMb", 0); Prefs.setB("addTrackers", false); Prefs.setI("seedMode", 0)
+        Prefs.setS("baseDir", formerlyPublic.absolutePath); Prefs.setB("privateDownloads", false); Prefs.setB("wifiOnly", false); Prefs.setI("vpnMode", 0); Prefs.setI("minFreeMb", 0); Prefs.setB("addTrackers", false); Prefs.setI("seedMode", 0)
 
         // --- the other side: a torrent made from a folder, being seeded
         val folder = File(tmp, "seed/My.Film.2020.1080p.WEB-DL").apply { mkdirs() }
@@ -118,6 +119,7 @@ class EngineTest {
         waitFor("sorted into Movies", 20) { File(base, "Movies/My.Film.2020.1080p.WEB-DL/My.Film.2020.1080p.mkv").let { it.exists() && it.length() == data.size.toLong() } }
         val got = File(base, "Movies/My.Film.2020.1080p.WEB-DL/My.Film.2020.1080p.mkv")
         assertTrue("content differs", got.readBytes().contentEquals(data))
+        assertFalse("old public folder was created", formerlyPublic.exists())
         waitFor("save path updated", 10) { Engine.torrents.value.first { it.hash == hash }.savePath.endsWith("/Movies") }
 
         // seed mode 0 means it stops when complete
@@ -192,18 +194,39 @@ class EngineTest {
         waitFor("second download complete", 90) { Engine.torrents.value.firstOrNull { it.hash == hash }?.completed == true }
         waitFor("keeps seeding in mode 2", 10) { Engine.torrents.value.first { it.hash == hash }.state == TState.SEEDING }
         Engine.remove(hash, true)
-        waitFor("second removed", 15) { !Engine.has(hash) && Engine.find(hash) == null }
+        // A queue snapshot can lag native removal by one engine tick. Wait for both
+        // before reusing the same hash, or the previous completion can satisfy the next wait.
+        waitFor("second removed", 15) { !Engine.has(hash) && Engine.find(hash) == null && Engine.torrents.value.none { it.hash == hash } }
 
         // 1.5: a magnet added with only some files ticked (Choose files) fetches only those
         val txt = peek.files.first { it.first.endsWith("info.txt") }.first
         assertEquals(hash, Engine.addMagnet(magnet, "test", setOf(txt)))
         waitFor("choice applied", 40) { Engine.files(hash).let { fs -> fs.size == 2 && fs.first { it.path.endsWith(".mkv") }.priority == 0 && fs.first { it.path.endsWith("info.txt") }.priority > 0 } }
-        waitFor("chosen file complete", 60) { Engine.torrents.value.firstOrNull { it.hash == hash }?.completed == true }
+        // The only original peer can disconnect after serving metadata while all
+        // pieces are held. Provide a fresh loopback source once priorities are set.
+        val payloadPeer = SessionManager(false)
+        val local = SettingsPack().listenInterfaces("127.0.0.2:0")
+        local.setEnableDht(false)
+        local.setEnableLsd(false)
+        local.setBoolean(org.libtorrent4j.swig.settings_pack.bool_types.enable_ip_notifier.swigValue(), false)
+        payloadPeer.start(SessionParams(local))
+        try {
+            payloadPeer.resume()
+            payloadPeer.download(ti, folder.parentFile)
+            waitFor("file selection peer ready", 30) { payloadPeer.find(ti.infoHash())?.status()?.isSeeding == true }
+            val payloadPort = SessionHandle(payloadPeer.swig()).listenPort
+            check(payloadPort > 0)
+            Engine.find(hash)!!.swig().connect_peer(org.libtorrent4j.TcpEndpoint("127.0.0.2", payloadPort).swig())
+            waitFor("chosen file complete", 60) { Engine.torrents.value.firstOrNull { it.hash == hash }?.completed == true }
+            waitFor("chosen file stored inside", 15) { Engine.allFiles(hash).any { it.name == "info.txt" &&
+                it.canonicalFile.toPath().startsWith(base.canonicalFile.toPath()) && it.isFile && it.readText() == "hello" } }
+            assertFalse(formerlyPublic.exists())
+        } finally { payloadPeer.stop() }
         assertTrue("skipped file was downloaded", Engine.files(hash).first { it.path.endsWith(".mkv") }.done < data.size)
         assertFalse(File(ctx.filesDir, "resume/$hash.only").exists())
         println("CP choose files OK")
         Engine.remove(hash, true)
-        waitFor("third removed", 15) { !Engine.has(hash) && Engine.find(hash) == null }
+        waitFor("third removed", 15) { !Engine.has(hash) && Engine.find(hash) == null && Engine.torrents.value.none { it.hash == hash } }
 
         // 1.5.1: private by default, Add to Gallery, Make private, and Delete leaving nothing behind
         Prefs.setB("privateDownloads", true)
