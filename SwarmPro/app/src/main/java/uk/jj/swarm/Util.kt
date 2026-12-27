@@ -75,6 +75,37 @@ object Magnet {
 
     fun isHash(s: String) = HEX.matches(s.trim())
 
+    /** A link to give to other people. [trimmed] is true when something in it was only meant for this user. */
+    data class Shared(val link: String, val trimmed: Boolean)
+
+    /**
+     * 1.9.4: private trackers put the member's own key in their address, and anyone holding it can act as them. A
+     * [private] torrent's link carries no trackers or web links. Any other loses only addresses that may hold a key.
+     */
+    fun shareable(magnet: String, private: Boolean): Shared {
+        var trimmed = false
+        val kept = magnet.substringAfter('?', "").split('&').filter { part ->
+            val key = part.substringBefore('=').lowercase().substringBefore('.')
+            val value = try { URLDecoder.decode(part.substringAfter('=', ""), "UTF-8") } catch (e: Exception) { "" }
+            val ok = when (key) {
+                "xt", "dn", "xl" -> true
+                "tr" -> !private && !holdsKey(value)
+                "ws" -> !private && !value.contains('?') && !value.substringAfter("://").substringBefore('/').contains('@')
+                else -> false
+            }
+            if (!ok && (key == "tr" || key == "ws")) trimmed = true
+            ok
+        }
+        return Shared("magnet:?" + kept.joinToString("&"), trimmed)
+    }
+
+    /** True when a tracker's address may hold a personal key: anything after its name but the usual /announce. */
+    private fun holdsKey(tracker: String): Boolean {
+        val rest = tracker.substringAfter("://", "")
+        if (rest.isEmpty() || rest.substringBefore('/').contains('@') || rest.contains('?')) return true
+        return rest.substringAfter('/', "").split('/').any { it.length > 15 }
+    }
+
     private fun base32ToHex(s: String): String? {
         val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
         var bits = 0L; var n = 0

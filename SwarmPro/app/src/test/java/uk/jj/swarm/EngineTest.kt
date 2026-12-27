@@ -130,7 +130,7 @@ class EngineTest {
         assertEquals(2, files.size)
         assertTrue(files.all { it.done == it.size })
         assertTrue(Engine.pieceMap(hash, 50).all { it == 1f })
-        assertTrue(Engine.magnetOf(hash).contains(hash))
+        assertTrue(Engine.shareLink(hash).link.contains(hash))
         waitFor("resume file", 15) { File(ctx.filesDir, "resume/$hash.resume").length() > 100 }
 
         // what happens when the app is opened again: the saved resume file must load into a brand-new session,

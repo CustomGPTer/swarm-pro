@@ -135,7 +135,7 @@ fun TorrentsScreen(nav: NavHostController, openMenu: () -> Unit) {
 
         if (selecting) Row(Modifier.fillMaxWidth().height(58.dp)) {
             Box(Modifier.weight(1f).fillMaxHeight().background(MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)).clickable(enabled = selected.isNotEmpty()) {
-                Actions.share(ctx, selected.joinToString("\n\n") { Engine.magnetOf(it) })
+                Actions.shareLinks(ctx, selected.toList())
             }, contentAlignment = Alignment.Center) { Row(verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Filled.Share, null, tint = Color.White); Spacer(Modifier.width(8.dp)); Text("Share", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp) } }
             Box(Modifier.weight(1f).fillMaxHeight().background(MaterialTheme.colorScheme.primary).clickable(enabled = selected.isNotEmpty()) { deleteOpen = true }, contentAlignment = Alignment.Center) {
                 Row(verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Filled.Delete, null, tint = MaterialTheme.colorScheme.onPrimary); Spacer(Modifier.width(8.dp)); Text("Delete", color = MaterialTheme.colorScheme.onPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp) }
@@ -239,11 +239,12 @@ private fun TorrentRow(t: TItem, selecting: Boolean, selected: Boolean, onClick:
 fun qrBitmap(text: String, size: Int = 640): Bitmap? = try { BarcodeEncoder().encodeBitmap(text, BarcodeFormat.QR_CODE, size, size) } catch (e: Exception) { null }
 
 @Composable
-fun QrDialog(text: String, onClose: () -> Unit) {
+fun QrDialog(text: String, trimmed: Boolean = false, onClose: () -> Unit) {
     val bmp = remember(text) { qrBitmap(text) }
-    AlertDialog(onDismissRequest = onClose, confirmButton = { TextButton(onClick = onClose) { Text("Close") } }, title = { Text("Scan to add this torrent") }, text = {
+    AlertDialog(onDismissRequest = onClose, confirmButton = { TextButton(onClick = onClose) { Text("Close") } }, title = { Text("Scan to add this torrent") }, text = { Column {
         if (bmp != null) Image(bmp.asImageBitmap(), "QR code", Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(8.dp)).background(Color.White).padding(8.dp)) else Text("This link is too long for a QR code.")
-    })
+        if (trimmed) Text(Actions.KEY_NOTE, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 10.dp))
+    } })
 }
 
 @Composable

@@ -38,7 +38,7 @@ private var request by mutableStateOf<Operation?>(null)
 
 @Composable
 internal fun BackupRows() {
-    ValueRow("Save encrypted backup", "", "Protects sources, API keys, torrent links, feeds, watchlist and selected settings with a separate password.") { request = Operation.SAVE }
+    ValueRow("Save encrypted backup", "", "Protects sources, API keys, torrent links, feeds, watchlist and selected settings with a separate password. Private torrents are saved without their trackers.") { request = Operation.SAVE }
     ValueRow("Restore encrypted backup", "", "Review the contents of a Swarm Pro backup before importing.") { request = Operation.RESTORE }
     ValueRow("Import older JSON", "", "Only for trusted, unencrypted backups from older versions. No downloads will be added.") { request = Operation.LEGACY }
 }

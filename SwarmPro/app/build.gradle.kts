@@ -21,8 +21,8 @@ android {
         applicationId = "uk.jj.swarmpro"
         minSdk = 29
         targetSdk = 34
-        versionCode = 22
-        versionName = "1.9.3"
+        versionCode = 23
+        versionName = "1.9.4"
         // -Pemu builds a copy for a PC's Android emulator (x86_64) to check screens on. Releases are arm64 only.
         ndk { abiFilters += if (project.hasProperty("emu")) listOf("x86_64") else listOf("arm64-v8a") }
     }

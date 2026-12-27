@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Swarm Pro – Copyright (C) 2026 Jonathan Jackson – torusapps.com
 # Forks must keep the torusapps.com credit. See NOTICE.
-"""Patch pinned libtorrent's storage translation units. Fail on source drift."""
+"""Patch pinned libtorrent's storage units, and give its TLS context the phone's trusted roots. Fail on source drift."""
 from pathlib import Path
 header = """#include <cstdio>
 extern FILE* swarm_open(char const*,char const*);
@@ -34,3 +34,10 @@ for unit in ["posix_storage", "posix_part_file", "storage_utils"]:
             if (handled == 1) rename(old_name, new_path, ec.ec);
             else if (handled != 0 && handled != 3) ec.ec.assign(EACCES, generic_category());""")
     Path(unit + ".cpp").write_text(s)
+
+# 1.9.4: see swarm_trust.cpp.
+s = Path("lt/src/session_impl.cpp").read_text()
+a = "\t\tm_ssl_ctx.set_default_verify_paths(ec);\n"
+if s.count(a) != 1: raise RuntimeError("session_impl hook mismatch")
+s = s.replace(a, a + "\t\tswarm_trust(m_ssl_ctx.native_handle());\n")
+Path("session_impl.cpp").write_text("struct ssl_ctx_st;\nextern void swarm_trust(ssl_ctx_st*);\n" + s)

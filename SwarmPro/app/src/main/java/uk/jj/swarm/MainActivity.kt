@@ -46,6 +46,8 @@ import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import uk.jj.swarm.engine.Crawler
 import uk.jj.swarm.engine.Engine
@@ -175,13 +177,13 @@ fun Root() {
     }
     val nav = rememberNavController()
     val snack = remember { SnackbarHostState() }
-    val msg by Ui.message.collectAsState()
-    LaunchedEffect(msg) {
-        msg?.let {
+    // 1.9.4: this used to clear the message it was keyed on, which cancelled it, so a message only flashed up.
+    LaunchedEffect(Unit) {
+        Ui.message.filterNotNull().collectLatest {
             val opens = Ui.messageOpens; Ui.messageOpens = null
-            Ui.message.value = null; snack.currentSnackbarData?.dismiss()
+            Ui.message.compareAndSet(it, null)
             val r = snack.showSnackbar(it, actionLabel = if (opens != null) "View" else null, withDismissAction = opens != null,
-                duration = if (opens != null) SnackbarDuration.Long else SnackbarDuration.Short)
+                duration = if (opens != null || it.length > 80) SnackbarDuration.Long else SnackbarDuration.Short)
             if (r == SnackbarResult.ActionPerformed && opens != null) Ui.openHash.value = opens
         }
     }

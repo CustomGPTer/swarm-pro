@@ -1,11 +1,20 @@
-# Swarm Pro 1.9.3 for Android
+# Swarm Pro 1.9.4 for Android
 
 Swarm Pro by Jonathan Jackson – torusapps.com is a BitTorrent client for ARM64 devices running Android 10 or later. The Android application ID is `uk.jj.swarmpro`. See [security and privacy](../SECURITY.md) for storage, sharing, erasure and network limits.
 
 [Downloads and release notes](https://github.com/CustomGPTer/swarm-pro/releases)
 
 
-## Storage in 1.9.3
+## Trackers and web links in 1.9.4
+
+Swarm Pro uses every tracker and web link in a .torrent file. Earlier versions kept only the file list, so private torrents could not start. Transfers you already have get theirs back from the saved copy of the file. Paused ones stay paused.
+
+- **Secure trackers** (`https://`) are checked against the certificate authorities Android trusts. A server that fails the check is refused.
+- **Your private tracker key stays with you.** Share, Copy magnet link and QR codes leave trackers and web links out for a private torrent, and leave out any address that may hold a key for other torrents. Backups do the same. The .torrent file itself still holds the key, because the tracker needs it.
+- **Web links to your home network are ignored,** however the address is written and wherever a link redirects.
+- A magnet from an earlier version that never got its file list can be set up again with **Review older downloads**.
+
+## Private storage
 
 Downloads, partial pieces and newly created torrents stay inside Swarm Pro. **Create and seed** makes a private encrypted copy of the selected content, so make sure you have room for the copy. The original stays where it was. Choose **Copy .torrent out to Downloads** to save a public copy of the metadata.
 

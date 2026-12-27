@@ -89,11 +89,11 @@ fun DetailScreen(hash: String, nav: NavHostController) {
         IconButton(onClick = { if (t.state == TState.PAUSED || t.state == TState.COMPLETE) Engine.resume(hash) else Engine.pause(hash) }) {
             Icon(if (t.state == TState.PAUSED || t.state == TState.COMPLETE) Icons.Filled.PlayArrow else Icons.Filled.Pause, "Pause or resume")
         }
-        IconButton(onClick = { Actions.share(ctx, Engine.magnetOf(hash)) }) { Icon(Icons.Filled.Share, "Share") }
+        IconButton(onClick = { Actions.shareLinks(ctx, listOf(hash)) }) { Icon(Icons.Filled.Share, "Share") }
         Box {
             IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "More") }
             DropdownMenu(menu, { menu = false }) {
-                DropdownMenuItem({ Text("Copy magnet link") }, { menu = false; Actions.copy(ctx, Engine.magnetOf(hash), "Magnet link copied") })
+                DropdownMenuItem({ Text("Copy magnet link") }, { menu = false; Actions.copyLink(ctx, hash) })
                 DropdownMenuItem({ Text("Show QR code") }, { menu = false; qr = true })
                 DropdownMenuItem({ Text(if (t.sequential) "Download in any order" else "Download in order (for playing)") }, { menu = false; Engine.setSequential(hash, !t.sequential) })
                 DropdownMenuItem({ Text("Speed limits") }, { menu = false; limits = true })
@@ -141,7 +141,7 @@ fun DetailScreen(hash: String, nav: NavHostController) {
     }
 
     if (del) DeleteDialog(1, { del = false }) { f -> del = false; scope.launch(Dispatchers.IO) { val r = Engine.remove(hash, f); Ui.say(deleteSummary(1, f, listOf(r))) }; nav.popBackStack() }
-    if (qr) QrDialog(Engine.magnetOf(hash)) { qr = false }
+    if (qr) remember(hash) { Engine.shareLink(hash) }.let { QrDialog(it.link, it.trimmed) { qr = false } }
     if (limits) {
         val cur = remember { Engine.limits(hash) }
         var d by remember { mutableStateOf(if (cur.first > 0) cur.first.toString() else "") }

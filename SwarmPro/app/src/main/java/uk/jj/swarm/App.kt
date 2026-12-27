@@ -263,6 +263,20 @@ object Actions {
         Ui.say(label)
     }
 
+    /** Says why a link has fewer trackers than the torrent does. */
+    const val KEY_NOTE = "Your private tracker key was left out. Others need to download this torrent from the tracker's own site."
+
+    fun shareLinks(ctx: Context, hashes: List<String>) {
+        val links = hashes.map(Engine::shareLink)
+        share(ctx, links.joinToString("\n\n") { it.link })
+        if (links.any { it.trimmed }) Toast.makeText(ctx, KEY_NOTE, Toast.LENGTH_LONG).show()
+    }
+
+    fun copyLink(ctx: Context, hash: String) {
+        val s = Engine.shareLink(hash)
+        copy(ctx, s.link, if (s.trimmed) "Magnet link copied. $KEY_NOTE" else "Magnet link copied")
+    }
+
     fun share(ctx: Context, text: String) = Ui.requestExport {
         try { ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), "Share").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } catch (e: Exception) { }
     }
@@ -323,7 +337,8 @@ object Actions {
         // Swarm Pro: never put the app-lock PIN, the proxy password or the running counters in a backup file.
         val skip = BACKUP_SKIP
         o.put("settings", JSONObject(Prefs.all().filterKeys { it in Prefs.RESTORABLE && it !in skip }))
-        o.put("torrents", JSONArray(Engine.registry().map { Engine.magnetOf(it.hash) }))
+        // 1.9.4: without any private tracker's key. Private torrents are added again from their .torrent files.
+        o.put("torrents", JSONArray(Engine.registry().map { Engine.shareLink(it.hash).link }))
         o.put("sources", JSONArray(db.sources().map { JSONObject().put("type", it.type).put("name", it.name).put("url", it.url).put("apikey", it.apikey).put("enabled", it.enabled) }))
         o.put("feeds", JSONArray(db.feeds().map { JSONObject().put("name", it.name).put("url", it.url).put("filter", it.filter).put("auto", it.auto) }))
         o.put("watch", JSONArray(db.watches().map { JSONObject().put("query", it.query).put("filters", if (it.filter.isEmpty) "" else it.filter.toJson()) }))

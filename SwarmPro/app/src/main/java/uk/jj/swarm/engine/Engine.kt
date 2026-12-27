@@ -38,7 +38,6 @@ import org.libtorrent4j.alerts.AlertType
 import org.libtorrent4j.alerts.SaveResumeDataAlert
 import org.libtorrent4j.alerts.TorrentAlert
 import org.libtorrent4j.swig.error_code
-import org.libtorrent4j.swig.ip_filter
 import org.libtorrent4j.swig.libtorrent
 import org.libtorrent4j.swig.settings_pack
 import uk.jj.swarm.Db
@@ -267,6 +266,7 @@ object Engine {
         scope.launch(Dispatchers.IO) {
             try {
                 PrivateDisk.start(app)
+                uk.jj.swarm.secure.TrustedRoots.start()
                 val stateFile = File(app.filesDir, "session.state")
                 val params = try { if (stateFile.exists()) SessionParams(uk.jj.swarm.secure.SecureFiles.read(app, stateFile)) else SessionParams() } catch (e: Throwable) { SessionParams() }
                 // Start isolated. Restored torrents stay paused until a valid route has been applied.
@@ -278,6 +278,7 @@ object Engine {
                     sm.start(params)
                     sm.pause()
                     sessionMuted = true
+                    HomeNetwork.use(HomeNetwork.filter())
                 }
                 if (stopping || Prefs.recoveryRequired) return@launch
                 restore()
@@ -349,6 +350,10 @@ object Engine {
         sp.activeSeeds(-1)
         sp.activeLimit(-1)
         sp.connectionsLimit(Prefs.maxConnections)
+        // 1.9.4: a torrent's own trackers and the public ones are in separate tiers. Ask one from each.
+        sp.setBoolean(settings_pack.bool_types.announce_to_all_tiers.swigValue(), true)
+        // The filter always holds the home network's addresses (see submit). Trackers follow it only with a blocklist on.
+        sp.setBoolean(settings_pack.bool_types.apply_ip_filter_to_trackers.swigValue(), Blocklist.rules > 0)
         sp.alertQueueSize(10000)
         // The DHT's own speed cap is 8 KB/s by default, which starves the crawler's look-ups. This is a ceiling, not a target.
         val dht = uk.jj.swarm.Dht.now
@@ -377,7 +382,24 @@ object Engine {
     // A session can run without a UI (including at boot). Enforce this here too.
     private fun submit(params: AddTorrentParams) {
         check(TransferStorage.permits(app, params)) { "Transfer requires private storage" }
+        // 1.9.4: a web link may not lead to this phone or the home network. The engine's filter checks where each
+        // one really goes. A torrent with no web links and no blocklist doesn't need the filter, so people on the
+        // same Wi-Fi can still share it.
+        val web = TorrentLinks.webLinks(params)
+        params.urlSeeds = web
+        params.flags = if (web.isNotEmpty() || Blocklist.rules > 0) params.flags.or_(TorrentFlags.APPLY_IP_FILTER)
+            else params.flags.and_(TorrentFlags.APPLY_IP_FILTER.inv())
         handle().asyncAddTorrent(params)
+    }
+
+    /** After the blocklist changes: which torrents follow the filter, and whether trackers do. */
+    internal fun refilter() {
+        lastPrefsTick = -1
+        if (!startedFlag.get()) return
+        for (hash in reg.keys) try {
+            val h = find(hash) ?: continue
+            if (Blocklist.rules > 0 || h.urlSeeds().isNotEmpty()) h.setFlags(TorrentFlags.APPLY_IP_FILTER) else h.unsetFlags(TorrentFlags.APPLY_IP_FILTER)
+        } catch (t: Throwable) { }
     }
 
     private val held = ConcurrentHashMap.newKeySet<String>()
@@ -459,12 +481,10 @@ object Engine {
     fun addTorrentBytes(bytes: ByteArray, source: String = "", seedFrom: File? = null, only: Set<String>? = null, allowPublicTrackers: Boolean = true): String? {
         if (stopping || Prefs.lockSetupRequired || Prefs.recoveryRequired) return null
         return try {
-            val ti = TorrentInfo.bdecode(bytes)
+            val p = TorrentLinks.params(bytes)
+            val ti = checkNotNull(p.torrentInfo)
             val hash = ti.infoHash().toHex()
             addNote = null
-            val p = AddTorrentParams()
-            p.torrentInfo = ti
-            p.infoHashes = ti.infoHashes()
             var sorted = false
             if (seedFrom != null) {
                 require(TransferStorage.privatePath(app, seedFrom))
@@ -473,7 +493,7 @@ object Engine {
             }
             else if (Prefs.autoSort) { p.savePath = TransferStorage.child(baseDir(), folderFor(ti)).apply { mkdirs() }.absolutePath; sorted = true }
             else { p.savePath = baseDir().absolutePath; sorted = true }
-            if (allowPublicTrackers && Prefs.addTrackers && !ti.isPrivate) p.trackers = (p.trackers + Prefs.trackerList()).distinct()
+            if (allowPublicTrackers && Prefs.addTrackers && !ti.isPrivate) TorrentLinks.addTrackers(p, Prefs.trackerList())
             if (Prefs.sequentialDefault) p.flags = p.flags.or_(TorrentFlags.SEQUENTIAL_DOWNLOAD)
             val row = TRow(hash, ti.name() ?: hash, System.currentTimeMillis(), false, false, seedFrom != null, sorted, false, source)
             if (!registerNew(row)) return if (seedFrom == null) hash else null
@@ -514,6 +534,14 @@ object Engine {
 
     private fun wanted(r: TRow) = r.hash !in held && !r.userPaused && !(r.completed && (r.seedDone || BackgroundTransfers.bootOnly))
 
+    private fun putLinksBack(params: AddTorrentParams, saved: File) {
+        if (!saved.exists()) return
+        try {
+            val file = TorrentLinks.params(SecureFiles.read(app, saved))
+            if (file.infoHashes.best.toHex() == params.infoHashes.best.toHex()) TorrentLinks.putBack(params, file)
+        } catch (t: Throwable) { Log.w(TAG, "Saved torrent file could not be read") }
+    }
+
     private fun restore() {
         for (r in db.torrents()) reg[r.hash] = r
         for ((hash, idx, now) in db.movedFiles()) renamed.getOrPut(hash) { ConcurrentHashMap() }[idx] = now
@@ -525,11 +553,9 @@ object Engine {
                 val tf = File(resumeDir, "${r.hash}.torrent")
                 val mf = File(resumeDir, "${r.hash}.magnet")
                 val params = when {
-                    rf.exists() -> paramsFromResume(uk.jj.swarm.secure.SecureFiles.read(app, rf))
-                    tf.exists() -> AddTorrentParams().apply {
-                        torrentInfo = TorrentInfo.bdecode(uk.jj.swarm.secure.SecureFiles.read(app, tf))
-                        savePath = baseDir().absolutePath
-                    }
+                    // 1.9.4: versions before this left a .torrent file's trackers and web links out. Its saved copy still has them.
+                    rf.exists() -> paramsFromResume(uk.jj.swarm.secure.SecureFiles.read(app, rf)).also { putLinksBack(it, tf) }
+                    tf.exists() -> TorrentLinks.params(uk.jj.swarm.secure.SecureFiles.read(app, tf)).apply { savePath = baseDir().absolutePath }
                     mf.exists() -> AddTorrentParams.parseMagnetUri(uk.jj.swarm.secure.SecureFiles.readText(app, mf)).apply {
                         savePath = baseDir().absolutePath
                     }
@@ -700,6 +726,7 @@ object Engine {
     /** libtorrent applies settings on its own thread. Read them back before releasing
      * a paused session. A mismatch (or no session) leaves it isolated for the next retry. */
     private fun applyRoute(wanted: SettingsPack) {
+        HomeNetwork.route(wanted.getInteger(settings_pack.int_types.proxy_type.swigValue()) != settings_pack.proxy_type_t.none.swigValue())
         sm.applySettings(wanted)
         val actual = checkNotNull(sm.settings())
         check(actual.listenInterfaces() == wanted.listenInterfaces())
@@ -1010,14 +1037,17 @@ object Engine {
         return left
     }
 
+    data class Imported(val copied: Int, val restarted: Int, val left: Int)
+
     /** Explicit copy-in. Rebuild the handle from metadata, never from external
      * resume paths, verified piece flags or old absolute rename overrides. */
     private val importing = java.util.concurrent.atomic.AtomicBoolean()
-    fun importHeld(): Int {
-        if (!importing.compareAndSet(false, true)) return 0
+    fun importHeld(): Imported {
+        if (!importing.compareAndSet(false, true)) return Imported(0, 0, held.size)
         val epoch = MediaPrivacy.generation
         fun active() = !MediaPrivacy.blocked && !stopping && epoch == MediaPrivacy.generation
         var count = 0
+        var restarted = 0
         try {
             for (hash in held.toList()) {
                 if (!active()) break
@@ -1026,7 +1056,13 @@ object Engine {
                 try {
                     val record = File(resumeDir, "$hash.resume")
                     val previous = paramsFromResume(SecureFiles.read(app, record))
-                    val ti = previous.torrentInfo ?: continue
+                    val ti = previous.torrentInfo
+                    if (ti == null) {
+                        // 1.9.4: a magnet that never got its file list. It has no files, so there is nothing to copy.
+                        if (restartHeld(hash, row, previous, record, ::active)) restarted++
+                        continue
+                    }
+                    putLinksBack(previous, File(resumeDir, "$hash.torrent"))
                     require(ti.infoHash().toHex() == hash || ti.infoHashes().best.toHex() == hash)
                     val moves = previous.swig().get_renamed_files().toMap().mapValues { (_, path) ->
                         if (File(path).isAbsolute) path else TransferStorage.child(File(previous.savePath), path).absolutePath
@@ -1039,6 +1075,8 @@ object Engine {
                         infoHashes = ti.infoHashes()
                         savePath = dir.absolutePath
                         trackers = previous.trackers
+                        trackerTiers = previous.trackerTiers
+                        urlSeeds = previous.urlSeeds
                         filePriorities(previous.filePriorities())
                         flags = flags.and_(TorrentFlags.AUTO_MANAGED.inv()).or_(TorrentFlags.PAUSED)
                     }
@@ -1063,7 +1101,32 @@ object Engine {
                 }
             }
         } finally { importing.set(false) }
-        return count
+        return Imported(count, restarted, held.size)
+    }
+
+    /** Sets a magnet up again from its saved link, in private storage. It stays paused until resumed. */
+    private fun restartHeld(hash: String, row: TRow, previous: AddTorrentParams, record: File, active: () -> Boolean): Boolean {
+        val saved = File(resumeDir, "$hash.magnet")
+        val link = if (saved.isFile) SecureFiles.readText(app, saved) else Magnet.build(hash, row.name, previous.trackers)
+        val params = AddTorrentParams.parseMagnetUri(link)
+        require(params.infoHashes.best.toHex() == hash)
+        params.savePath = baseDir().absolutePath
+        params.trackers = (params.trackers + previous.trackers).distinct()
+        params.flags = params.flags.and_(TorrentFlags.AUTO_MANAGED.inv()).or_(TorrentFlags.PAUSED)
+        protectFileSelection(params, pendingFiles[hash], db.goneFiles(hash).keys)
+        check(TransferStorage.permits(app, params))
+        synchronized(held) {
+            check(active() && hash in held && reg[hash] === row)
+            row.userPaused = true
+            db.saveTorrent(row)
+            SecureFiles.write(app, record, AddTorrentParams.writeResumeDataBuf(params))
+            db.clearMovedPaths(hash)
+            renamed.remove(hash)
+            submit(params)
+            held.remove(hash)
+            heldCount.value = held.size
+        }
+        return true
     }
 
     fun isPrivate(hash: String): Boolean = try { find(hash)?.savePath()?.let { uk.jj.swarm.Store.isPrivate(app, File(it)) } ?: false } catch (t: Throwable) { false }
@@ -1335,7 +1398,14 @@ object Engine {
         db.tidy()
     }
 
-    fun magnetOf(hash: String): String = try { find(hash)?.makeMagnetUri() ?: Magnet.build(hash, reg[hash]?.name) } catch (t: Throwable) { Magnet.build(hash, reg[hash]?.name) }
+    /** The link to give to other people or keep in a backup. It never holds a private tracker's key. */
+    fun shareLink(hash: String): Magnet.Shared {
+        val plain = Magnet.Shared(Magnet.build(hash, reg[hash]?.name), false)
+        return try {
+            val h = find(hash) ?: return plain
+            Magnet.shareable(h.makeMagnetUri(), h.torrentFile()?.isPrivate == true)
+        } catch (t: Throwable) { plain }
+    }
 
     fun setSequential(hash: String, on: Boolean) { find(hash)?.let { if (on) it.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD) else it.unsetFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD) } }
     fun recheck(hash: String) { PieceCache.forget(hash); find(hash)?.forceRecheck() }
@@ -1526,7 +1596,9 @@ object Engine {
             try {
                 // A metadata preview is never allowed to download payload.
                 p.savePath = File(app.cacheDir, "meta").apply { mkdirs() }.absolutePath
+                p.urlSeeds = emptyList()
                 p.flags = p.flags.and_(TorrentFlags.AUTO_MANAGED.inv()).and_(TorrentFlags.PAUSED.inv()).or_(TorrentFlags.UPLOAD_MODE).or_(TorrentFlags.DEFAULT_DONT_DOWNLOAD)
+                if (Blocklist.rules == 0) p.flags = p.flags.and_(TorrentFlags.APPLY_IP_FILTER.inv())
                 synchronized(peeking) {
                     if (reg.containsKey(hash)) return find(hash)?.let { read(it) }
                     check(File(p.savePath).canonicalFile == File(app.cacheDir.canonicalFile, "meta"))
@@ -1578,7 +1650,7 @@ object Engine {
             staging = privateDir
             if (!active() || addTorrentBytes(bytes, "Created", privateDir) == null) return null
             staging = null
-            return Magnet.build(hash, src.name, trackers)
+            return Magnet.shareable(Magnet.build(hash, src.name, trackers), privateFlag).link
         } catch (_: Exception) { return null }
         finally {
             staging?.let { if (id == null || !has(id)) TransferStorage.discard(app, it) }
@@ -1613,11 +1685,11 @@ object Blocklist {
         return applyCached(ctx)
     }
 
-    fun clear(ctx: Context) { file(ctx).delete(); rules = 0; try { Engine.sm.swig().set_ip_filter(ip_filter()) } catch (t: Throwable) { } }
+    fun clear(ctx: Context) { file(ctx).delete(); rules = 0; try { HomeNetwork.use(HomeNetwork.filter()) } catch (t: Throwable) { }; Engine.refilter() }
 
     fun applyCached(ctx: Context): Int {
         val f = file(ctx); if (!f.exists()) return 0
-        val filter = ip_filter(); var n = 0
+        val filter = HomeNetwork.filter(); var n = 0
         val range = Regex("(\\d{1,3}(?:\\.\\d{1,3}){3})\\s*-\\s*(\\d{1,3}(?:\\.\\d{1,3}){3})")
         f.useLines { lines ->
             for (line in lines) {
@@ -1629,8 +1701,9 @@ object Blocklist {
                 filter.add_rule(a, b, 1); n++
             }
         }
-        Engine.sm.swig().set_ip_filter(filter)
+        HomeNetwork.use(filter)
         rules = n
+        Engine.refilter()
         return n
     }
 

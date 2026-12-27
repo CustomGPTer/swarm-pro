@@ -225,16 +225,20 @@ fun SettingsScreen(nav: NavHostController) {
             }
             ValueRow("Review shared storage", "", summary) { reviewTick++ }
             if (held > 0) ValueRow("Review older downloads", held.toString(),
-                if (importing) "Copying into Swarm Pro…" else "These transfers cannot safely resume at their old locations. Copy available data into private storage to continue.") {
+                if (importing) "Copying into Swarm Pro…" else "These transfers cannot safely resume at their old locations. Copy available data into private storage to continue. Any that had no files yet are set up again.") {
                 if (!importing) importOlder = true
             }
             if (importOlder) ChoiceDialog("Copy older downloads inside?", "Cancel", "Copy inside", { importOlder = false }, {
                 importOlder = false
                 importing = true
                 scope.launch {
-                    val copied = withContext(Dispatchers.IO) { uk.jj.swarm.engine.Engine.importHeld() }
+                    val done = withContext(Dispatchers.IO) { uk.jj.swarm.engine.Engine.importHeld() }
                     importing = false
-                    Ui.say("Copied inside: $copied. Originals remain. Resume after checking your files. Any transfers still listed need review.")
+                    Ui.say(buildString {
+                        if (done.copied > 0 || done.restarted == 0) append("Copied inside: ${done.copied}. Originals remain. Check your files, then tap Resume. ")
+                        if (done.restarted > 0) append("Ready to start again: ${done.restarted} that had no files yet. Tap Resume on the Torrents tab. ")
+                        if (done.left > 0) append("Could not be copied: ${done.left}. Check free space and file access, or remove them and add them again.")
+                    }.trim())
                 }
             }) { Text("Swarm Pro needs room for another copy. Your original files stay where they are. Transfers stay paused. When you resume, missing or incomplete pieces may download again. Check any public originals before deleting them.", fontSize = 14.sp) }
             LegacyExportNotice()

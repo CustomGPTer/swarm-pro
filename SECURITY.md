@@ -1,8 +1,17 @@
 # Swarm Pro security and privacy
 
-Swarm Pro 1.9.3 protects new private downloads on the phone. BitTorrent still allows other peers to receive pieces while a download is in progress or seeding. A VPN can change the address peers see, but peers still receive the data you send.
+Swarm Pro 1.9.4 protects new private downloads on the phone. BitTorrent still allows other peers to receive pieces while a download is in progress or seeding. A VPN can change the address peers see, but peers still receive the data you send.
 
-## Storage in 1.9.3
+## Trackers and web links in 1.9.4
+
+Swarm Pro uses every tracker and web link in a .torrent file. Earlier versions kept only the file list, so private torrents could not start. Transfers you already have get theirs back from the saved copy of the file. Paused ones stay paused.
+
+- **Secure trackers** (`https://`) are checked against the certificate authorities Android trusts. A server that fails the check is refused.
+- **Your private tracker key stays with you.** Share, Copy magnet link and QR codes leave trackers and web links out for a private torrent, and leave out any address that may hold a key for other torrents. Backups do the same. The .torrent file itself still holds the key, because the tracker needs it.
+- **Web links to your home network are ignored,** however the address is written and wherever a link redirects.
+- A magnet from an earlier version that never got its file list can be set up again with **Review older downloads**.
+
+## Private storage
 
 Downloads, partial pieces and newly created torrents stay inside Swarm Pro. **Create and seed** makes a private encrypted copy of the selected content, so make sure you have room for the copy. The original stays where it was. Choose **Copy .torrent out to Downloads** to save a public copy of the metadata.
 
@@ -49,7 +58,7 @@ Automatic mode warns when no VPN is detected. After Swarm Pro detects a VPN, it 
 
 Swarm Pro checks Android’s active network locally. A firewall may occupy the VPN slot and a VPN may exclude particular apps or destinations. Check your provider’s split-tunnel settings. Android’s always-on VPN with blocking outside the VPN can add protection. An optional public IP check contacts ipinfo.io after confirmation. It shows the address used for that web request and cannot verify peer, DNS or UDP routes.
 
-Peers and trackers can observe a connecting address and torrent identifiers. Opening an eligible public search result may contact trackers for live counts. The optional DHT crawler is off by default on new installations. This setting is separate from peer discovery for active torrents. Custom search sources and feeds require HTTPS. From 1.9.1 the app also declares to Android that it does not use unencrypted (`http://`) web traffic, so Android refuses it for the app’s own web requests and browser. That setting does not cover the torrent engine’s peer and tracker connections or the local casting stream. The app can contact update and language-pack servers, websites you open and services you configure. Trusted Wi-Fi discovery and router port mapping expire on connection change.
+Peers, trackers and the web links in a torrent can observe a connecting address and torrent identifiers. All of that traffic follows the same VPN and proxy settings. Opening an eligible public search result may contact trackers for live counts. The optional DHT crawler is off by default on new installations. This setting is separate from peer discovery for active torrents. Custom search sources and feeds require HTTPS. From 1.9.1 the app also declares to Android that it does not use unencrypted (`http://`) web traffic, so Android refuses it for the app’s own web requests and browser. That setting does not cover the torrent engine’s peer and tracker connections or the local casting stream. The app can contact update and language-pack servers, websites you open and services you configure. Trusted Wi-Fi discovery and router port mapping expire on connection change.
 
 Closing the interface leaves eligible transfers running in a foreground service. The explicit stop action suppresses automatic restarts until the next manual launch. Boot recovery respects user pauses and current restrictions. Android or the phone manufacturer can stop the service or require the app to be reopened.
 

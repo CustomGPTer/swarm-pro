@@ -377,7 +377,7 @@ fun CreateScreen(nav: NavHostController) {
             OutlinedTextField(trackers, { trackers = it }, label = { Text("Trackers, one per line") }, minLines = 3, maxLines = 6, modifier = Modifier.fillMaxWidth().padding(top = 14.dp))
             OutlinedTextField(comment, { comment = it }, label = { Text("Comment (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
             Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) { Text("Private torrent"); Text("Disables DHT discovery for this torrent. Tracker addresses can appear in both the .torrent file and the magnet link.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                Column(Modifier.weight(1f)) { Text("Private torrent"); Text("Disables DHT discovery for this torrent. The .torrent file holds the tracker addresses, and any key in them. The magnet link leaves them out.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 Switch(priv, { priv = it })
             }
             Button(enabled = path.isNotBlank() && !busy, onClick = {
@@ -405,7 +405,7 @@ fun CreateScreen(nav: NavHostController) {
                     FilledTonalButton(onClick = { Actions.share(ctx, m) }) { Text("Share") }
                     FilledTonalButton(onClick = { qr = true }) { Text("QR") }
                 }
-                Text("The .torrent file stays in Swarm Pro until you copy it out. Check for private tracker tokens before sharing the link.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
+                Text("The .torrent file stays in Swarm Pro until you copy it out. It holds every tracker address, including any private key in one. The link leaves out keys, and a private torrent's link leaves out its trackers too, so others need the .torrent file.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
             }
         }
     }

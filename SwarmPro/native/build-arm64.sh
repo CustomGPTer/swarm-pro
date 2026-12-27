@@ -53,10 +53,13 @@ for i in posix_part_file posix_storage storage_utils; do
  $CXX $CF -c $i.cpp -o arm/$i.o
 done
 $CXX $CF -c "$BRIDGE" -o arm/swarm_disk.o 
+$CXX $CF -c "$here/swarm_trust.cpp" -o arm/swarm_trust.o
+$CXX $CF -c session_impl.cpp -o arm/session_impl.o
+test "$(grep -c 'swarm_trust(m_ssl_ctx.native_handle())' session_impl.cpp)" = 1
 test "$(grep -c 'swarm_open(fn.c_str()' posix_storage.cpp)" = 2
 test "$(grep -c 'swarm_open(fn.c_str()' posix_part_file.cpp)" = 2
 test "$(grep -c 'swarm_unlink_part(p.c_str())' posix_part_file.cpp)" = 1
-printf '%s\n' "$SWIG/libtorrent_jni.cpp" lt/src/*.cpp lt/src/kademlia/*.cpp lt/src/ed25519/*.cpp | grep -vE '/(storage_utils|mmap_storage|mmap_disk_io|mmap|posix_storage|posix_part_file|rtc_stream|rtc_signaling|websocket_stream)\.cpp' | xargs -n1 -P3 bash -c 'compile_native_file "$1"' --
+printf '%s\n' "$SWIG/libtorrent_jni.cpp" lt/src/*.cpp lt/src/kademlia/*.cpp lt/src/ed25519/*.cpp | grep -vE '/(storage_utils|mmap_storage|mmap_disk_io|mmap|posix_storage|posix_part_file|session_impl|rtc_stream|rtc_signaling|websocket_stream)\.cpp' | xargs -n1 -P3 bash -c 'compile_native_file "$1"' --
 echo '#include <boost/json/src.hpp>' > json.cpp
 $CXX $CF -c json.cpp -o arm/json.o
 bash "$here/rtc-build.sh"

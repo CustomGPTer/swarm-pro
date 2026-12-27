@@ -158,9 +158,9 @@ object Help {
                 "Info" to "Progress, speed, how many people are connected, where it is saved.",
                 "Files" to "Everything inside the torrent. Untick a file to skip it. Tap a finished file to open it. Press and hold to open it in another app. See below for filtering and changing many files at once.",
                 "Peers" to "The people you are connected to right now.",
-                "Trackers" to "The servers helping this torrent find people. You can add another one.",
+                "Trackers" to "The servers helping this torrent find people. They come from the magnet link or .torrent file, and Swarm Pro adds public ones to torrents that aren't private. You can add another.",
                 "Play now" to "Starts a video before it has finished. Swarm Pro fetches the parts the player needs first: the start, a small index at the very end of the file, then on from wherever you are watching. Under the spinner it says what it is waiting for. A few seconds is normal, and so is a short wait each time you jump to a new place.",
-                "The three dots" to "Copy the magnet link, show a QR code, set speed limits for this torrent only, move it up or down the queue, ask the trackers again, re-check the files, or delete.",
+                "The three dots" to "Copy the magnet link, show a QR code (a private torrent's link leaves out your tracker key, so others need to get it from the tracker's own site), set speed limits for this torrent only, move it up or down the queue, ask the trackers again, re-check the files, or delete.",
             ),
             h("The Files tab: finding and changing files"),
             points(
@@ -458,7 +458,7 @@ object Help {
 
         HelpTopic("privacy", Icons.Filled.Security, "Privacy and staying safe", "What other people can see, VPNs, and fake files", listOf(
             h("What others can see"),
-            p("Peers, trackers and DHT nodes can see the address you connect from. Search sites see your query and the address used for that request. A public IP can identify your connection."),
+            p("Peers, trackers, DHT nodes and any web links in a torrent can see the address you connect from. Web links that lead to your home network are ignored. Search sites see your query and the address used for that request. A public IP can identify your connection."),
             h("VPN"),
             p("A VPN is a separate service. Check that your VPN provider includes Swarm Pro in its tunnel. In Settings, open Privacy and safety and choose VPN guard."),
             points(
@@ -508,7 +508,7 @@ object Help {
             points(
                 "Downloads stay private" to "Files stay in app storage until you export them. Use the vault for additional protection after completion.",
                 "Hide older private downloads from USB" to "Shows only if you have private downloads from before version 1.2, which were kept in a folder a computer can see over USB. Moves them into Swarm Pro's internal storage.",
-                "Review older downloads" to "Old transfers outside private storage are paused. Copy them inside before resuming. Check the originals separately as they remain in their old locations.",
+                "Review older downloads" to "Old transfers outside private storage are paused. Copy them inside before resuming. A magnet that had no files yet is set up again instead. Check the originals separately as they remain in their old locations.",
                 "Review shared storage" to "Checks previous locations for existing items and removes empty standard Swarm Pro folders. Custom folders and files are left alone.",
                 "Sort into folders" to "Puts downloads into Movies, TV, Music, Books, Pictures, Software, Games, Archives or Other, going by the files inside.",
                 "Incoming Port" to "Leave at 0 unless you know you need a particular one.",
@@ -549,12 +549,12 @@ object Help {
                 "Download matches automatically" to "A matching new item can start a transfer without a separate prompt. Use this only with feeds you trust.",
             ),
             h("Create a torrent"),
-            p("Share something of your own. Pick a file or folder, tap Create and seed, and Swarm Pro gives you a magnet link to send to people. The original stays where it is. Swarm Pro shares a private encrypted copy and saves the .torrent inside the app. Use Copy .torrent out to Downloads if needed. Your phone has to be on, with Swarm Pro running, for others to download it from you. Check the tracker addresses first. Both the magnet link and the new .torrent file may contain a private tracker token."),
+            p("Share something of your own. Pick a file or folder, tap Create and seed, and Swarm Pro gives you a magnet link to send to people. The original stays where it is. Swarm Pro shares a private encrypted copy and saves the .torrent inside the app. Use Copy .torrent out to Downloads if needed. Your phone has to be on, with Swarm Pro running, for others to download it from you. Check the tracker addresses first. The new .torrent file may contain a private tracker key. The magnet link leaves keys out."),
             h("Browser"),
             p("Enter an HTTPS address or search using DuckDuckGo. The house icon saves the current address as your start page. Avoid saving addresses with private tokens. Review each browser transfer and tap Add or Cancel."),
             h("About and backup"),
             points(
-                "Save encrypted backup" to "Choose a destination and set a separate password of 12 to 128 characters. Keep it safe. The .swpbackup file holds torrent links, sources, API keys, feeds, watchlist and selected settings. Downloaded files, the vault, app lock and proxy credentials are excluded.",
+                "Save encrypted backup" to "Choose a destination and set a separate password of 12 to 128 characters. Keep it safe. The .swpbackup file holds torrent links, sources, API keys, feeds, watchlist and selected settings. Private torrents are saved without their trackers, so add those again from their .torrent files. Downloaded files, the vault, app lock and proxy credentials are excluded.",
                 "Restore encrypted backup" to "Pick your file, enter its password, review the contents and tap Import. Restoring can start transfers and background checks. Saving and restoring require fresh identity verification when app lock is on.",
                 "Import older JSON" to "Use only a backup you made. Old files can expose API keys and links. Legacy import skips torrents and feeds, and leaves newly added sources disabled. Review the watchlist and remove old copies you no longer need.",
                 "Check for updates" to "Contacts torusapps.com to check for a new release.",

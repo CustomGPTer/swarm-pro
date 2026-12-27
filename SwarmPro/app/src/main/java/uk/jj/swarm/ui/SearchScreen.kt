@@ -415,8 +415,8 @@ fun ResultScreen(nav: NavHostController) {
                     if (adding) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Icon(if (added) Icons.Filled.Check else Icons.Filled.Download, null); Spacer(Modifier.width(6.dp))
                     Text(when { adding -> "Getting the link…"; added -> "In Torrents"; picked != null -> "Download ${picked.size} of ${files!!.size}"; else -> "Download" }, maxLines = 1)
                 }
-                if (magnet != null) FilledTonalIconButton(onClick = { Actions.copy(ctx, magnet, "Magnet link copied") }) { Icon(Icons.Filled.ContentCopy, "Copy magnet link") }
-                if (magnet != null) FilledTonalIconButton(onClick = { Actions.share(ctx, magnet) }) { Icon(Icons.Filled.Share, "Share") }
+                if (magnet != null) FilledTonalIconButton(onClick = { Actions.copy(ctx, Magnet.shareable(magnet, false).link, "Magnet link copied") }) { Icon(Icons.Filled.ContentCopy, "Copy magnet link") }
+                if (magnet != null) FilledTonalIconButton(onClick = { Actions.share(ctx, Magnet.shareable(magnet, false).link) }) { Icon(Icons.Filled.Share, "Share") }
                 if (magnet != null) FilledTonalIconButton(onClick = { qr = true }) { Icon(Icons.Filled.QrCode2, "QR code") }
             }
             Labeled("Source", h.source)
@@ -474,7 +474,7 @@ fun ResultScreen(nav: NavHostController) {
             }
         }
     }
-    if (qr && magnet != null) QrDialog(magnet) { qr = false }
+    if (qr && magnet != null) QrDialog(Magnet.shareable(magnet, false).link) { qr = false }
     if (confirm) RiskyDialog(h.copy(size = size), files, { confirm = false }) { confirm = false; download() }
 }
 

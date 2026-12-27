@@ -59,7 +59,7 @@ class UpgradeStorage193Test {
             assertTrue(db.torrents().single().userPaused)
             assertFalse(File(Prefs.defaultBase).exists())
             assertArrayEquals(content,source.readBytes())
-            assertEquals(1, Engine.importHeld())
+            assertEquals(Engine.Imported(1, 0, 0), Engine.importHeld())
             awaitState { Engine.find(hash) != null }
             val dest = File(Engine.find(hash)!!.savePath(), source.name)
             assertTrue(dest.canonicalFile.toPath().startsWith(Store.privateRoot(ctx).canonicalFile.toPath()))
