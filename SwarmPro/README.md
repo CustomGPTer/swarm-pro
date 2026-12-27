@@ -5,9 +5,9 @@ Swarm Pro by Jonathan Jackson – torusapps.com is a BitTorrent client for ARM64
 [Downloads and release notes](https://github.com/CustomGPTer/swarm-pro/releases)
 
 
-## Trackers and web links in 1.9.4
+## Trackers and web links
 
-Swarm Pro uses every tracker and web link in a .torrent file. Earlier versions kept only the file list, so private torrents could not start. Transfers you already have get theirs back from the saved copy of the file. Paused ones stay paused.
+Swarm Pro uses every tracker and web link in a .torrent file. Transfers already in your list pick theirs up from the saved copy of the file, and paused ones stay paused.
 
 - **Secure trackers** (`https://`) are checked against the certificate authorities Android trusts. A server that fails the check is refused.
 - **Your private tracker key stays with you.** Share, Copy magnet link and QR codes leave trackers and web links out for a private torrent, and leave out any address that may hold a key for other torrents. Backups do the same. The .torrent file itself still holds the key, because the tracker needs it.
