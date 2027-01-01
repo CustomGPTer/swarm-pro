@@ -95,6 +95,8 @@ class App : Application() {
         Thread {
             try { File(cacheDir, "WebView").deleteRecursively() } catch (e: Exception) { }
             try { File(applicationInfo.dataDir, "app_webview/Default/Visited Links").delete() } catch (e: Exception) { }
+            // 1.9.7: cover pictures that the all-formats player saved before this version.
+            uk.jj.swarm.play.CoverCache.sweep(this)
         }.start()
         Workers.schedule(this)
         // 1.0 had a daily GitHub source-list refresh; that list is gone, so make sure its job is too.

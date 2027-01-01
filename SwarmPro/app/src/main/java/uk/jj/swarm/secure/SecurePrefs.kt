@@ -60,7 +60,13 @@ class SecurePrefs private constructor(private val ctx: Context, private val file
             val p = current ?: return false
             return p.edit().apply(change).commit()
         }
-        fun finishErasure(ctx: Context, browserPending: Boolean = false) {
+        /** 1.9.7: writes the settings again under the data key in use now, and checks they open with that key alone. */
+        fun renew(): Boolean {
+            val p = current ?: return false
+            return p.writeNow() && DataKey.current(p.ctx, p.file.readBytes(), AAD)
+        }
+        /** [last] runs once the settings hold nothing private, and before the erase counts as finished. */
+        fun finishErasure(ctx: Context, browserPending: Boolean = false, last: () -> Unit = {}) {
             val p = checkNotNull(current)
             check(inErasure && erasurePending(ctx))
             // Preserve the user's restrictive network choices. Remove all private endpoints
@@ -73,6 +79,7 @@ class SecurePrefs private constructor(private val ctx: Context, private val file
             }.commit())
             check(p.all.keys.all { it in keep || it == "postEraseReview" })
             check(p.getBoolean("postEraseReview", false))
+            last()
             if (browserPending) {
                 // Keep the durable erase marker. The next clean process will finish
                 // the browser profile sweep before any browsing, setup or transfer.
@@ -176,7 +183,7 @@ class SecurePrefs private constructor(private val ctx: Context, private val file
 
     @Volatile private var failed = false
     private fun load() {
-        val clear = Crypto.gcmDecrypt(file.readBytes(), DataKey.get(ctx), AAD)
+        val clear = DataKey.open(ctx, file.readBytes(), AAD)
         val o = try { JSONObject(String(clear, Charsets.UTF_8)) } finally { clear.fill(0) }
         val loaded = HashMap<String, Any>()
         for (k in o.keys()) {

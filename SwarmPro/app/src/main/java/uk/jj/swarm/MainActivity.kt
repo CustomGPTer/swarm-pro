@@ -109,7 +109,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                     failed -> "Swarm Pro has stopped network activity. It could not open or update protected data safely. Unlock your phone, check free space, then reopen the app to retry. Clearing app data deletes your vault."
                     restartForBrowser -> "Android may still have browser files open. Close Swarm Pro, then reopen it to finish and verify deletion. Transfers stay blocked until cleanup is complete."
                     erasing -> "Transfers are blocked. If interrupted, cleanup will retry next time you open Swarm Pro."
-                    else -> "Your vault, private downloads, history and credentials have been removed. Public files and exported copies remain. Review your settings when you reopen Swarm Pro. Network restrictions remain in place. If you used a proxy, enter its details again before connecting."
+                    else -> "Your vault, private downloads, history, credentials and the DHT index have been removed. Public files and exported copies remain. Review your settings when you reopen Swarm Pro. Network restrictions remain in place. If you used a proxy, enter its details again before connecting."
                 })
                 if (!erasing || failed || restartForBrowser) Button(onClick = {
                     if (failed || restartForBrowser || SecurePrefs.completeReview()) {

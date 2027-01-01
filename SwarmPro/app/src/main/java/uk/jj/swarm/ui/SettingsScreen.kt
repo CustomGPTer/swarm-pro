@@ -551,7 +551,7 @@ private fun ProPrivacySettings() {
         Row(Modifier.fillMaxWidth().clickable { if (erase) changeErase(false) else eraseAsk = true }.padding(horizontal = 22.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Erase after 10 wrong tries", fontSize = 16.sp)
-                Text("Optional. The fourth wrong PIN or password starts a 30-second wait. Further wrong tries increase the delay, even after a restart. With this on, the 10th wrong try in a row starts erasing the vault, private downloads, history, feeds, sources, credentials and saved settings apart from network protections.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Optional. The fourth wrong PIN or password starts a 30-second wait. Further wrong tries increase the delay, even after a restart. With this on, the 10th wrong try in a row starts erasing the vault, private downloads, history, feeds, sources, credentials, the DHT index and saved settings apart from network protections.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Switch(erase, { on -> if (on) eraseAsk = true else changeErase(false) })
         }
@@ -559,7 +559,7 @@ private fun ProPrivacySettings() {
     }
     uk.jj.swarm.ManualEraseRow()
     if (eraseAsk) ChoiceDialog("Erase after 10 wrong tries?", "Cancel", "Turn on", { eraseAsk = false }, { eraseAsk = false; changeErase(true) }) {
-        Text("If someone gets the PIN or password wrong 10 times in a row, Swarm Pro erases the vault, private downloads, history, saved searches, feeds, sources, credentials and most settings. After cleanup, App lock resets. Network restrictions remain. Public files, exported copies and saved backups remain.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
+        Text("If someone gets the PIN or password wrong 10 times in a row, Swarm Pro erases the vault, private downloads, history, saved searches, feeds, sources, credentials, the DHT index and most settings. After cleanup, App lock resets. Network restrictions remain. Public files, exported copies and saved backups remain.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
     }
     setPin?.let { turningOn ->
         uk.jj.swarm.SetPinDialog({ p, isPassword ->

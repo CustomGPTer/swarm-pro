@@ -1,4 +1,4 @@
-# Swarm Pro 1.9.6 for Android
+# Swarm Pro 1.9.7 for Android
 
 Swarm Pro by Jonathan Jackson – torusapps.com is a BitTorrent client for ARM64 devices running Android 10 or later. The Android application ID is `uk.jj.swarmpro`. See [security and privacy](../SECURITY.md) for storage, sharing, erasure and network limits.
 
@@ -34,7 +34,7 @@ Removing a torrent keeps the downloaded files unless **And downloaded files** is
 
 In Settings, **Erase all private data** requires two confirmations including typing `ERASE`, followed by fresh authentication when App lock is on. The optional **Erase after 10 wrong tries** starts the same cleanup after ten consecutive wrong credentials. The app blocks transfers during cleanup and retries interrupted work on launch. If prompted, close and reopen to finish browser cleanup. Wait for **Private data erased** and acknowledge it.
 
-Private erase covers private downloads, the vault, private torrent records, private history, sources, feeds, credentials and most settings. It resets App lock and preserves network restrictions. Public files, some public torrent records and the public DHT index can remain. Normal uninstall with app data removal clears app-private storage. Neither operation removes copies held by other apps, backup providers or peers, or proves physical flash sanitisation. Review hidden fragments from older interrupted exports separately.
+Private erase covers private downloads, the vault, private torrent records, private history, sources, feeds, credentials, the DHT index and most settings. It replaces the key that protected those records, resets App lock and preserves network restrictions. Public files and some public torrent records can remain. Normal uninstall with app data removal clears app-private storage. Neither operation removes copies held by other apps, backup providers or peers, or proves physical flash sanitisation. Review hidden fragments from older interrupted exports separately.
 
 ## Other features
 

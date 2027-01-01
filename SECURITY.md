@@ -1,6 +1,6 @@
 # Swarm Pro security and privacy
 
-Swarm Pro 1.9.6 protects new private downloads on the phone. BitTorrent still allows other peers to receive pieces while a download is in progress or seeding. A VPN can change the address peers see, but peers still receive the data you send.
+Swarm Pro 1.9.7 protects new private downloads on the phone. BitTorrent still allows other peers to receive pieces while a download is in progress or seeding. A VPN can change the address peers see, but peers still receive the data you send.
 
 ## Trackers and web links
 
@@ -36,7 +36,7 @@ The lock uses Argon2id and Android Keystore. There is no recovery code. Strong b
 | Remove a torrent | The downloaded files stay by default. **And downloaded files** includes the torrent’s tracked files, even in shared folders. Separate copies and sealed vault items remain. |
 | Delete a private file or vault item | For new protected files, Swarm Pro removes the file’s Keystore entry and checks removal along with the stored files. Older formats may require a best-effort overwrite and deletion. Check the result for failures. |
 | Delete a history entry | Removes that record. It does not delete downloaded files or give each deleted record a separate key. |
-| **Erase all private data** in Settings | Stops transfers and removes private downloads, the vault, private torrent records, search and playback history, saved searches, sources, feeds, credentials and most settings. It resets App lock. Public files, recognised public torrent records, the public DHT index and selected network restrictions can remain. |
+| **Erase all private data** in Settings | Stops transfers and removes private downloads, the vault, private torrent records, search and playback history, saved searches, sources, feeds, credentials, the DHT index and most settings. It replaces the key that protected those records and resets App lock. Public files, recognised public torrent records and selected network restrictions can remain. |
 | Uninstall and remove app data | Android normally removes app-private files and the app’s Keystore entries. Swarm Pro cannot run its own cleanup checks after removal. Keeping app data or archiving the app is different from deleting it. |
 
 To use **Erase all private data**, review the warning, continue, type `ERASE` and confirm. With App lock on, verify your identity again. The app blocks transfers during cleanup. If asked, close and reopen the app to finish clearing browser files. If interrupted, reopen the app to retry. Wait for **Private data erased**, then tap **Acknowledge and close**. On reopening, complete any required setup and review network protections. A previously enabled proxy needs its details entered again.

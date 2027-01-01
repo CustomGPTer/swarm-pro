@@ -17,7 +17,12 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
+import uk.jj.swarm.play.CoverCache
 import uk.jj.swarm.search.SourceHealth
+import uk.jj.swarm.secure.DataKey
+import uk.jj.swarm.secure.PrivateStore
+import uk.jj.swarm.secure.SecureFiles
+import uk.jj.swarm.secure.SecurePrefs
 
 /** Clear app-owned auxiliary data without walking public folders or following links. */
 internal object PrivateEraseCleanup {
@@ -54,8 +59,21 @@ internal object PrivateEraseCleanup {
         return true
     }
 
+    /**
+     * 1.9.7: the key that encrypted the history, settings and transfer records is replaced, so copies of what was just
+     * erased can't be opened even if the phone's storage still holds them. What is left is written again under the new
+     * key: the kept network settings, and the records of transfers in public folders.
+     */
+    fun replaceKey(ctx: Context, store: PrivateStore) = DataKey.replace(ctx) {
+        check(SecurePrefs.renew())
+        check(store.renew())
+        val resume = File(ctx.filesDir, "resume")
+        if (resume.exists()) checkNotNull(resume.listFiles()).forEach { SecureFiles.renew(ctx, it) }
+    }
+
     fun clear(ctx: Context, coldStart: Boolean): Boolean {
         SourceHealth.erase(ctx)
+        check(CoverCache.sweep(ctx))
         ctx.getSystemService(NotificationManager::class.java)?.cancelAll()
         remove(File(ctx.cacheDir, "meta"))
         remove(File(ctx.filesDir, "blocklist.txt"))

@@ -86,7 +86,7 @@ internal fun ManualEraseRow() {
         }
         cancel()
     }
-    ValueRow("Erase all private data", "", "Remove private downloads, vault files, history and credentials. Public files and exported copies remain.") {
+    ValueRow("Erase all private data", "", "Remove private downloads, vault files, history, credentials and the DHT index. Public files and exported copies remain.") {
         session = Keyring.epoch
         hadLock = Prefs.lockOn
         text = ""
@@ -99,9 +99,9 @@ internal fun ManualEraseRow() {
             title = { Text("Erase all private data?") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
-                    Text("This stops transfers and removes your vault, private downloads, private torrent records, search and playback history, saved searches, sources, feeds, credentials and most settings. It resets App lock.")
+                    Text("This stops transfers and removes your vault, private downloads, private torrent records, search and playback history, saved searches, sources, feeds, credentials, the DHT index and most settings. It resets App lock.")
                     Spacer(Modifier.height(12.dp))
-                    Text("Network restrictions stay in place. Public files, public torrent records, the DHT index, exports, saved backups and copies held by other apps or peers can remain.")
+                    Text("Network restrictions stay in place. Public files, public torrent records, exports, saved backups and copies held by other apps or peers can remain.")
                     Spacer(Modifier.height(12.dp))
                     Text("Follow any restart prompt and wait for the completion message. Swarm Pro cannot verify physical erasure of flash storage.")
                 }

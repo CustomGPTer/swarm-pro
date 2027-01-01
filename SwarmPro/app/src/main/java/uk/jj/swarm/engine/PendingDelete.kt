@@ -88,7 +88,7 @@ internal class PendingDelete(private val ctx: Context, private val journal: File
             verified = false
             return
         }
-        val plain = Crypto.gcmDecrypt(data.copyOfRange(magic.size, data.size), DataKey.get(ctx), aad)
+        val plain = DataKey.open(ctx, data.copyOfRange(magic.size, data.size), aad)
         val entries = try { JSONArray(String(plain, Charsets.UTF_8)) } finally { plain.fill(0) }
         for (i in 0 until entries.length()) {
             val obj = entries.getJSONObject(i)

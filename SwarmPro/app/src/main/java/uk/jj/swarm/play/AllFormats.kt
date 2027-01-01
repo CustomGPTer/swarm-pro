@@ -48,9 +48,46 @@ import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.interfaces.IMedia
 import org.videolan.libvlc.util.VLCVideoLayout
 import uk.jj.swarm.Kind
+import uk.jj.swarm.LegacyErase
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+
+/**
+ * 1.9.7: the all-formats engine saves a video's built-in cover picture, as an ordinary unencrypted file, in a folder
+ * that can be named after its artist and album. It has no setting to stop this, so an empty file takes that folder's
+ * place and the engine has nowhere to save to. Playing is not affected, and the font list it keeps beside it stays.
+ */
+internal object CoverCache {
+    /** The folder LibVLC takes as its home folder. */
+    private const val HOME = "vlc"
+
+    /** Deletes every cover saved by an earlier version and keeps the folder shut. True once that is checked. */
+    @Synchronized fun close(ctx: Context): Boolean = try {
+        val cache = File(ctx.applicationContext.getDir(HOME, Context.MODE_PRIVATE), ".cache")
+        val art = File(cache, "art")
+        if (!shut(art)) {
+            if (Files.exists(art.toPath(), NOFOLLOW_LINKS)) remove(art)
+            cache.mkdirs()
+            art.createNewFile()
+        }
+        shut(art)
+    } catch (_: Exception) { false }
+
+    /** The same for a phone where the engine may never have run: its folder is not created just to be checked. */
+    fun sweep(ctx: Context): Boolean = !File(ctx.applicationContext.dataDir, "app_$HOME").exists() || close(ctx)
+
+    private fun shut(f: File) = Files.isRegularFile(f.toPath(), NOFOLLOW_LINKS) && f.length() == 0L
+
+    /** Links are removed, never followed. */
+    private fun remove(f: File) {
+        if (Files.isDirectory(f.toPath(), NOFOLLOW_LINKS)) checkNotNull(f.listFiles()).forEach { remove(it) }
+        else if (Files.isRegularFile(f.toPath(), NOFOLLOW_LINKS)) LegacyErase.overwrite(f)
+        Files.delete(f.toPath())
+    }
+}
 
 /**
  * Swarm Pro 1.3: which of the two built-in players opens a file.
@@ -333,6 +370,8 @@ class AllFormatsPlayer(private val act: Activity, private val title: String, pri
             "--no-sub-autodetect-file",       // subtitles are added by Swarm Pro itself
             "--no-video-title-show", "--no-snapshot-preview", "--no-stats", "--quiet"
         )
+        // 1.9.7: without this the engine would leave the video's cover picture on the phone unencrypted.
+        check(CoverCache.close(act)) { "The player's folder could not be closed" }
         val l = LibVLC(act, options)
         lib = l
         val p = MediaPlayer(l)

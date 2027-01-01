@@ -8,6 +8,9 @@ import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
@@ -124,6 +127,21 @@ object Crypto {
 
     fun seal(ctx: Context, alias: String, unlockedAlias: String? = null): DeviceSeal = if (testRun) TestSeal(File(ctx.filesDir, "secure/test-$alias.key")) else ChipSeal(alias, unlockedAlias)
 
+    /** Deletes every sealing key whose name starts with [prefix], apart from [keep], and checks that they have gone. */
+    fun deleteSeals(ctx: Context, prefix: String, keep: String) {
+        fun old(names: List<String>) = names.filter { it.startsWith(prefix) && it != keep }
+        if (testRun) {
+            val dir = File(ctx.filesDir, "secure")
+            fun names() = dir.list().orEmpty().filter { it.startsWith("test-") && it.endsWith(".key") }.map { it.removePrefix("test-").removeSuffix(".key") }
+            for (n in old(names())) File(dir, "test-$n.key").delete()
+            check(old(names()).isEmpty())
+        } else {
+            val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            for (n in old(store.aliases().toList())) store.deleteEntry(n)
+            check(old(KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.aliases().toList()).isEmpty()) { "An old key could not be removed" }
+        }
+    }
+
     /** PC tests only: makes the next seals fail, to stand in for a phone whose security chip can't be used. */
     @Volatile var testChipBroken = false
 
@@ -155,22 +173,66 @@ object Crypto {
  * saved searches, feeds, search sites, the downloaded-before list, each torrent's resume files, and settings.
  * It is a random key sealed by the security chip, so Swarm Pro can read it while locked (downloads carry on),
  * but a copy of the files taken off the phone can't be read.
+ *
+ * 1.9.7: Erase all private data replaces it ([replace]), and the chip's key that sealed it, so nothing written before
+ * the erase can be opened again. While that is happening secure/data.key holds both keys, new one first. If it is
+ * interrupted at any point every file can still be opened, and the erase finishes the next time Swarm Pro starts.
  */
 object DataKey {
+    /** One key, sealed by the chip's first key for this, as written by every version up to 1.9.6 and by new installs. */
     private val MAGIC = "SWPDK001".toByteArray(Charsets.US_ASCII)
     private val PLAIN = "SWPDK000".toByteArray(Charsets.US_ASCII)
+    /** One or two keys, each with the name of the chip's key that sealed it. */
+    private val NAMED = "SWPDK002".toByteArray(Charsets.US_ASCII)
+    private const val PREFIX = "swarmpro-data-"
+    private const val FIRST = PREFIX + "v1"
+    private class Entry(val alias: String, val sealed: ByteArray)
+
     private var owner: Context? = null
     @Volatile private var key: ByteArray? = null
+    private var previous: ByteArray? = null        // only while [replace] is under way
     @Volatile var chipBacked = false; private set
+
+    private fun file(app: Context) = File(app.filesDir, "secure/data.key")
+    private fun starts(b: ByteArray, magic: ByteArray) = b.size > 8 && b.copyOfRange(0, 8).contentEquals(magic)
+
+    private fun entries(b: ByteArray): List<Entry> = when {
+        starts(b, MAGIC) -> listOf(Entry(FIRST, b.copyOfRange(8, b.size)))
+        starts(b, NAMED) -> DataInputStream(b.inputStream(8, b.size - 8)).use { i ->
+            val n = i.readUnsignedByte(); check(n in 1..2) { "Data key unreadable" }
+            val all = List(n) {
+                val alias = i.readUTF(); check(alias.matches(Regex("$PREFIX[0-9a-z]{2,40}"))) { "Data key unreadable" }
+                Entry(alias, ByteArray(i.readUnsignedShort()).also { i.readFully(it) })
+            }
+            check(i.read() < 0) { "Data key unreadable" }
+            all
+        }
+        else -> error("Data key unreadable")
+    }
+    private fun pack(all: List<Entry>): ByteArray = ByteArrayOutputStream().also { out ->
+        out.write(NAMED)
+        DataOutputStream(out).use { o -> o.writeByte(all.size); for (e in all) { o.writeUTF(e.alias); o.writeShort(e.sealed.size); o.write(e.sealed) } }
+    }.toByteArray()
+
+    /** Seals [k] with the chip's key named [alias] and opens it again before it is relied on. */
+    private fun sealed(app: Context, alias: String, k: ByteArray): Entry {
+        val seal = Crypto.seal(app, alias)
+        val e = Entry(alias, seal.seal(k))
+        val checkKey = seal.open(e.sealed)
+        try { check(checkKey.contentEquals(k)) } finally { checkKey.fill(0) }
+        return e
+    }
+    private fun hardware(app: Context, alias: String) = (Crypto.seal(app, alias) as? ChipSeal)?.hardwareBacked() ?: Crypto.testRun
 
     @Synchronized fun get(ctx: Context): ByteArray {
         val app = ctx.applicationContext
         if (owner === app) key?.let { return it }
         // Re-open the key for a new application. Never encrypt a different store with the
         // cached key, or discard a key still in use by a previous store's background writer.
-        val f = File(app.filesDir, "secure/data.key")
-        val seal = Crypto.seal(app, "swarmpro-data-v1")
+        val f = file(app)
         val prior = if (f.exists()) f.readBytes() else null
+        var alias = FIRST
+        var before: ByteArray? = null
         val k = when {
             prior == null -> {
                 val dir = f.parentFile!!
@@ -178,31 +240,70 @@ object DataKey {
                     !File(dir, "swarm.initialised").exists()) { "Data key missing" }
                 Crypto.random(32)
             }
-            prior.size > 8 && prior.copyOfRange(0, 8).contentEquals(MAGIC) -> seal.open(prior.copyOfRange(8, prior.size))
             // Migrate a legacy unsealed key only once a verified replacement is available.
-            prior.size == 40 && prior.copyOfRange(0, 8).contentEquals(PLAIN) -> prior.copyOfRange(8, 40)
-            else -> error("Data key unreadable")
+            prior.size == 40 && starts(prior, PLAIN) -> prior.copyOfRange(8, 40)
+            else -> {
+                val all = entries(prior)
+                alias = all[0].alias
+                before = all.getOrNull(1)?.let { Crypto.seal(app, it.alias).open(it.sealed) }
+                Crypto.seal(app, alias).open(all[0].sealed)
+            }
         }
         try {
-            check(k.size == 32)
-            if (prior == null || prior.copyOfRange(0, 8).contentEquals(PLAIN)) {
-                val sealed = seal.seal(k)
-                val checkKey = seal.open(sealed)
-                try { check(checkKey.contentEquals(k)) } finally { checkKey.fill(0) }
-                Crypto.atomicWrite(f, MAGIC + sealed)
-            }
-            chipBacked = (seal as? ChipSeal)?.hardwareBacked() ?: Crypto.testRun
+            check(k.size == 32 && (before == null || before.size == 32))
+            if (prior == null || starts(prior, PLAIN)) Crypto.atomicWrite(f, MAGIC + sealed(app, FIRST, k).sealed)
+            chipBacked = hardware(app, alias)
             owner = app
+            previous = before
             key = k
             return k
         } catch (e: Exception) {
-            k.fill(0)
+            k.fill(0); before?.fill(0)
             throw e
         } finally { prior?.fill(0) }
     }
 
+    /** Opens something encrypted with the data key. While the key is being replaced it may still be under the old one. */
+    fun open(ctx: Context, data: ByteArray, aad: String): ByteArray {
+        val (now, before) = synchronized(this) { get(ctx) to previous }
+        return try { Crypto.gcmDecrypt(data, now, aad) } catch (e: Exception) { if (before == null) throw e; Crypto.gcmDecrypt(data, before, aad) }
+    }
+
+    /** True when [data] opens with the key in use now, without the one it replaced. */
+    fun current(ctx: Context, data: ByteArray, aad: String): Boolean = try { Crypto.gcmDecrypt(data, get(ctx), aad).fill(0); true } catch (_: Exception) { false }
+
+    /**
+     * 1.9.7: a new key, sealed by a new key in the chip. Called at the end of an erase, when what is left holds nothing
+     * private. [rewrite] must write every file the data key still protects again, and throw if it can't: the old key is
+     * then kept, and calling this again carries on. The old key and every older chip key are deleted last, and checked.
+     */
+    fun replace(ctx: Context, rewrite: () -> Unit) {
+        val app = ctx.applicationContext
+        val f = file(app)
+        synchronized(this) {
+            val old = get(app)
+            if (previous == null) {
+                val fresh = Crypto.random(32)
+                val next = sealed(app, PREFIX + Crypto.random(8).joinToString("") { "%02x".format(it) }, fresh)
+                Crypto.atomicWrite(f, pack(listOf(next, entries(f.readBytes())[0])))
+                previous = old
+                key = fresh
+            }
+        }
+        // Not under this object's lock: each store has its own, and asks for the key while holding it.
+        rewrite()
+        synchronized(this) {
+            val now = entries(f.readBytes())[0]
+            Crypto.atomicWrite(f, pack(listOf(now)))
+            // Not zeroed: another thread could still be holding it, and must never encrypt with a blank key.
+            previous = null
+            Crypto.deleteSeals(app, PREFIX, now.alias)
+            chipBacked = hardware(app, now.alias)
+        }
+    }
+
     /** Forgets the key in memory (tests). */
-    @Synchronized fun reset() { key?.fill(0); key = null; owner = null; chipBacked = false }
+    @Synchronized fun reset() { key?.fill(0); key = null; previous?.fill(0); previous = null; owner = null; chipBacked = false }
 }
 
 /**
@@ -223,9 +324,18 @@ object SecureFiles {
 
     fun read(ctx: Context, f: File): ByteArray {
         val b = f.readBytes()
-        return if (b.size >= 32 && b.copyOfRange(0, 4).contentEquals(MAGIC)) Crypto.gcmDecrypt(b.copyOfRange(4, b.size), DataKey.get(ctx), aad(f)) else b
+        return if (b.size >= 32 && b.copyOfRange(0, 4).contentEquals(MAGIC)) DataKey.open(ctx, b.copyOfRange(4, b.size), aad(f)) else b
     }
     fun readText(ctx: Context, f: File): String = String(read(ctx, f), Charsets.UTF_8)
+
+    /** 1.9.7: writes [f] again under the key in use now. A file that no key opens was already damaged, and is left as it is. */
+    fun renew(ctx: Context, f: File) {
+        if (!isEncrypted(f)) return
+        val clear = try { read(ctx, f) } catch (_: Exception) { return }
+        try { write(ctx, f, clear) } finally { clear.fill(0) }
+        val b = f.readBytes()
+        check(DataKey.current(ctx, b.copyOfRange(4, b.size), aad(f)))
+    }
 
     /** Encrypts any plain file left by an older version. Returns how many were done. */
     fun upgrade(ctx: Context, files: List<File>): Int {

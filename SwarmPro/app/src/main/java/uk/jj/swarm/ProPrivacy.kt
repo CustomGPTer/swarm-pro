@@ -394,6 +394,7 @@ object AppLock {
             val store = Db.get(c).store
             check(store.eraseSensitive())
             check(Db.get(c).clearPrivateCaches())
+            check(Db.get(c).dhtErase())
             Keyring.destroy()
             check(!Keyring.configured && !Keyring.unlocked)
             for (name in listOf("secure/sealbox.pub", "secure/sealbox.key", "secure/bio", "crash.txt")) {
@@ -404,7 +405,7 @@ object AppLock {
             Keyring.guard.resetAfterErase()
             check(!Keyring.guard.eraseEnabled && Keyring.guard.failures == 0)
             val browserPending = PrivateEraseCleanup.clear(c, coldStart)
-            SecurePrefs.finishErasure(c, browserPending)
+            SecurePrefs.finishErasure(c, browserPending) { PrivateEraseCleanup.replaceKey(c, store) }
             if (!browserPending) locked.value = false
         } catch (_: Throwable) {
             SecurePrefs.requireRecovery()
@@ -548,7 +549,7 @@ fun LockScreen() {
         }
     }
     if (eraseAsk) uk.jj.swarm.ui.ChoiceDialog("Erase and start again?", "Cancel", "Erase", { eraseAsk = false }, { eraseAsk = false; scope.launch { withContext(Dispatchers.Default) { AppLock.eraseAll() } } }) {
-        Text("This permanently deletes your vault, private downloads, search and play history, feeds, sources and stored credentials. It resets the app lock. Public files remain. You must review your network settings before connecting again.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
+        Text("This permanently deletes your vault, private downloads, search and play history, feeds, sources, stored credentials and the DHT index. It resets the app lock. Public files remain. You must review your network settings before connecting again.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
     }
 }
 

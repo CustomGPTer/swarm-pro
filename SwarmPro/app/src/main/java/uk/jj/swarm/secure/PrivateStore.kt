@@ -27,6 +27,8 @@ import java.util.concurrent.TimeUnit
  * the main file, because the downloader needs them while locked. With the app lock off everything is in the main file.
  */
 class PrivateStore(private val ctx: Context, val file: File = File(ctx.filesDir, "secure/private.dat")) {
+    private companion object { const val AAD = "swarmpro-private-v1" }
+
     class Torrent(val hash: String, var name: String, val added: Long, var userPaused: Boolean, var seedDone: Boolean, var forceSeed: Boolean,
                   var sorted: Boolean, var completed: Boolean, val source: String)
     class Watch(val id: Long, val query: String, var lastCheck: Long, var seen: String, val filters: String, val dht: Boolean)
@@ -99,7 +101,7 @@ class PrivateStore(private val ctx: Context, val file: File = File(ctx.filesDir,
 
     private fun load() {
         if (!file.isFile) { fresh = true; return }
-        val o = try { JSONObject(String(Crypto.gcmDecrypt(file.readBytes(), DataKey.get(ctx), "swarmpro-private-v1"), Charsets.UTF_8)) } catch (e: Exception) {
+        val o = try { JSONObject(String(DataKey.open(ctx, file.readBytes(), AAD), Charsets.UTF_8)) } catch (e: Exception) {
             SecurePrefs.requireRecovery()
             return
         }
@@ -211,7 +213,7 @@ class PrivateStore(private val ctx: Context, val file: File = File(ctx.filesDir,
                 try { Crypto.atomicWrite(lockedFile, Crypto.gcmEncrypt(synchronized(lock) { sectionJson().toString().toByteArray(Charsets.UTF_8) }, key, "swarmpro-private-locked-v1")) } finally { key.fill(0) }
                 synchronized(lock) { forgetOnUnlock.clear() }
             }
-            Crypto.atomicWrite(file, Crypto.gcmEncrypt(snapshot(withSection = key == null), DataKey.get(ctx), "swarmpro-private-v1")); fresh = false; true
+            Crypto.atomicWrite(file, Crypto.gcmEncrypt(snapshot(withSection = key == null), DataKey.get(ctx), AAD)); fresh = false; true
         } catch (e: Exception) { android.util.Log.w("SwarmPro", "private store", e); false }
     }
 
@@ -238,12 +240,15 @@ class PrivateStore(private val ctx: Context, val file: File = File(ctx.filesDir,
         }
         if (!writeNow() || lockedFile.exists()) return@synchronized false
         try {
-            val bytes = Crypto.gcmDecrypt(file.readBytes(), DataKey.get(ctx), "swarmpro-private-v1")
+            val bytes = DataKey.open(ctx, file.readBytes(), AAD)
             val json = try { JSONObject(String(bytes, Charsets.UTF_8)) } finally { bytes.fill(0) }
             listOf("history", "positions", "watch", "rssSeen", "downloaded", "sources", "feeds", "forget")
                 .all { !json.has(it) || json.getJSONArray(it).length() == 0 }
         } catch (_: Exception) { false }
     }
+
+    /** 1.9.7: writes the file again under the data key in use now, and checks it opens with that key alone. */
+    fun renew(): Boolean = synchronized(ioLock) { writeNow() && DataKey.current(ctx, file.readBytes(), AAD) }
 
     private inline fun JSONArray.forEachObj(f: (JSONObject) -> Unit) { for (i in 0 until length()) f(getJSONObject(i)) }
 }

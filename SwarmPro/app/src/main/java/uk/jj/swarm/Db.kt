@@ -29,6 +29,7 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
     private val appCtx: Context = ctx.applicationContext
     companion object {
         @Volatile private var inst: Db? = null
+        private const val DHT_WORDS = "CREATE VIRTUAL TABLE dht_fts USING fts4(name, files, tokenize=unicode61)"
         fun get(ctx: Context): Db {
             val application = ctx.applicationContext
             inst?.takeIf { it.owner === application }?.let { return it }
@@ -46,10 +47,12 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
         // 1.9.5: set on the main connection, which makes every change. The transaction makes sure of that connection.
         // As a per-connection setting it returned a row, and Android 11 and 12 then refused every other connection, so
         // opening Settings or the DHT tab closed the app.
-        try {
-            db.beginTransactionNonExclusive()
-            try { db.rawQuery("PRAGMA secure_delete=ON", null).use { it.moveToFirst() }; db.setTransactionSuccessful() } finally { db.endTransaction() }
-        } catch (e: Exception) { android.util.Log.w("SwarmPro", "secure delete", e) }
+        try { overwriteDeleted(db, true) } catch (e: Exception) { android.util.Log.w("SwarmPro", "secure delete", e) }
+    }
+
+    private fun overwriteDeleted(db: SQLiteDatabase, on: Boolean) {
+        db.beginTransactionNonExclusive()
+        try { db.rawQuery("PRAGMA secure_delete=" + (if (on) "ON" else "OFF"), null).use { it.moveToFirst() }; db.setTransactionSuccessful() } finally { db.endTransaction() }
     }
 
     /**
@@ -97,7 +100,7 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
         db.execSQL("CREATE TABLE torrents(hash TEXT PRIMARY KEY, name TEXT, added INTEGER, user_paused INTEGER DEFAULT 0, seed_done INTEGER DEFAULT 0, force_seed INTEGER DEFAULT 0, sorted INTEGER DEFAULT 0, completed INTEGER DEFAULT 0, source TEXT DEFAULT '')")
         db.execSQL("CREATE TABLE dht(id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT UNIQUE, name TEXT, size INTEGER, nfiles INTEGER, files TEXT, first_seen INTEGER, seeders INTEGER DEFAULT -1, leechers INTEGER DEFAULT -1, scraped INTEGER DEFAULT 0)")
         db.execSQL("CREATE INDEX dht_seen ON dht(first_seen)")
-        db.execSQL("CREATE VIRTUAL TABLE dht_fts USING fts4(name, files, tokenize=unicode61)")
+        db.execSQL(DHT_WORDS)
         db.execSQL("CREATE TABLE dht_tried(hash TEXT PRIMARY KEY, tries INTEGER, last INTEGER)")
         db.execSQL("CREATE TABLE sources(id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT, name TEXT, url TEXT, apikey TEXT DEFAULT '', enabled INTEGER DEFAULT 1)")
         db.execSQL("CREATE TABLE watch(id INTEGER PRIMARY KEY AUTOINCREMENT, query TEXT, last_check INTEGER DEFAULT 0, seen TEXT DEFAULT '')")
@@ -166,6 +169,7 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
     fun dhtTries(hash: String): Int = writableDatabase.rawQuery("SELECT tries FROM dht_tried WHERE hash=?", arrayOf(hash)).use { if (it.moveToFirst()) it.getInt(0) else 0 }
 
     fun dhtMarkTried(hash: String) {
+        if (uk.jj.swarm.secure.SecurePrefs.networkBlocked) return
         writableDatabase.execSQL("INSERT OR REPLACE INTO dht_tried(hash,tries,last) VALUES(?, COALESCE((SELECT tries FROM dht_tried WHERE hash=?),0)+1, ?)", arrayOf<Any>(hash, hash, System.currentTimeMillis()))
     }
 
@@ -173,6 +177,8 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
         val db = writableDatabase
         db.beginTransaction()
         try {
+            // A fetch that finishes late must not put anything back once an erase has started.
+            if (uk.jj.swarm.secure.SecurePrefs.networkBlocked) return false
             val list = files.lines().filter { it.isNotBlank() }.map { l -> l.substringBefore('\t') to (l.substringAfter('\t', "0").toLongOrNull() ?: 0L) }
             val v = ContentValues().apply { put("hash", hash); put("name", name); put("size", size); put("nfiles", nfiles); put("files", files); put("first_seen", System.currentTimeMillis()); put("kind", Kind.category(name, list)) }
             val id = db.insertWithOnConflict("dht", null, v, SQLiteDatabase.CONFLICT_IGNORE)
@@ -335,6 +341,37 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "swarm.db", n
     }
 
     fun dhtClear() { writableDatabase.apply { execSQL("DELETE FROM dht"); execSQL("DELETE FROM dht_fts"); execSQL("DELETE FROM dht_tried") } }
+
+    /**
+     * 1.9.7: empties the DHT index as part of an erase, gives its space back and checks that it is empty.
+     * The index can be hundreds of MB. Overwriting each deleted page goes through the log first, which needs that much
+     * free space again, so it is switched off here: the file is rebuilt without the old pages and cut short instead.
+     * The word table is dropped and made again because deleting its rows one at a time can take minutes.
+     */
+    fun dhtErase(): Boolean = try {
+        val db = writableDatabase
+        try {
+            overwriteDeleted(db, false)
+            db.beginTransaction()
+            try {
+                db.execSQL("DROP TABLE dht_fts"); db.execSQL(DHT_WORDS)
+                db.execSQL("DELETE FROM dht"); db.execSQL("DELETE FROM dht_tried")
+                db.execSQL("DELETE FROM sqlite_sequence WHERE name='dht'")
+                db.setTransactionSuccessful()
+            } finally { db.endTransaction() }
+            db.execSQL("VACUUM")
+        } finally { overwriteDeleted(db, true) }
+        folded(db) && listOf("dht", "dht_fts", "dht_tried").all { t -> db.rawQuery("SELECT 1 FROM $t LIMIT 1", null).use { !it.moveToFirst() } }
+    } catch (e: Exception) { android.util.Log.w("SwarmPro", "erase index", e); false }
+
+    /** Folds the log back into the database and empties it. Another thread may still be finishing a read, so it waits a little. */
+    private fun folded(db: SQLiteDatabase): Boolean {
+        repeat(40) {
+            if (db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() && it.getInt(0) == 0 }) return true
+            Thread.sleep(250)
+        }
+        return false
+    }
 
     /** How many index entries there are of each type. */
     fun dhtKinds(): Map<String, Long> = writableDatabase.rawQuery("SELECT kind, COUNT(*) FROM dht GROUP BY kind", null).use { c -> buildMap { while (c.moveToNext()) put(c.getString(0) ?: "", c.getLong(1)) } }
