@@ -377,6 +377,7 @@ class PlayerActivity : ComponentActivity() {
         if (musicWasPlaying) Music.pause()
 
         val p = ExoPlayer.Builder(this, DefaultRenderersFactory(this).setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON))
+            .setMediaSourceFactory(DefaultMediaSourceFactory(this, Parsers()))
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
             .setHandleAudioBecomingNoisy(true).build()
         player = p
@@ -409,7 +410,7 @@ class PlayerActivity : ComponentActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 if (isFinishing || player !== p) return
                 // Swarm Pro 1.3: a type or codec the main player can't handle goes to the built-in all-formats engine.
-                if (!switched && Formats.isFormatError(error.errorCode)) { switchToAllFormats(p.currentPosition.coerceAtLeast(0)); return }
+                if (!switched && Formats.isFormatError(error)) { switchToAllFormats(p.currentPosition.coerceAtLeast(0)); return }
                 cantPlay(error.cause?.message ?: error.message ?: "Unknown error")
             }
             override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
@@ -442,7 +443,7 @@ class PlayerActivity : ComponentActivity() {
                     if (MediaPrivacy.blocked || isFinishing || isDestroyed || player !== p) return@post
                     inVault = vaultItem
                     if (Formats.allFormatsFirst(vaultItem.name)) { opened = true; switchToAllFormats(saved); return@post }
-                    p.setMediaSource(ProgressiveMediaSource.Factory(DataSource.Factory { VaultDataSource(applicationContext, vaultItem) })
+                    p.setMediaSource(ProgressiveMediaSource.Factory(DataSource.Factory { VaultDataSource(applicationContext, vaultItem) }, Parsers())
                         .createMediaSource(MediaItem.Builder().setUri(Uri.parse("vault://" + vaultItem.id)).build()))
                     if (saved > 5000) p.seekTo(saved)
                     p.prepare(); p.playWhenReady = true; opened = true
@@ -476,7 +477,7 @@ class PlayerActivity : ComponentActivity() {
                 }
                 if (Formats.allFormatsFirst(name)) { opened = true; switchToAllFormats(saved); return@post }
                 if (stream != null) {
-                    p.setMediaSource(ProgressiveMediaSource.Factory(DataSource.Factory { TorrentDataSource(stream) }).createMediaSource(MediaItem.fromUri(Uri.fromFile(file))))
+                    p.setMediaSource(ProgressiveMediaSource.Factory(DataSource.Factory { TorrentDataSource(stream) }, Parsers()).createMediaSource(MediaItem.fromUri(Uri.fromFile(file))))
                 } else {
                     val b = MediaItem.Builder().setUri(mediaUri)
                     if (subs.isNotEmpty()) b.setSubtitleConfigurations(subs)
@@ -484,7 +485,7 @@ class PlayerActivity : ComponentActivity() {
                         // Route sidecar subtitles through the same private reader as the video.
                         val allowed = (inSubs + file).associateBy { Uri.fromFile(it) }
                         val access = PlaybackAccess(allowed.values.map { it.absolutePath }.toSet())
-                        val source = DefaultMediaSourceFactory(DataSource.Factory { PrivatePlayback(allowed, access) })
+                        val source = DefaultMediaSourceFactory(DataSource.Factory { PrivatePlayback(allowed, access) }, Parsers())
                         p.setMediaSource(source.createMediaSource(b.build()))
                     } else p.setMediaItem(b.build())
                 }
@@ -651,8 +652,10 @@ object Music {
     private var controller: com.google.common.util.concurrent.ListenableFuture<MediaController>? = null
     val state = MutableStateFlow(MusicState())
 
+    @OptIn(UnstableApi::class)
     private fun create(ctx: Context): ExoPlayer {
         val p = ExoPlayer.Builder(ctx.applicationContext)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(ctx.applicationContext, Parsers()))
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
             .setHandleAudioBecomingNoisy(true).build()
         p.addListener(object : Player.Listener {
@@ -715,7 +718,7 @@ object Music {
         if (privateQueue) {
             val access = PlaybackAccess(trackPaths)
             val allowed = tracks.map { File(it.path) }.associateBy { Uri.fromFile(it) }
-            val factory = ProgressiveMediaSource.Factory(DataSource.Factory { PrivatePlayback(allowed, access) })
+            val factory = ProgressiveMediaSource.Factory(DataSource.Factory { PrivatePlayback(allowed, access) }, Parsers())
             p.setMediaSources(items.map { factory.createMediaSource(it) }, startAt, 0)
         } else p.setMediaItems(items, startAt, 0)
         if (MediaPrivacy.blocked) { stop(); return }

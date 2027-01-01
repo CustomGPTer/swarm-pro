@@ -1,6 +1,6 @@
 # Swarm Pro security and privacy
 
-Swarm Pro 1.9.5 protects new private downloads on the phone. BitTorrent still allows other peers to receive pieces while a download is in progress or seeding. A VPN can change the address peers see, but peers still receive the data you send.
+Swarm Pro 1.9.6 protects new private downloads on the phone. BitTorrent still allows other peers to receive pieces while a download is in progress or seeding. A VPN can change the address peers see, but peers still receive the data you send.
 
 ## Trackers and web links
 

@@ -41,6 +41,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.exoplayer.upstream.Loader
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
@@ -72,6 +73,14 @@ object Formats {
      * sound format), rather than a disk or download problem. Those go to the all-formats engine.
      */
     fun isFormatError(code: Int) = code in 3000..5999 || code == PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK
+
+    /**
+     * 1.9.6: also true when the main player itself broke on the file. It reports that as an ordinary read error
+     * ("Unexpected ArrayIndexOutOfBoundsException…") or as an unspecified one, so the code alone isn't enough.
+     */
+    fun isFormatError(error: PlaybackException): Boolean =
+        isFormatError(error.errorCode) || error.errorCode == PlaybackException.ERROR_CODE_UNSPECIFIED ||
+            generateSequence(error.cause) { it.cause }.take(8).any { it is Loader.UnexpectedLoaderException }
 
     /** How much of the start of a file [isLinkList] looks at. */
     const val HEAD = 4096
