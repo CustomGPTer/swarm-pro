@@ -36,6 +36,39 @@ internal class PlaybackAccess(private val paths: Set<String>) {
     }
 }
 
+/**
+ * 1.9.8: a small piece of a private file, decrypted once and then read from memory.
+ *
+ * The main player reads some files a few bytes at a time. Each of those reads decrypted a whole 16 KB page again, and a
+ * 90-minute MKV takes over 40,000 of them before its first picture, so the screen stayed black for a long while. Nothing
+ * here is written anywhere, and it is wiped as soon as the source closes, fails or loses its access.
+ */
+internal class ReadAhead(private val size: Int = 64 * 1024) {
+    private var held = ByteArray(0)
+    private var from = 0
+    private var to = 0
+
+    /**
+     * Reads up to [length] bytes. [most] is how many could be read from this place; [fill] reads from the file itself,
+     * from where the last [fill] ended.
+     */
+    fun read(out: ByteArray, offset: Int, length: Int, most: Long, fill: (ByteArray, Int, Int) -> Int): Int {
+        if (from == to) {
+            if (length >= size) return fill(out, offset, length)
+            if (held.isEmpty()) held = ByteArray(size)
+            val n = fill(held, 0, minOf(size.toLong(), most).toInt())
+            if (n <= 0) return n
+            from = 0; to = n
+        }
+        val n = minOf(length, to - from)
+        held.copyInto(out, offset, from, from + n)
+        from += n
+        return n
+    }
+
+    fun wipe() { held.fill(0); from = 0; to = 0 }
+}
+
 /** Seekable, local-only source for completed audio/video, subtitle sidecars and VLC callbacks. */
 @UnstableApi
 internal class PrivatePlayback(
@@ -46,9 +79,11 @@ internal class PrivatePlayback(
     private var file: PrivateDisk.Reader? = null
     private var current: Uri? = null
     private var remaining = 0L
+    private val ahead = ReadAhead()
 
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
+        ahead.wipe()
         access.checkOpen()
         val source = allowed[dataSpec.uri] ?: throw IOException("Unknown playback source")
         try {
@@ -75,15 +110,16 @@ internal class PrivatePlayback(
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
-        access.checkOpen()
+        try { access.checkOpen() } catch (e: IOException) { ahead.wipe(); throw e }
         if (remaining == 0L) return C.RESULT_END_OF_INPUT
         val reader = file ?: throw IOException("Playback closed")
         val count = minOf(length.toLong(), remaining).toInt()
-        val n = try { reader.read(buffer, offset, count) } catch (e: Exception) {
+        val n = try { ahead.read(buffer, offset, count, remaining, reader::read) } catch (e: Exception) {
+            ahead.wipe()
             buffer.fill(0, offset, offset + count)
             throw IOException("Unable to read private media", e)
         }
-        access.checkAfter(buffer, offset, n)
+        try { access.checkAfter(buffer, offset, n) } catch (e: IOException) { ahead.wipe(); throw e }
         if (n <= 0) throw IOException("Incomplete private media")
         remaining -= n
         bytesTransferred(n)
@@ -92,6 +128,7 @@ internal class PrivatePlayback(
 
     override fun getUri(): Uri? = current
     override fun close() {
+        ahead.wipe()
         val reader = file ?: return
         file = null
         current = null

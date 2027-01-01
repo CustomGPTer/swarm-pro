@@ -37,10 +37,15 @@ import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.Tracks
+import androidx.media3.common.util.CodecSpecificDataUtil
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.upstream.Loader
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
@@ -119,6 +124,58 @@ object Formats {
         isFormatError(error.errorCode) || error.errorCode == PlaybackException.ERROR_CODE_UNSPECIFIED ||
             generateSequence(error.cause) { it.cause }.take(8).any { it is Loader.UnexpectedLoaderException }
 
+    /** 1.9.8: true when the phone's own decoder gave up, so the all-formats engine should use its built-in one. */
+    fun isDecoderError(error: PlaybackException) = error.errorCode in 4000..4999
+
+    /** What the main player should do once it has listed a file's picture and sound. */
+    enum class Plan { PLAY, HAND_OVER, HAND_OVER_BUILT_IN }
+
+    /**
+     * 1.9.8: whether the main player can really show this file.
+     *
+     * It leaves a picture format it doesn't know off its list without saying so, and then plays the sound over a black
+     * screen. And when the phone's decoder isn't made for a picture (10-bit or 4:2:2 colour), it tries it all the same,
+     * which is often a black screen too. Both go to the all-formats engine: the second with that engine's built-in
+     * decoder, because the phone's has already been ruled out. [decodes] answers for a picture on this phone.
+     */
+    fun plan(tracks: Tracks, name: String, decodes: (Format) -> Boolean): Plan {
+        if (tracks.isEmpty) return Plan.PLAY
+        val picture = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+        if (picture.isEmpty()) { if (!Kind.isAudio(name)) return Plan.HAND_OVER }
+        else if (!tracks.isTypeSupported(C.TRACK_TYPE_VIDEO, true)) return Plan.HAND_OVER
+        else if (picture.none { g -> (0 until g.length).any { g.isTrackSupported(it, true) && decodes(g.getTrackFormat(it)) } }) return Plan.HAND_OVER_BUILT_IN
+        if (tracks.containsType(C.TRACK_TYPE_AUDIO) && !tracks.isTypeSupported(C.TRACK_TYPE_AUDIO, true)) return Plan.HAND_OVER
+        return Plan.PLAY
+    }
+
+    /**
+     * True for a picture with more than ordinary 8-bit 4:2:0 colour, from the codec text in the file ("avc1.6E0028" is
+     * 10-bit H.264). Only these are checked against the decoder's list: phones are made for the ordinary ones, and some
+     * leave those off the list.
+     */
+    fun isDemanding(codecs: String?): Boolean {
+        val p = codecs?.trim()?.split('.') ?: return false
+        val profile = p.getOrNull(1) ?: return false
+        return when (p[0]) {
+            "avc1", "avc2", "avc3", "avc4" -> profile.take(2).toIntOrNull(16)?.let { it !in setOf(66, 77, 88, 100) } ?: false
+            "hvc1", "hev1" -> profile.trimStart('A', 'B', 'C') !in setOf("1", "3")
+            "vp09" -> profile != "00"
+            "av01" -> (p.getOrNull(3) ?: "08") != "08" || profile != "0"
+            else -> false
+        }
+    }
+
+    /** Whether a decoder on this phone is made for this picture. */
+    fun phoneDecodes(f: Format): Boolean {
+        if (!isDemanding(f.codecs)) return true
+        // A decoder for plain 10-bit also shows HDR, though not every phone lists that separately.
+        return listOf(f, f.buildUpon().setColorInfo(null).build()).any { g ->
+            CodecSpecificDataUtil.getCodecProfileAndLevel(g) != null && try {
+                MediaCodecUtil.getDecoderInfosSoftMatch(MediaCodecSelector.DEFAULT, g, false, false).any { it.isFormatFunctionallySupported(g) }
+            } catch (_: MediaCodecUtil.DecoderQueryException) { true }
+        }
+    }
+
     /** How much of the start of a file [isLinkList] looks at. */
     const val HEAD = 4096
 
@@ -145,6 +202,59 @@ object Formats {
         for (j in 0 until n) { val b = head[j].toInt() and 0xFF; if (b < 0x09 || b in 0x0E..0x1F || b == 0x7F) return false; if (b >= 0x80) high++ }
         return high * 10 < n * 3
     }
+}
+
+/**
+ * 1.9.8: before its first picture the all-formats engine makes a list of the phone's own fonts, for subtitles. It said it
+ * was playing while it did, so the screen stayed black, for a long time on some phones, and closing it started the job
+ * again. Now the list is made first, with a message on the screen, and kept. It holds the names of the phone's fonts
+ * and nothing about any video.
+ */
+internal object FontList {
+    @Volatile private var made = false
+
+    /** True if this phone has no list yet, so making it will take a while. */
+    fun isFirst(ctx: Context) = File(ctx.applicationContext.dataDir, "app_vlc/.cache/fontconfig").list().isNullOrEmpty()
+
+    /** Makes the list if there isn't one, which can take a while; otherwise only checks it. Not for the main thread. */
+    @Synchronized fun make(ctx: Context) {
+        if (made) return
+        try {
+            check(CoverCache.close(ctx))
+            val l = LibVLC(ctx.applicationContext, ArrayList(ENGINE_OPTIONS))
+            try { made = l.buildFontCache() } finally { l.release() }
+        } catch (_: Throwable) { }   // the engine then makes it while playing, as before
+    }
+}
+
+/** Options for every start of the all-formats engine. */
+internal val ENGINE_OPTIONS = listOf(
+    "--no-metadata-network-access",   // never looks anything up online
+    "--no-auto-preparse",             // reads nothing it wasn't asked to play
+    "--no-playlist-autostart",        // never plays on into other items a file points to
+    "--no-sub-autodetect-file",       // subtitles are added by Swarm Pro itself
+    "--no-video-title-show", "--no-snapshot-preview", "--no-stats", "--quiet"
+)
+
+/**
+ * 1.9.8: notices a player that is running with nothing to see. It is asked every [step] ms, and answers true once there
+ * has been no picture for too long.
+ */
+internal class NoPicture(private val step: Long = 500) {
+    private var soundOnly = 0L
+    private var waiting = 0L
+
+    /**
+     * [playing]: the clock is moving, and there is a picture that hasn't appeared. [stalled]: it isn't moving, though the
+     * file has been read and nothing is being waited for.
+     */
+    fun tooLong(playing: Boolean, stalled: Boolean): Boolean {
+        if (playing) soundOnly += step
+        waiting = if (stalled) waiting + step else 0
+        return soundOnly >= PLAYING || waiting >= STALLED
+    }
+
+    companion object { const val PLAYING = 4_000L; const val STALLED = 10_000L }
 }
 
 /**
@@ -244,8 +354,12 @@ class SecureFd(ctx: Context, private val reader: SeqReader, private val owner: S
  */
 @OptIn(UnstableApi::class)
 @SuppressLint("ClickableViewAccessibility", "SetTextI18n")
-class AllFormatsPlayer(private val act: Activity, private val title: String, private val secure: Boolean, private val cb: Callbacks) {
-    interface Callbacks { fun ended(); fun failed(message: String); fun playing(on: Boolean) }
+class AllFormatsPlayer(private val act: Activity, private val title: String, private val secure: Boolean, private val builtIn: Boolean, private val cb: Callbacks) {
+    interface Callbacks {
+        fun ended(); fun failed(message: String); fun playing(on: Boolean)
+        /** The phone's decoder gives the engine no picture: start again with the engine's built-in one. */
+        fun noPicture()
+    }
 
     private var lib: LibVLC? = null
     private var mp: MediaPlayer? = null
@@ -255,6 +369,9 @@ class AllFormatsPlayer(private val act: Activity, private val title: String, pri
     private fun dp(v: Int) = (v * d).toInt()
 
     @Volatile var buffering = true; private set
+    /** The engine has somewhere to draw, and something to draw there. */
+    private var picture = false
+    private val noPicture = NoPicture()
     private var length = 0L
     private var time = 0L
     private var dragging = false
@@ -271,7 +388,9 @@ class AllFormatsPlayer(private val act: Activity, private val title: String, pri
     private val seek = SeekBar(act)
     private val timeText = label("0:00")
     private val lengthText = label("0:00")
+    private val note = label("").apply { gravity = Gravity.CENTER; visibility = View.GONE }
     private val hide = Runnable { showControls(false) }
+    private val pictureTick = object : Runnable { override fun run() { if (lookForPicture()) ui.postDelayed(this, 500) } }
 
     private val scales = listOf(
         MediaPlayer.ScaleType.SURFACE_BEST_FIT to "Fit to screen", MediaPlayer.ScaleType.SURFACE_FILL to "Fill screen",
@@ -314,9 +433,10 @@ class AllFormatsPlayer(private val act: Activity, private val title: String, pri
     }
 
     private fun build() {
-        if (secure) secureSurfaces(video)
         root.addView(video, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         root.addView(spinner, FrameLayout.LayoutParams(dp(56), dp(56), Gravity.CENTER))
+        root.addView(note, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
+            .apply { topMargin = dp(86); leftMargin = dp(24); rightMargin = dp(24) })
 
         // Top: title and the four option buttons.
         val top = LinearLayout(act).apply {
@@ -363,22 +483,18 @@ class AllFormatsPlayer(private val act: Activity, private val title: String, pri
 
     /** Starts playing. [makeMedia] builds the engine's media; anything it opens goes in [keep] and is closed on release. */
     fun start(makeMedia: (LibVLC, MutableList<Closeable>) -> Media, startAt: Long) {
-        val options = arrayListOf(
-            "--no-metadata-network-access",   // never looks anything up online
-            "--no-auto-preparse",             // reads nothing it wasn't asked to play
-            "--no-playlist-autostart",        // never plays on into other items a file points to
-            "--no-sub-autodetect-file",       // subtitles are added by Swarm Pro itself
-            "--no-video-title-show", "--no-snapshot-preview", "--no-stats", "--quiet"
-        )
         // 1.9.7: without this the engine would leave the video's cover picture on the phone unencrypted.
         check(CoverCache.close(act)) { "The player's folder could not be closed" }
-        val l = LibVLC(act, options)
+        val l = LibVLC(act, ArrayList(ENGINE_OPTIONS))
         lib = l
         val p = MediaPlayer(l)
         mp = p
         p.attachViews(video, null, true, false)
+        // The engine only adds the surfaces it draws on in the line above, so this has to come after it.
+        if (secure) secureSurfaces(video)
         p.setEventListener { e -> onEvent(e) }
         val m = makeMedia(l, keep)
+        if (builtIn) m.setHWDecoderEnabled(false, false)
         if (startAt > 5000) m.addOption(":start-time=" + (startAt / 1000.0))
         p.media = m
         m.release()
@@ -386,17 +502,38 @@ class AllFormatsPlayer(private val act: Activity, private val title: String, pri
         ContextCompat.registerReceiver(act, noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), ContextCompat.RECEIVER_NOT_EXPORTED); noisyOn = true
         p.play()
         showControls(true)
+        ui.postDelayed(pictureTick, 500)
     }
+
+    /** False once there is nothing left to look for: a picture has appeared, or the screen says why there is none. */
+    private fun lookForPicture(): Boolean {
+        val p = mp ?: return false
+        if (picture) return false
+        // Nothing to draw on while the screen is off or another app is in front.
+        if (!p.isPlaying || buffering || !video.isShown || !act.hasWindowFocus() && !act.isInPictureInPictureMode) return true
+        if (!noPicture.tooLong(playing = true, stalled = false)) return true
+        val has = p.videoTracksCount > 0
+        if (has && !builtIn) { cb.noPicture(); return false }
+        note.text = if (has) "Swarm Pro can't show this video's picture, so this is the sound only." else "This file has sound only, and no picture."
+        note.visibility = View.VISIBLE
+        spin()
+        return false
+    }
+
+    /** The spinner stays until there is something to see, not only something to hear. */
+    private fun spin() { spinner.visibility = if (buffering || (!picture && note.visibility != View.VISIBLE)) View.VISIBLE else View.GONE }
 
     private fun onEvent(e: MediaPlayer.Event) {
         when (e.type) {
-            MediaPlayer.Event.Playing -> { buffering = false; spinner.visibility = View.GONE; playBtn.setImageResource(androidx.media3.ui.R.drawable.exo_icon_pause); playBtn.contentDescription = "Pause"; later(); cb.playing(true) }
+            MediaPlayer.Event.Vout -> if (e.voutCount > 0) { picture = true; note.visibility = View.GONE; spin() }
+            MediaPlayer.Event.Playing -> { buffering = false; spin(); playBtn.setImageResource(androidx.media3.ui.R.drawable.exo_icon_pause); playBtn.contentDescription = "Pause"; later(); cb.playing(true) }
             MediaPlayer.Event.Paused -> { playBtn.setImageResource(androidx.media3.ui.R.drawable.exo_icon_play); playBtn.contentDescription = "Play"; ui.removeCallbacks(hide); cb.playing(false) }
-            MediaPlayer.Event.Buffering -> { buffering = e.buffering < 100f; spinner.visibility = if (buffering) View.VISIBLE else View.GONE }
-            MediaPlayer.Event.TimeChanged -> { time = e.timeChanged; if (buffering) { buffering = false; spinner.visibility = View.GONE }; if (!dragging) { seek.progress = time.toInt(); timeText.text = clock(time) } }
+            MediaPlayer.Event.Buffering -> { buffering = e.buffering < 100f; spin() }
+            MediaPlayer.Event.TimeChanged -> { time = e.timeChanged; if (buffering) { buffering = false; spin() }; if (!dragging) { seek.progress = time.toInt(); timeText.text = clock(time) } }
             MediaPlayer.Event.LengthChanged -> { length = e.lengthChanged; seek.max = length.toInt().coerceAtLeast(1); lengthText.text = clock(length) }
-            MediaPlayer.Event.EndReached -> cb.ended()
-            MediaPlayer.Event.EncounteredError -> cb.failed("This file couldn't be read. It may be damaged, or not a video.")
+            // 1.9.8: it also says "ended" straight away for a file it can do nothing with. Don't just close on that.
+            MediaPlayer.Event.EndReached -> if (picture || time > 0) cb.ended() else cb.failed(UNREADABLE)
+            MediaPlayer.Event.EncounteredError -> cb.failed(UNREADABLE)
         }
     }
 
@@ -473,6 +610,8 @@ class AllFormatsPlayer(private val act: Activity, private val title: String, pri
     }
 
     companion object {
+        private const val UNREADABLE = "This file couldn't be read. It may be damaged, or not a video."
+
         /** The engine's media for a file on the phone, with any subtitle files that sit next to it. */
         fun fileMedia(l: LibVLC, f: File, subs: List<File>): Media = Media(l, f.absolutePath).also { m ->
             subs.forEach { s -> m.addSlave(IMedia.Slave(IMedia.Slave.Type.Subtitle, 4, Uri.fromFile(s).toString())) }

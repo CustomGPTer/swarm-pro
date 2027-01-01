@@ -435,7 +435,7 @@ object Help {
             p("Press the back button, or the arrow at the top, to stop picking."),
             points(
                 "Video player" to "Tap the screen for the controls. It remembers where you stopped.",
-                "Video formats" to "Swarm Pro can switch between two built-in players for different video formats. Some files may be unsupported.",
+                "Video formats" to "Swarm Pro has two built-in players, and changes to the other one by itself if the first can't show the picture. The second one needs a little time to get ready the first time it is used. Some files may be unsupported.",
                 "Music player" to "Background playback depends on your settings. Locking Swarm Pro can stop playback of protected media.",
                 "Open in another app" to "Use this only for files you want to make available outside Swarm Pro. Copy a private file out first.",
             ),

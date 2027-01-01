@@ -63,9 +63,11 @@ class TorrentDataSource(private val info: StreamInfo) : BaseDataSource(true) {
     private var remaining = 0L
     private var opened = false
     private var lastPiece = -1
+    private val ahead = ReadAhead()
 
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
+        ahead.wipe()
         uri = dataSpec.uri
         pos = dataSpec.position
         if (pos > info.size) throw IOException("Position past end of file")
@@ -93,12 +95,13 @@ class TorrentDataSource(private val info: StreamInfo) : BaseDataSource(true) {
         val f = raf ?: throw IOException("closed")
         var r = -1; var tries = 0
         while (r <= 0) {
-            access.checkOpen()
             try {
-                f.seek(pos)
-                r = f.read(buffer, offset, n)
+                access.checkOpen()
+                // Never past the end of this piece: the next one may not have arrived yet.
+                r = ahead.read(buffer, offset, n, minOf(remaining, pieceEnd - pos)) { b, o, l -> f.seek(pos); f.read(b, o, l) }
                 access.checkAfter(buffer, offset, r)
             } catch (e: Exception) {
+                ahead.wipe()
                 buffer.fill(0, offset, offset + n)
                 throw IOException("Could not read download", e)
             }
@@ -130,6 +133,7 @@ class TorrentDataSource(private val info: StreamInfo) : BaseDataSource(true) {
 
     override fun close() {
         uri = null
+        ahead.wipe()
         try { raf?.close() } catch (e: Exception) { }
         raf = null
         if (opened) { opened = false; transferEnded() }
@@ -228,15 +232,36 @@ class PlayerActivity : ComponentActivity() {
         override fun run() {
             val p = player; val v = vlc
             val busy = if (v != null) v.buffering else (p == null || p.playbackState == Player.STATE_BUFFERING || p.playbackState == Player.STATE_IDLE)
-            val t = if (!opened) (openNote ?: "Opening…") else if (busy && streaming) StreamStatus.text() else null
+            val t = if (!opened || openNote != null) (openNote ?: "Opening…") else if (busy && streaming) StreamStatus.text() else null
             status?.let { v -> v.text = t ?: ""; v.visibility = if (t == null) android.view.View.GONE else android.view.View.VISIBLE }
+            if (p != null && nothingToSee(p)) switchToAllFormats(startAt, builtIn = true)
             ui.postDelayed(this, 500)
         }
     }
     private var player: ExoPlayer? = null
     /** Swarm Pro 1.3: the built-in all-formats engine, used when the main player can't open or decode a file. */
-    private var vlc: AllFormatsPlayer? = null
+    @Volatile private var vlc: AllFormatsPlayer? = null
     private var switched = false
+    /** 1.9.8: for noticing a main player that never shows its picture. */
+    private val parsers = Parsers()
+    private val noPicture = NoPicture()
+    private var firstPicture = false
+    private var startAt = 0L
+    private var fileName = ""
+
+    /**
+     * True once the main player has had long enough and there is still nothing on the screen: sound over a black picture,
+     * a decoder that took the video and gave nothing back, or a parser that has stopped getting anywhere. Waiting for
+     * a download is none of these, and neither is playing on with the screen off.
+     */
+    private fun nothingToSee(p: ExoPlayer): Boolean {
+        if (firstPicture || switched || !opened || !p.playWhenReady || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return false
+        val all = p.totalBufferedDuration >= 3000 || (p.duration > 0 && p.bufferedPosition >= p.duration)
+        return noPicture.tooLong(
+            playing = p.isPlaying && p.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO),
+            stalled = p.playbackState == Player.STATE_BUFFERING && (all || parsers.stuckFor() > 1000)
+        )
+    }
     private var isPrivate = false
     private var inVault: uk.jj.swarm.secure.Vault.Item? = null
     private var inStream: StreamInfo? = null
@@ -377,7 +402,7 @@ class PlayerActivity : ComponentActivity() {
         if (musicWasPlaying) Music.pause()
 
         val p = ExoPlayer.Builder(this, DefaultRenderersFactory(this).setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON))
-            .setMediaSourceFactory(DefaultMediaSourceFactory(this, Parsers()))
+            .setMediaSourceFactory(DefaultMediaSourceFactory(this, parsers))
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
             .setHandleAudioBecomingNoisy(true).build()
         player = p
@@ -387,6 +412,7 @@ class PlayerActivity : ComponentActivity() {
         view.setShowNextButton(false); view.setShowPreviousButton(false)
         view.setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
         view.controllerShowTimeoutMs = 3500
+        if (private || Prefs.lockOn) (view.videoSurfaceView as? android.view.SurfaceView)?.setSecure(true)
         setContentView(view)
 
         // Status line under the spinner: says what is being waited for.
@@ -410,16 +436,17 @@ class PlayerActivity : ComponentActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 if (isFinishing || player !== p) return
                 // Swarm Pro 1.3: a type or codec the main player can't handle goes to the built-in all-formats engine.
-                if (!switched && Formats.isFormatError(error)) { switchToAllFormats(p.currentPosition.coerceAtLeast(0)); return }
+                if (!switched && Formats.isFormatError(error)) { switchToAllFormats(p.currentPosition.coerceAtLeast(0), Formats.isDecoderError(error)); return }
                 cantPlay(error.cause?.message ?: error.message ?: "Unknown error")
             }
             override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
-                // The picture or the sound is in a format the main player can't decode (it would play silently or
-                // with a black screen): let the all-formats engine play it instead.
+                // The picture or the sound is in a format the main player can't decode, or didn't even list (it would play
+                // silently or with a black screen): let the all-formats engine play it instead.
                 if (switched || player !== p) return
-                val bad = listOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_AUDIO).any { tracks.containsType(it) && !tracks.isTypeSupported(it, true) }
-                if (bad) ui.post { if (!switched && player === p) switchToAllFormats(p.currentPosition.coerceAtLeast(0)) }
+                val plan = Formats.plan(tracks, fileName, Formats::phoneDecodes)
+                if (plan != Formats.Plan.PLAY) ui.post { if (!switched && player === p) switchToAllFormats(p.currentPosition.coerceAtLeast(0), plan == Formats.Plan.HAND_OVER_BUILT_IN) }
             }
+            override fun onRenderedFirstFrame() { firstPicture = true }
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_ENDED) { Db.get(this@PlayerActivity).savePosition(path, 0, p.duration.coerceAtLeast(0)); finish() }
             }
@@ -441,9 +468,9 @@ class PlayerActivity : ComponentActivity() {
                 val saved = try { Db.get(this).position(path) } catch (t: Throwable) { 0L }
                 ui.post {
                     if (MediaPrivacy.blocked || isFinishing || isDestroyed || player !== p) return@post
-                    inVault = vaultItem
+                    inVault = vaultItem; fileName = vaultItem.name; startAt = saved
                     if (Formats.allFormatsFirst(vaultItem.name)) { opened = true; switchToAllFormats(saved); return@post }
-                    p.setMediaSource(ProgressiveMediaSource.Factory(DataSource.Factory { VaultDataSource(applicationContext, vaultItem) }, Parsers())
+                    p.setMediaSource(ProgressiveMediaSource.Factory(DataSource.Factory { VaultDataSource(applicationContext, vaultItem) }, parsers)
                         .createMediaSource(MediaItem.Builder().setUri(Uri.parse("vault://" + vaultItem.id)).build()))
                     if (saved > 5000) p.seekTo(saved)
                     p.prepare(); p.playWhenReady = true; opened = true
@@ -469,7 +496,7 @@ class PlayerActivity : ComponentActivity() {
             } catch (t: Throwable) { null } ?: "" else file.name
             ui.post {
                 if (MediaPrivacy.blocked || isFinishing || isDestroyed || player !== p) return@post
-                inStream = stream; inSubs = subs.mapNotNull { it.uri.path?.let(::File) }
+                inStream = stream; inSubs = subs.mapNotNull { it.uri.path?.let(::File) }; fileName = name; startAt = saved
                 if (stream != null) {
                     streaming = true; Engine.streaming.incrementAndGet()
                     if (playHash == null) { playHash = stream.hash; Engine.playBegin(stream.hash) }
@@ -477,7 +504,7 @@ class PlayerActivity : ComponentActivity() {
                 }
                 if (Formats.allFormatsFirst(name)) { opened = true; switchToAllFormats(saved); return@post }
                 if (stream != null) {
-                    p.setMediaSource(ProgressiveMediaSource.Factory(DataSource.Factory { TorrentDataSource(stream) }, Parsers()).createMediaSource(MediaItem.fromUri(Uri.fromFile(file))))
+                    p.setMediaSource(ProgressiveMediaSource.Factory(DataSource.Factory { TorrentDataSource(stream) }, parsers).createMediaSource(MediaItem.fromUri(Uri.fromFile(file))))
                 } else {
                     val b = MediaItem.Builder().setUri(mediaUri)
                     if (subs.isNotEmpty()) b.setSubtitleConfigurations(subs)
@@ -485,7 +512,7 @@ class PlayerActivity : ComponentActivity() {
                         // Route sidecar subtitles through the same private reader as the video.
                         val allowed = (inSubs + file).associateBy { Uri.fromFile(it) }
                         val access = PlaybackAccess(allowed.values.map { it.absolutePath }.toSet())
-                        val source = DefaultMediaSourceFactory(DataSource.Factory { PrivatePlayback(allowed, access) }, Parsers())
+                        val source = DefaultMediaSourceFactory(DataSource.Factory { PrivatePlayback(allowed, access) }, parsers)
                         p.setMediaSource(source.createMediaSource(b.build()))
                     } else p.setMediaItem(b.build())
                 }
@@ -513,16 +540,28 @@ class PlayerActivity : ComponentActivity() {
     /**
      * Swarm Pro 1.3: hands the video to the built-in all-formats engine, carrying on from [at]. A file still downloading
      * or sealed in the vault is read through Swarm Pro's own private file handle (no copies, no network socket).
+     * [builtIn]: with the engine's own decoder, because the phone's can't show this one.
      */
-    private fun switchToAllFormats(at: Long) {
+    private fun switchToAllFormats(at: Long, builtIn: Boolean = false) {
         if (MediaPrivacy.blocked || switched || isFinishing || isDestroyed) return
         switched = true
-        player?.let { it.release() }; player = null
+        // Forgotten first: a main player that is slow to let go reports that as an error, which has nothing to do with this video now.
+        val old = player; player = null
+        old?.release()
+        playAllFormats(at, builtIn)
+    }
+
+    private fun playAllFormats(at: Long, builtIn: Boolean) {
         val title = intent.getStringExtra("title") ?: File(path).name
-        val v = AllFormatsPlayer(this, title, Prefs.lockOn, object : AllFormatsPlayer.Callbacks {
+        val v = AllFormatsPlayer(this, title, isPrivate || Prefs.lockOn, builtIn, object : AllFormatsPlayer.Callbacks {
             override fun ended() { Db.get(this@PlayerActivity).savePosition(path, 0, vlc?.duration ?: 0); finish() }
             override fun failed(message: String) { cantPlay(message) }
             override fun playing(on: Boolean) = stayAwake(on)
+            override fun noPicture() {
+                if (MediaPrivacy.blocked || isFinishing || isDestroyed) return
+                vlc?.release(); vlc = null
+                playAllFormats(at, builtIn = true)
+            }
         })
         vlc = v
         setContentView(v.root)
@@ -534,6 +573,12 @@ class PlayerActivity : ComponentActivity() {
         sniff = Thread({
             var reader: SeqReader? = null
             try {
+                // 1.9.8: the first time on a phone this takes a while, so say so. Nothing of the video is open yet.
+                val first = FontList.isFirst(app)
+                val say = Runnable { openNote = if (first) "Getting the player ready. This is only needed once…" else "Getting the player ready…" }
+                ui.postDelayed(say, 1000)
+                try { FontList.make(app) } finally { ui.removeCallbacks(say); ui.post { openNote = null } }
+                if (MediaPrivacy.blocked || isFinishing || isDestroyed || vlc !== v) return@Thread
                 val head = ByteArray(Formats.HEAD); var n = 0
                 when {
                     vault != null -> { reader = SeqReader(vault.size) { VaultDataSource(app, vault) }; n = reader.read(0, head, head.size) }
@@ -625,7 +670,8 @@ class PlayerActivity : ComponentActivity() {
         if (streaming) { streaming = false; Engine.streaming.decrementAndGet(); StreamStatus.clear() }
         playHash?.let { Engine.playEnd(it) }; playHash = null
         sniff?.interrupt(); sniff = null
-        player?.release(); player = null
+        val old = player; player = null
+        old?.release()
         vlc?.release(); vlc = null
         if (!MediaPrivacy.blocked && musicWasPlaying && Prefs.resumeMusic) Music.resume()
         super.onDestroy()
