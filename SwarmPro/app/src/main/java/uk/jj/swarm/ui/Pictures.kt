@@ -388,6 +388,7 @@ fun PicturesScreen(nav: NavHostController, hash: String?) {
     val torrents by Engine.torrents.collectAsState()
     val torrent = hash?.let { h -> torrents.firstOrNull { it.hash == h } }
     val vaultOn = Prefs.lockOn && Keyring.unlocked
+    if (hash == null) VaultScreens.Track()   // 1.9.9: this list includes the vault's pictures
 
     LaunchedEffect(reload, hash) {
         while (true) {
@@ -463,11 +464,11 @@ fun PicturesScreen(nav: NavHostController, hash: String?) {
         val whole = h != null && Engine.files(h).count { it.priority > 0 } <= 1
         ChoiceDialog("Delete this picture?", "Cancel", "Delete", { deleting = null }, {
             deleting = null
-            scope.launch {
+            scope.launch { VaultJobs.during {
                 val left = withContext(Dispatchers.IO) { if (h != null && c.pic.index >= 0) Engine.deleteFile(h, c.pic.index) else Store.wipe(ctx, listOf(file)) }
                 delay(400); reload++
                 Ui.say(if (left.isEmpty()) "Picture deleted" else "Picture cleanup could not be verified. Check the original folder.")
-            }
+            } }
         }) {
             Text(file.name, fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 8.dp))
             Text(when {

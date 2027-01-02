@@ -148,13 +148,18 @@ object Crypto {
     /** AES-256-GCM: iv (12) + ciphertext + tag (16). The [aad] binds the data to what it is, so records can't be swapped. */
     fun gcmEncrypt(data: ByteArray, key: ByteArray, aad: String): ByteArray {
         val iv = random(12)
-        val c = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv)); updateAAD(aad.toByteArray(Charsets.UTF_8)) }
-        return iv + c.doFinal(data)
+        // 1.9.9: the cipher's own copies of the key are wiped too.
+        return WipeableKey(key).use { k ->
+            val c = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, k, GCMParameterSpec(128, iv)); updateAAD(aad.toByteArray(Charsets.UTF_8)) }
+            iv + c.doFinal(data)
+        }
     }
     fun gcmDecrypt(data: ByteArray, key: ByteArray, aad: String): ByteArray {
         require(data.size >= 28) { "Encrypted record is damaged" }
-        val c = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, data.copyOfRange(0, 12))); updateAAD(aad.toByteArray(Charsets.UTF_8)) }
-        return c.doFinal(data.copyOfRange(12, data.size))
+        return WipeableKey(key).use { k ->
+            val c = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, k, GCMParameterSpec(128, data.copyOfRange(0, 12))); updateAAD(aad.toByteArray(Charsets.UTF_8)) }
+            c.doFinal(data.copyOfRange(12, data.size))
+        }
     }
 
     /** Writes a file whole or not at all: to a side file first, synced, then moved into place. */

@@ -262,7 +262,9 @@ internal class NoPicture(private val step: Long = 500) {
  * in the vault) at any position. Reading on from where the last read ended keeps the source open; a jump reopens it.
  */
 @UnstableApi
-class SeqReader(val size: Long, private val open: () -> DataSource) : Closeable {
+class SeqReader(val size: Long, open: () -> DataSource) : Closeable {
+    /** 1.9.9: forgotten once closed, because it knows the file's name. */
+    @Volatile private var source: (() -> DataSource)? = open
     private var ds: DataSource? = null
     private var at = -1L
     @Volatile private var closed = false
@@ -289,7 +291,7 @@ class SeqReader(val size: Long, private val open: () -> DataSource) : Closeable 
     private fun reopen(offset: Long) {
         try { ds?.close() } catch (e: Exception) { }
         ds = null
-        val d = open(); opens++
+        val d = (source ?: throw IOException("closed"))(); opens++
         try {
             d.open(DataSpec.Builder().setUri(Uri.parse("swarm://play")).setPosition(offset).build())
             ds = d; at = offset
@@ -304,7 +306,7 @@ class SeqReader(val size: Long, private val open: () -> DataSource) : Closeable 
 
     override fun close() {
         closed = true
-        synchronized(this) { try { ds?.close() } catch (e: Exception) { }; ds = null }
+        synchronized(this) { try { ds?.close() } catch (e: Exception) { }; ds = null; source = null }
     }
 }
 
@@ -315,6 +317,9 @@ class SeqReader(val size: Long, private val open: () -> DataSource) : Closeable 
  */
 @UnstableApi
 class SecureFd(ctx: Context, private val reader: SeqReader, private val owner: SecureFd? = null) : Closeable {
+    /** Handles on this thread that Android hasn't finished with yet: this one and its subtitles. */
+    private val open = java.util.concurrent.atomic.AtomicInteger()
+    @Volatile private var closing = false
     // Sidecar descriptors share the movie's worker. Never start a thread per subtitle.
     private val thread: HandlerThread = owner?.thread ?: HandlerThread("swarm-secure-read").apply { start() }
     val pfd: ParcelFileDescriptor = try {
@@ -322,15 +327,19 @@ class SecureFd(ctx: Context, private val reader: SeqReader, private val owner: S
             ParcelFileDescriptor.MODE_READ_ONLY,
             object : ProxyFileDescriptorCallback() {
                 override fun onGetSize(): Long = reader.size
-                override fun onRead(offset: Long, size: Int, data: ByteArray): Int =
-                    try { reader.read(offset, data, size) } catch (t: Throwable) {
+                /** Android reads into the same few buffers every time. They hold the video, so they are blanked at the end. */
+                private val buffers = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<ByteArray, Boolean>())
+                override fun onRead(offset: Long, size: Int, data: ByteArray): Int {
+                    if (buffers.size < 8) buffers += data
+                    return try { reader.read(offset, data, size) } catch (t: Throwable) {
                         data.fill(0)
                         throw ErrnoException("onRead", OsConstants.EIO)
                     }
-                override fun onRelease() { reader.close() }
+                }
+                override fun onRelease() { reader.close(); buffers.forEach { it.fill(0) }; buffers.clear(); (owner ?: this@SecureFd).released() }
             },
             Handler(thread.looper)
-        )
+        ).also { (owner ?: this).open.incrementAndGet() }
     } catch (e: Exception) {
         reader.close()
         if (owner == null) thread.quitSafely()
@@ -344,7 +353,39 @@ class SecureFd(ctx: Context, private val reader: SeqReader, private val owner: S
         abort()
         try { pfd.close() } catch (e: Exception) { }
         reader.close()
-        if (owner == null) thread.quitSafely()
+        if (owner != null) return
+        // 1.9.9: the thread stays until Android has said it is finished with the file. Stopping it first meant that message
+        // was lost, and Android kept hold of this handle, with the file's name, until Swarm Pro itself was closed.
+        closing = true
+        if (open.get() <= 0) thread.quitSafely()
+        else thread.looper?.let { Handler(it).postDelayed({ thread.quitSafely() }, 10_000) }   // null once it has already stopped
+    }
+
+    private fun released() { if (open.decrementAndGet() <= 0 && closing) thread.quitSafely() }
+
+    companion object {
+        /**
+         * 1.9.9: a file handle's contents pass through buffers that belong to Android. This reads blanks through them, so the
+         * last of a vault video isn't what is left there.
+         */
+        fun rinse(ctx: Context) {
+            val thread = HandlerThread("swarm-rinse").apply { start() }
+            try {
+                val size = 2L * 1024 * 1024
+                repeat(2) {
+                    val gone = java.util.concurrent.CountDownLatch(1)
+                    ctx.getSystemService(StorageManager::class.java).openProxyFileDescriptor(ParcelFileDescriptor.MODE_READ_ONLY, object : ProxyFileDescriptorCallback() {
+                        override fun onGetSize(): Long = size
+                        override fun onRead(offset: Long, size: Int, data: ByteArray): Int { data.fill(0); return size }
+                        override fun onRelease() { gone.countDown() }
+                    }, Handler(thread.looper)).use { p ->
+                        val b = ByteArray(256 * 1024)
+                        java.io.FileInputStream(p.fileDescriptor).let { i -> while (i.read(b) > 0) { } }
+                    }
+                    gone.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            } catch (_: Exception) { } finally { thread.quitSafely() }
+        }
     }
 }
 

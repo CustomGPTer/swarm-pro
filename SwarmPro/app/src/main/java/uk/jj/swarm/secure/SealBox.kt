@@ -61,8 +61,12 @@ object SealBox {
     private fun hkdf(ikm: ByteArray, info: String): ByteArray {
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(ByteArray(32), "HmacSHA256")); val prk = mac.doFinal(ikm)
-        mac.init(SecretKeySpec(prk, "HmacSHA256")); mac.update(info.toByteArray(Charsets.UTF_8)); mac.update(1.toByte())
-        return mac.doFinal().also { prk.fill(0) }
+        // 1.9.9: no copy of what the key is made from is left in memory.
+        ikm.fill(0)
+        return WipeableKey(prk, "HmacSHA256").use { k ->
+            mac.init(k); mac.update(info.toByteArray(Charsets.UTF_8)); mac.update(1.toByte())
+            mac.doFinal().also { prk.fill(0) }
+        }
     }
 
     /** Seals [plain] to the vault's public key. [label] says what it is, and must be given again to open it. */

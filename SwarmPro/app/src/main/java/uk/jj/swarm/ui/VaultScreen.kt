@@ -14,7 +14,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.activity.compose.BackHandler
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -53,6 +52,21 @@ import uk.jj.swarm.secure.Keyring
 import uk.jj.swarm.secure.Vault
 import java.io.File
 
+/** 1.9.9: whether a list of the vault has been on screen since the screen was last made. */
+internal object VaultScreens {
+    @Volatile var seen = false
+    @Composable fun Track() { DisposableEffect(Unit) { seen = true; onDispose { } } }
+}
+
+/** 1.9.9: vault jobs under way (copying out, sealing, deleting), up to and including the message that says how it went. */
+internal object VaultJobs {
+    private val count = java.util.concurrent.atomic.AtomicInteger()
+    val running: Boolean get() = count.get() > 0
+    suspend inline fun during(job: () -> Unit) { begin(); try { job() } finally { end() } }
+    @PublishedApi internal fun begin() { count.incrementAndGet() }
+    @PublishedApi internal fun end() { count.decrementAndGet() }
+}
+
 /**
  * Swarm Pro 1.2: the vault, a list of files sealed inside Swarm Pro.
  * 1.6: press and hold a file to start selecting; tap others to add them; Select all picks every file showing (after the
@@ -66,8 +80,10 @@ fun VaultScreen(nav: NavHostController) {
     var reload by remember { mutableIntStateOf(0) }
     var job by remember { mutableStateOf<VaultJob?>(null) }
     var bulk by remember { mutableStateOf<BulkJob?>(null) }
-    var folder by rememberSaveable { mutableStateOf<String?>(null) }     // null: all folders
-    var type by rememberSaveable { mutableStateOf<String?>(null) }       // null: all types
+    VaultScreens.Track()
+    // 1.9.9: not saved with the screen's state, which Android keeps outside Swarm Pro: a folder's name is private too.
+    var folder by remember { mutableStateOf<String?>(null) }     // null: all folders
+    var type by remember { mutableStateOf<String?>(null) }       // null: all types
     var selecting by remember { mutableStateOf(false) }
     var chosen by remember { mutableStateOf(setOf<String>()) }
     val ready = Prefs.lockOn && Keyring.unlocked
@@ -242,7 +258,7 @@ private fun RunBulkJob(b: BulkJob, folders: List<String>, onCancel: () -> Unit, 
         ConfirmItsYou({ verified = true }, onCancel)
         return
     }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(Unit) { VaultJobs.during {
         if (!Keyring.unlocked || uk.jj.swarm.AppLock.locked.value) { onCancel(); return@LaunchedEffect }
         val msg = withContext(Dispatchers.IO) {
             when (b.kind) {
@@ -269,7 +285,7 @@ private fun RunBulkJob(b: BulkJob, folders: List<String>, onCancel: () -> Unit, 
         }
         msg?.let { Ui.say(it) }
         onFinished()
-    }
+    } }
     if (b.kind != BulkKind.FOLDER) Working(when (b.kind) { BulkKind.DELETE -> "Deleting…"; BulkKind.MOVE_OUT -> "Moving out…"; else -> "Getting them ready…" }, done, total)
 }
 
@@ -339,17 +355,17 @@ fun RunVaultJob(j: VaultJob, onFinished: () -> Unit) {
     var done by remember { mutableLongStateOf(0L) }
     if (j.kind == OutKind.DELETE) {
         ChoiceDialog("Delete this sealed file?", "Cancel", "Delete", onFinished, {
-            scope.launch {
+            scope.launch { VaultJobs.during {
                 val result = withContext(Dispatchers.IO) { VaultActions.deleteMany(ctx, listOf(j.item)) }
                 Ui.say(if (result.failed == 0) "Deleted from the vault" else "Cleanup could not be verified. Check the vault.")
                 onFinished()
-            }
+            } }
         }) { Text(j.item.name + "\n\nRemove this vault item and revoke active shares. Exported copies remain. Its completed source torrent may be removed from your list.", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp)) }
         return
     }
     if (!confirmed) { ConfirmItsYou({ confirmed = true }, onFinished); return }
     LaunchedEffect(Unit) {
-        run {
+        VaultJobs.during {
             val result = withContext(Dispatchers.IO) {
                 if (j.kind == OutKind.MOVE) VaultActions.moveVerified(ctx, j.item) { done = it }
                 else VaultActions.Move(VaultActions.vaultCopyOut(ctx, j.item) { done = it }, false)
@@ -393,7 +409,7 @@ fun RunFileJob(j: FileJob, onFinished: () -> Unit) {
         }
     } else if (!confirmed) { ConfirmItsYou({ confirmed = true }, onFinished); return }
     LaunchedEffect(Unit) {
-        run {
+        VaultJobs.during {
             val msg = withContext(Dispatchers.IO) {
                 when (j.kind) {
                     OutKind.SEAL -> VaultActions.seal(ctx, j.file, j.hash, j.index) { done = it } ?: "Sealed into the vault"

@@ -58,7 +58,11 @@ import uk.jj.swarm.play.Music
 import uk.jj.swarm.ui.*
 
 class MainActivity : androidx.fragment.app.FragmentActivity() {
-    companion object { @JvmStatic var openingOff = false }
+    companion object {
+        @JvmStatic var openingOff = false
+        /** 1.9.9: goes up each time [letGoOfVault] has the screen made again, so what was open before isn't brought back. */
+        private var remade = 0
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -92,7 +96,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                         opening -> OpeningScreen("Swarm Pro", "Torrent search and downloads", MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.onSurface,
                             androidx.compose.ui.graphics.Color(0xFFD9A92E), androidx.compose.ui.graphics.Color(0xFF141416), onFinished = { opening = false })
                         setup -> FirstLockSetup()
-                        else -> Root()
+                        else -> key(remade) { Root() }   // starts at the home screen after the lock, as it always has
                     }
                 }
             }
@@ -119,6 +123,20 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 }, modifier = Modifier.padding(top = 16.dp)) { Text(when { failed -> "Close and retry on next launch"; restartForBrowser -> "Close Swarm Pro"; else -> "Acknowledge and close" }) }
             }
         }
+    }
+
+    /**
+     * 1.9.9: the lock screen takes over as soon as Swarm Pro locks, but the screen toolkit and Android keep links to parts
+     * of the screen before it, words and all. If that has been a list of the vault, this has Android make the screen again
+     * from new, as it does when the phone's settings change. Only while Swarm Pro is locked and out of sight, and not while
+     * a backup that has been chosen is waiting to carry on. A file picker that is open still gets its answer back here.
+     */
+    internal fun letGoOfVault() {
+        if (!AppLock.locked.value || !VaultScreens.seen || VaultJobs.running || backupOpen || isFinishing || isDestroyed ||
+            lifecycle.currentState != androidx.lifecycle.Lifecycle.State.CREATED) return
+        VaultScreens.seen = false
+        remade++
+        recreate()
     }
 
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); handle(intent) }

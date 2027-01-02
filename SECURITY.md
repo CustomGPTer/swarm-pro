@@ -1,6 +1,6 @@
 # Swarm Pro security and privacy
 
-Swarm Pro 1.9.8 protects new private downloads on the phone. BitTorrent still allows other peers to receive pieces while a download is in progress or seeding. A VPN can change the address peers see, but peers still receive the data you send.
+Swarm Pro 1.9.9 protects new private downloads on the phone. BitTorrent still allows other peers to receive pieces while a download is in progress or seeding. A VPN can change the address peers see, but peers still receive the data you send.
 
 ## Trackers and web links
 
@@ -24,6 +24,8 @@ A watch folder must already exist. Swarm Pro reads .torrent files without changi
 **App lock** requires a PIN or password during first setup on new installations. Upgrades preserve your previous lock choice. The interface locks five seconds after the app goes out of sight. The torrent engine can still use the storage keys for background transfers. Enabling the lock also protects private history and restricts access to the vault. To disable it, empty the vault, verify your identity and confirm the warning.
 
 The lock uses Argon2id and Android Keystore. There is no recovery code. Strong biometric unlock is optional. The separate **Fingerprint step on unlock** requires Android authentication before a PIN or password attempt. Changing or removing the phone’s screen lock can invalidate that step’s key and make the vault inaccessible. Delays begin after four wrong attempts. **Erase after 10 wrong tries** is optional and starts the private erase procedure after ten consecutive wrong PIN or password attempts.
+
+**What locking clears.** When App lock locks, Swarm Pro wipes the vault key and every copy of it from memory, closes any vault video, blanks the names it read from the vault and writes over the memory the players used. This runs in the few seconds after locking. Keys that protect downloads still in progress stay available so transfers can continue. Android itself can briefly hold data while it plays or shows something, and an app cannot clear memory that belongs to Android.
 
 **Vault sealing** adds protection tied to App lock. New vault items have separate Keystore entries. The default is to try sealing completed private downloads, even while locked. Sealing needs room for a second copy. Playback, low space or a failed cleanup can leave the original in place. Sealing can also wait for seeding to finish or be switched off. A sealed copy cannot seed from the vault. Check the vault and any cleanup warning before relying on that protection.
 

@@ -329,7 +329,7 @@ class PlayerActivity : ComponentActivity() {
 
         /** Swarm Pro 1.2: plays a file sealed in the vault. */
         fun startVault(ctx: Context, item: uk.jj.swarm.secure.Vault.Item) {
-            ctx.startActivity(Intent(ctx, PlayerActivity::class.java).putExtra("path", "vault:" + item.id).putExtra("title", item.name)
+            ctx.startActivity(Intent(ctx, PlayerActivity::class.java).putExtra("path", "vault:" + item.id)   // 1.9.9: not its name, which Android would keep
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP).apply { if (ctx !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
         }
 
@@ -354,6 +354,7 @@ class PlayerActivity : ComponentActivity() {
         val v = vlc; vlc = null
         runCatching { p?.release() }
         runCatching { v?.release() }
+        inVault = null; fileName = ""
         finish()
     }
 
@@ -552,7 +553,7 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun playAllFormats(at: Long, builtIn: Boolean) {
-        val title = intent.getStringExtra("title") ?: File(path).name
+        val title = intent.getStringExtra("title") ?: inVault?.name ?: File(path).name
         val v = AllFormatsPlayer(this, title, isPrivate || Prefs.lockOn, builtIn, object : AllFormatsPlayer.Callbacks {
             override fun ended() { Db.get(this@PlayerActivity).savePosition(path, 0, vlc?.duration ?: 0); finish() }
             override fun failed(message: String) { cantPlay(message) }

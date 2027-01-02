@@ -43,10 +43,15 @@ internal fun BackupRows() {
     ValueRow("Import older JSON", "", "Only for trusted, unencrypted backups from older versions. No downloads will be added.") { request = Operation.LEGACY }
 }
 
+/** 1.9.9: a backup has been chosen and its box is open, or about to be. */
+internal var backupOpen = false
+    private set
+
 /** Keep the picker registrations across an app lock, without retaining authentication or passwords. */
 @Composable
 fun ManualBackupHost(enabled: Boolean) {
     var selected by remember { mutableStateOf<Selection?>(null) }
+    SideEffect { backupOpen = selected != null || request != null }
     fun pick(op: Operation, uri: Uri?) {
         if (uri != null && uri.scheme == "content" && !Prefs.recoveryRequired) selected = Selection(op, uri)
     }

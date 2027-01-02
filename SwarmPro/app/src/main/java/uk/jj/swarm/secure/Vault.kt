@@ -296,6 +296,8 @@ object Keyring {
         if (master != null) try { beforeLock?.invoke() } catch (e: Exception) { }
         synchronized(this) { master?.fill(0); master = null; layer?.fill(0); layer = null; epoch++ }
         Vault.closeReaders()
+        // 1.9.9: and nothing that was open is left in memory behind the lock.
+        MemoryCare.afterLock(app)
     }
 
     /** A copy of the vault key for one job; the caller wipes it. Throws when locked. */
@@ -409,8 +411,24 @@ object BioKey {
 object Vault {
     const val BLOCK = 1024 * 1024
     private const val REC = 4 + BLOCK + 28
-    class Item(val id: String, val name: String, val size: Long, val added: Long, val torrent: String, val autoSealed: Boolean = false,
-               val folder: String = "", val hash: String = "", val index: Int = -1)
+    class Item(val id: String, name: String, val size: Long, val added: Long, torrent: String, val autoSealed: Boolean = false,
+               folder: String = "", hash: String = "", val index: Int = -1) {
+        @Volatile var name = name; private set
+        @Volatile var torrent = torrent; private set
+        @Volatile var folder = folder; private set
+        @Volatile var hash = hash; private set
+        /** Which unlocked spell it was read in, when it came from the vault. */
+        internal var epoch = Long.MAX_VALUE
+        internal fun forget() { name = ""; torrent = ""; folder = ""; hash = "" }
+    }
+
+    /** Every item read from the vault that something in the app may still be holding. */
+    private val read = java.util.Collections.newSetFromMap(java.util.WeakHashMap<Item, Boolean>())
+    /**
+     * 1.9.9: blanks the names in every item read before [epoch]. Android's screen code can hold on to parts of a screen long
+     * after it has gone, and this way what it holds says nothing. Opening the vault again reads them afresh.
+     */
+    internal fun forgetNames(epoch: Long) { synchronized(read) { read.filter { it.epoch < epoch }.forEach { it.forget(); read.remove(it) } } }
 
     private val state = Any()
     private val writing = mutableSetOf<String>()
@@ -438,7 +456,7 @@ object Vault {
         override fun close() { contentKey?.fill(0) }
         fun item(id: String) = Item(id, fields.getString("name"), fields.getLong("size"), fields.optLong("added"),
             fields.optString("torrent"), if (modern) fields.getBoolean("auto") else fields.has("fk"),
-            fields.optString("folder"), fields.optString("hash"), fields.optInt("index", -1))
+            fields.optString("folder"), fields.optString("hash"), fields.optInt("index", -1)).also { it.epoch = Keyring.epoch; synchronized(read) { read.add(it) } }
 
         fun encode(id: String): ByteArray {
             val text = fields.toString().toByteArray(Charsets.UTF_8)
@@ -475,8 +493,10 @@ object Vault {
         if (!available(ctx, id)) return null
         val epoch = Keyring.epoch
         val k = Keyring.key()
+        MemoryCare.vaultUsed()
         return try {
             val item = details(ctx, id, k).use { it.item(id) }
+            item.epoch = epoch
             item.takeIf { Keyring.epoch == epoch && available(ctx, id) }
         } catch (_: Exception) { null } finally { k.fill(0) }
     }
@@ -815,6 +835,7 @@ object Vault {
     fun reader(ctx: Context, item: Item): Reader {
         val epoch = Keyring.epoch
         val master = Keyring.key()
+        MemoryCare.vaultUsed()
         try {
             synchronized(state) {
                 check(available(ctx, item.id))

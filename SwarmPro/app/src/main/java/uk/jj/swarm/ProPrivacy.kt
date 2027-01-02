@@ -77,6 +77,8 @@ object AppLock {
     }
     fun becameHidden() {
         if (hiddenAt < 0) hiddenAt = SystemClock.elapsedRealtime()
+        // 1.9.9: if the screen has just gone off, the phone may fall asleep before the five seconds are up.
+        if (::app.isInitialized && Prefs.lockOn && Keyring.unlocked) uk.jj.swarm.secure.MemoryCare.stayAwake(app, LOCK_DELAY + 3_000)
         main.removeCallbacks(lockLater)
         main.postDelayed(lockLater, (LOCK_DELAY - (SystemClock.elapsedRealtime() - hiddenAt)).coerceAtLeast(0))
     }
@@ -89,6 +91,7 @@ object AppLock {
         hiddenAt = -1L
         app = application
         Keyring.init(app)
+        uk.jj.swarm.secure.MemoryCare.busy = { uk.jj.swarm.ui.VaultJobs.running }
         // 1.4: records kept under the vault key are written just before it is wiped, and read back just after it is
         // available again; files sealed while locked are listed, and the vault's sealing key is made if it is missing.
         Keyring.beforeLock = { try { Db.get(app).store.lockSection() } catch (e: Throwable) { }; try { uk.jj.swarm.ui.Pictures.wipe() } catch (e: Throwable) { } }
@@ -119,7 +122,11 @@ object AppLock {
                     visible.remove(activity)
                     if (visible.isEmpty()) becameHidden()
                 }
-                override fun onActivityCreated(activity: Activity, state: Bundle?) {}
+                override fun onActivityCreated(activity: Activity, state: Bundle?) {
+                    if (app !== application || activity !is MainActivity) return
+                    val screen = java.lang.ref.WeakReference(activity)
+                    uk.jj.swarm.secure.MemoryCare.screens = { screen.get()?.letGoOfVault() }
+                }
                 override fun onActivityResumed(activity: Activity) {}
                 override fun onActivityPaused(activity: Activity) {}
                 override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) {}
