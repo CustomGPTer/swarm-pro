@@ -1,8 +1,7 @@
-Swarm Pro 1.9.8
+Swarm Pro 1.9.9
 
-- **No more black screen.** Some videos played their sound over a black picture, or showed nothing at all: DivX 3, ProRes, 10-bit and 4:2:2 colour, and other less common types. Swarm Pro now notices and moves them to its all-formats player by itself.
-- **Long MKV films open much faster.** A private MKV could sit on a black screen while its index was read.
-- **The all-formats player says what it is doing.** The first time it is used on a phone it needs a little time to get ready. It now says so, where before the screen stayed black.
-- **Damaged MP4 files no longer load for ever.** Ones with damaged tags or subtitles play. Others go to the all-formats player, which says if it can't read them.
+- **Locking clears every copy of the vault key.** Spare copies could stay in the phone's memory for some time after Swarm Pro locked. They are now wiped as soon as each one has been used.
+- **Vault names and video don't stay in memory.** After Swarm Pro locks, it clears the names of vault files and the last pieces of any vault video that was playing.
+- **Vault file names stay inside Swarm Pro.** The name of a vault video is no longer passed through Android when it is opened.
 
 Installs over the earlier version and keeps your lock, vault, downloads and settings.
